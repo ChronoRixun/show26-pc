@@ -1,4 +1,4 @@
-"""Assemble and hash a Show 26 Windows preview from local build inputs."""
+"""Assemble and hash the Show 26 Windows package from local build inputs."""
 
 import argparse
 from contextlib import contextmanager
@@ -303,7 +303,7 @@ def package(args):
     if repos.get('3rdparty/ffmpeg-core', (None, None))[1] != FFMPEG_RECIPE:
         raise ValueError('the runtime FFmpeg submodule does not match the pinned source archive')
     args.output.mkdir(parents=True, exist_ok=True)
-    output = args.output / f'show26-preview-{args.version}.zip'
+    output = args.output / f'show26-pc-{args.version}.zip'
     with tempfile.TemporaryDirectory(prefix='show26-source-') as scratch:
         source_zip = Path(scratch) / Path(RUNTIME_SOURCE_MEMBER).name
         files = release_members(args, revision, relinker, repos, missing, source_zip)

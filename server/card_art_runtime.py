@@ -1,4 +1,4 @@
-"""Build and serve local card-art texture archives for the Show 26 preview."""
+"""Build and serve local card-art texture archives for Show 26."""
 
 import argparse
 import csv

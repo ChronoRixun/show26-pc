@@ -69,7 +69,7 @@ def output_path(dump, requested):
     if requested.is_symlink() or requested.is_junction():
         raise ValueError('the output folder must be a real directory')
     if PACKAGED and (not output.is_relative_to(ROOT) or output == ROOT):
-        raise ValueError('choose a run directory inside the extracted preview folder')
+        raise ValueError('choose a run directory inside the extracted package folder')
     return output
 
 
@@ -340,7 +340,7 @@ def check_existing(output, inputs):
             if not junction.is_junction() or junction.resolve() != Path(target):
                 raise ValueError(f'choose a new output folder because prepared junction {name} differs or is missing')
     except (KeyError, TypeError, OSError, json.JSONDecodeError):
-        raise ValueError('choose a new output folder because the existing preview manifest is invalid') from None
+        raise ValueError('choose a new output folder because the existing setup manifest is invalid') from None
 
 
 def prepare(dump, requested, build, runtime_bin, openssl, h2h, *, render_1080p=False):
@@ -423,12 +423,12 @@ def fetch_cards(dump, output, art):
 
     for folder in (CARD_ROOT, ART_ROOT, output / 'card-art'):
         if not folder.resolve().is_relative_to(ROOT):
-            raise ValueError('card cache directories must stay inside the preview folder')
+            raise ValueError('card cache directories must stay inside the package folder')
     if art:
         try:
             from PIL import Image  # noqa: F401
         except ImportError:
-            raise ValueError('Pillow is required for --fetch-card-art; check the preview installation') from None
+            raise ValueError('Pillow is required for --fetch-card-art; check the installation') from None
     try:
         catalogue = import_catalogue(report=lambda message: print(message, flush=True))
         print(f'Validated {catalogue["item_count"]} cards from {catalogue["page_count"]} pages.')
@@ -475,7 +475,7 @@ def main():
     args = parser.parse_args()
     try:
         if sys.platform != 'win32':
-            raise ValueError('this preview setup requires Windows')
+            raise ValueError('this setup requires Windows')
         openssl = None
         if not PACKAGED:
             executable = shutil.which(args.openssl or 'openssl')

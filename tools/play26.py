@@ -1,4 +1,4 @@
-"""Play a prepared Show 26 preview or run its guarded pad-file tests."""
+"""Play a prepared Show 26 install or run its guarded pad-file tests."""
 
 import argparse
 from contextlib import contextmanager, ExitStack
@@ -68,7 +68,7 @@ def read_setup(root):
         setup = json.loads((root / STAMP).read_text(encoding='utf-8'))['inputs']
         dump = Path(setup['dump'])
         if (setup['title'], setup['version']) != (TITLE, VERSION) or root.is_relative_to(dump):
-            raise ValueError('run folder does not match this preview')
+            raise ValueError('run folder does not match this package')
     except (OSError, KeyError, TypeError, json.JSONDecodeError):
         raise ValueError(f'run prepare26.py first for {root}') from None
     return setup
@@ -203,7 +203,7 @@ def dry_run(root, sides, mode, image, local, guarded, seconds, address, setup):
                                      seconds, guarded, address))
     for path in paths:
         if not path.exists() or (PACKAGED and not path.resolve().is_relative_to(ROOT)):
-            raise ValueError(f'missing or external preview path: {path}')
+            raise ValueError(f'missing or external package path: {path}')
     print(json.dumps({
         'mode': mode, 'prepared_files_verified': len(stamp['files']),
         'dump_asset_junctions_verified': len(stamp['junctions']),
@@ -214,7 +214,7 @@ def dry_run(root, sides, mode, image, local, guarded, seconds, address, setup):
 
 def play(root, mode, *, guarded=False, seconds=None, address=None, dry=False, render_1080p=False):
     if PACKAGED and not root.is_relative_to(ROOT):
-        raise ValueError('choose a run directory inside the extracted preview folder')
+        raise ValueError('choose a run directory inside the extracted package folder')
     setup = read_setup(root)
     local = mode in ('online', 'h2h')
     sides = ('a', 'b') if mode == 'h2h' else ('b',) if mode == 'h2h-join' else ('a',)
@@ -331,7 +331,7 @@ def main():
     args = parser.parse_args()
     try:
         if sys.platform != 'win32':
-            raise ValueError('this preview launcher requires Windows')
+            raise ValueError('this launcher requires Windows')
         root = args.run.resolve()
         if args.mode != 'test':
             address = join_address(args.address) if args.mode == 'h2h-join' else None

@@ -663,7 +663,7 @@ async def run(dd_save=DD_SAVE, *, roster_source=ROSTER_SOURCE, certs=CERTS, cpu_
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=f'{TITLE} local startup service')
     parser.add_argument('--dd-save', type=Path)
-    parser.add_argument('--run-dir', type=Path, help='prepared preview folder with certs, app0 and local state')
+    parser.add_argument('--run-dir', type=Path, help='prepared run folder with certs, app0 and local state')
     args = parser.parse_args()
     if args.run_dir:
         directory = args.run_dir.resolve()

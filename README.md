@@ -4,11 +4,13 @@ MLB The Show 26 on a Windows PC, from your own PS5 copy, with a local stand-in f
 
 This project runs your own decrypted PS5 copy of *MLB The Show 26* (`PPSA30630`, update `01.018.000`) on Windows through [AnyKyty](https://github.com/simnJS/AnyPS5), which is built on AnyPS5 and the Kyty graphics core. It also includes a small server that runs on your own machine and answers the game where the publisher's servers would, so Diamond Dynasty and its single-player modes work without the publisher's servers. Files under `anykyty/` are patches to the GPL-2.0 runtime and share its licence; everything else here is MIT. It contains none of the game's files: you supply your own copy.
 
+**Status: 0.1.4, an early release.** Exhibition, Road to the Show, Franchise and Diamond Dynasty's single-player modes work. Head-to-head is not in yet, and Diamond Quest is not fully tested. See [Known limitations](#known-limitations).
+
 **Community:** join [The Show PC Community on Discord](https://discord.gg/uJ729Q9TYJ) for help and news.
 
 ## Download
 
-Get the latest `show26-preview-*.zip` from [Releases](https://github.com/ChronoRixun/show26-pc/releases). Check its SHA-256 against the release notes, then follow the setup below. The [MLB The Show PC launcher](https://github.com/ChronoRixun/show-pc-launcher) will also offer a Show 26 tile.
+Get the latest `show26-pc-*.zip` from [Releases](https://github.com/ChronoRixun/show26-pc/releases). Check its SHA-256 against the release notes, then follow the setup below. The [MLB The Show PC launcher](https://github.com/ChronoRixun/show-pc-launcher) will also offer a Show 26 tile.
 
 This repository holds the setup and play scripts (`tools/`), the local server (`server/`) and the runtime patch manifests (`anykyty/`). The release ZIP contains the built runtime and its complete corresponding source.
 
@@ -17,7 +19,7 @@ This repository holds the setup and play scripts (`tools/`), the local server (`
 - A Windows 11 x64 PC. Windows 10 compatibility is unverified.
 - A graphics card with a Vulkan 1.3 driver. A minimum graphics card and CPU have yet to be established.
 - **Tested on one PC so far:** NVIDIA GeForce RTX 5070 (driver 621.40), AMD Ryzen 7 5700X, Windows 11. Other graphics cards, including AMD and Intel, are untested; please report how yours does.
-- Python, local certificate setup and optional picture support come with the preview.
+- Python, local certificate setup and optional picture support come in the package.
 - Your own decrypted, extracted PS5 copy of MLB The Show 26, title **PPSA30630**, update **01.018.000**. The extracted folder must contain `eboot.bin`, `sce_sys` and the other game folders.
 - An NTFS drive with at least 4 GiB free for the ZIP, setup and generated files, in addition to your dump. Saves, caches and optional card art take extra space.
 
@@ -30,7 +32,7 @@ This repository holds the setup and play scripts (`tools/`), the local server (`
    .\python\python.exe -B tools\prepare26.py "D:\My Dumps\Show 26\app0"
    ```
 
-   Setup checks your dump, builds the Windows game executable from your own files, and makes a local certificate for the private service. It writes its output to the `game` folder in the preview.
+   Setup checks your dump, builds the Windows game executable from your own files, and makes a local certificate for the local service. It writes its output to the `game` folder in the package folder.
 
 3. Check the setup and start the game.
 
@@ -39,7 +41,7 @@ This repository holds the setup and play scripts (`tools/`), the local server (`
    .\python\python.exe -B tools\play26.py online
    ```
 
-   `online` starts the local service for modes such as Diamond Dynasty. It runs on your PC. Choose `offline` in the command for offline play. This preview has no multiplayer over the internet. Saves and caches stay in `game`. The two-copy head-to-head test on a single PC requires adding `--h2h` on initial setup.
+   `online` starts the local service for modes such as Diamond Dynasty. It runs on your PC. Choose `offline` in the command for offline play. This release has no multiplayer over the internet. Saves and caches stay in `game`. The two-copy head-to-head test on a single PC requires adding `--h2h` on initial setup.
 
 ## Optional Diamond Dynasty cards
 
@@ -48,7 +50,7 @@ The base local roster works offline. To get the public card list, run the same s
 ## Known limitations
 
 - **Diamond Quest** is new and not fully tested. Starting a quest, the board, rolling and moving, and opponent challenges work. Finishing a stadium game and leaving with the treasure (Leave Safely) have not yet been tested in the game.
-- There is no head-to-head play in this preview, and no Marketplace.
+- There is no head-to-head play yet, and no Marketplace.
 - The native box score can show the wrong club names. Scores and rewards are correct.
 - A few cards still use a silhouette instead of a player picture.
 
@@ -56,11 +58,11 @@ The base local roster works offline. To get the public card list, run the same s
 
 `SHA256SUMS.txt` lists the hashes of the files in this package. The game files, publisher card list and pictures come from your own setup.
 
-The local service and preview scripts use the MIT licence. The runtime from the Show 26 branch uses GPL-2.0. Its pinned source and submodule revisions are recorded in `source/build-info.json`. The package includes the local Git source archive in `source/AnyKyty-26.tar.gz`. It leaves out one QuickJS submodule, `test262`, which holds the JavaScript conformance tests. Nothing in the build uses it, so the runtime builds without it. The runtime statically links FFmpeg 7.1.1 under LGPL-2.1-or-later. The remaining notices are in `licenses`, `python/LICENSE.txt` and the picture library's licence under `python-packages`. 
+The local service and the setup and play scripts use the MIT licence. The runtime from the Show 26 branch uses GPL-2.0. Its pinned source and submodule revisions are recorded in `source/build-info.json`. The package includes the local Git source archive in `source/AnyKyty-26.tar.gz`. It leaves out one QuickJS submodule, `test262`, which holds the JavaScript conformance tests. Nothing in the build uses it, so the runtime builds without it. The runtime statically links FFmpeg 7.1.1 under LGPL-2.1-or-later. The remaining notices are in `licenses`, `python/LICENSE.txt` and the picture library's licence under `python-packages`. 
 
 ## Credits
 
-This preview is built on other people's work:
+This project is built on other people's work:
 
 - **AnyKyty** by simnJS (GPL-2.0), built on **AnyPS5** by boykopovar and the **Kyty** graphics core by InoriRus (MIT). Their notices are in `licenses/runtime` and the source archive.
 - **FFmpeg 7.1.1** by the FFmpeg developers (LGPL-2.1-or-later), with the MinGW build recipe from KytyPS5.
@@ -70,6 +72,6 @@ This preview is built on other people's work:
 - **Python 3.14** by the Python Software Foundation (PSF licence, `python/LICENSE.txt`) and **Pillow** by Jeffrey A. Clark and contributors (MIT-CMU).
 - **Mbed TLS** by the Mbed TLS contributors (Apache-2.0 or GPL-2.0-or-later), for the certificate tools.
 
-MLB The Show 26 belongs to its publishers. This preview contains none of the game's files: you supply your own copy.
+MLB The Show 26 belongs to its publishers. This package contains none of the game's files: you supply your own copy.
 
 Extract `source/AnyKyty-26.tar.gz` to find `AnyKyty-26/third-party-sources/ffmpeg-source-mingw-x64.tar.gz`. That tarball contains the exact patched FFmpeg source, LGPL text, build recipe and generated configuration. The upstream reference is in `licenses/ffmpeg/SOURCE.txt`. To relink the runtime with a modified FFmpeg, rebuild the static MinGW x64 libraries using the recipe and configuration in that tarball. Follow `docs/dev/BUILD.md` in the runtime source archive and set `FFMPEG_PREBUILT_DIR` to the directory containing the rebuilt FFmpeg `include/` and `lib/` directories.
