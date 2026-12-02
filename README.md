@@ -10,7 +10,7 @@ This project runs your own decrypted PS5 copy of *MLB The Show 26* (`PPSA30630`,
 
 ## Download
 
-Get the latest `show26-pc-*.zip` from [Releases](https://github.com/ChronoRixun/show26-pc/releases). Check its SHA-256 against the release notes, then follow the setup below. The [MLB The Show PC launcher](https://github.com/ChronoRixun/show-pc-launcher) will also offer a Show 26 tile.
+Get the latest `show26-pc-*.zip` from [Releases](https://github.com/ChronoRixun/show26-pc/releases). Check its SHA-256 against the release notes, then follow the setup below. Or use [the show-pc launcher](https://github.com/ChronoRixun/show-pc-launcher/releases) 1.2.0 or later: its Show 26 tile checks your dump, sets up the package and starts the game and the local server.
 
 This repository holds the setup and play scripts (`tools/`), the local server (`server/`) and the runtime patch manifests (`anykyty/`). The release ZIP contains the built runtime and its complete corresponding source.
 
