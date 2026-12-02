@@ -1,0 +1,25 @@
+format = 1
+
+[[patch]]
+name = "show26_direct_rematch_host"
+target = "input.elf"
+va = 0xd3de4a
+expected = "e841000000"
+value = "e875e2feff"
+description = "Route hidden host startup through the fresh connected-flag reset"
+
+[[patch]]
+name = "show26_direct_rematch_join"
+target = "input.elf"
+va = 0xd3de68
+expected = "e853020000"
+value = "e857e2feff"
+description = "Route hidden join startup through the fresh connected-flag reset"
+
+[[patch]]
+name = "show26_direct_rematch_reset_thunk"
+target = "input.elf"
+va = 0xd2c0c4
+expected = "80fa07beffffffff0f42f239ce75120fb773086685f6740966ffce66897308758f"
+value = "c687940200000083bf90000000017505e9b71d0100e9e21f010090909090909090"
+description = "Requires the ping-ownership manifest, whose send path bypasses this old tail. Clear cfg+0x294 before role startup"

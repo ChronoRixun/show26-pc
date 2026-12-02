@@ -1,0 +1,111 @@
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import dd_economy as economy
+import dd_exchanges as exchange
+from dd import DiamondDynasty, load_catalogue
+from olserver import ROSTER_SOURCE
+
+
+class CollectionAndExchangeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.catalogue = load_catalogue(ROSTER_SOURCE)
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.path = Path(temporary.name) / 'profile.json'
+        self.dd = DiamondDynasty(self.path, self.catalogue)
+        self.call('arena_team.create', name='Local')
+
+    def call(self, route, **params):
+        return ET.fromstring(self.dd.reply(route, params))
+
+    def restart(self):
+        self.dd = DiamondDynasty(self.path, self.catalogue)
+
+    def test_group_list_live_series_tree_and_recorded_braves_thresholds(self):
+        groups = self.call('collection.view_groups').findall('collection_groups/collection_group')
+        self.assertEqual(len(groups), 17)  # Includes the existing local Starter Infield group.
+        live = self.call('collection.view_live_series')
+        self.assertEqual(len(live.findall('live_series/league/division/team')), 30)
+        tiles = self.call('collection.view_collections', collection_group_id=exchange.LIVE_GROUP)
+        self.assertEqual(len(tiles.findall('collections/collection')), 39)
+        braves = self.call('collection.view', collection_id=27215).find('collection')
+        self.assertEqual(len(braves.findall('items/item')), 40)
+        self.assertEqual([int(row.get('qty_required')) for row in braves.findall('rewards/reward')],
+                         [40, 30, 20, 10])
+
+    def test_bulk_collection_pays_every_crossed_tier_once(self):
+        definition = exchange.COLLECTIONS[27215]
+        members = exchange.collection_members(self.dd, definition)
+        state = dict(self.dd.state)
+        for item in members[:20]:
+            economy.give_item(state, item)
+        self.dd.save(state)
+        values = ','.join(map(str, members[:20]))
+        result = self.call('collection.advance', collection_id=definition.id, item_ids=values).find('collection')
+        self.assertEqual(result.find('rewards').get('progress_current'), '20')
+        self.assertEqual(len(result.findall("rewards/reward[@has_collected='true']")), 2)
+        self.assertEqual(economy.wallet(self.dd.state), 5300)
+        self.assertEqual(len(exchange.locked_ids(self.dd, self.dd.state)), 20)
+        self.assertTrue(set(members[:20]) <= self.dd.owned(self.dd.state))
+        saved = self.path.read_bytes()
+        self.restart()
+        self.call('collection.advance', collection_id=definition.id, item_ids=values)
+        self.assertEqual(self.path.read_bytes(), saved)
+
+    def test_exchange_removes_cards_and_credits_points_once_after_restart(self):
+        self.assertEqual([exchange.value(ovr) for ovr in range(51, 65)], [100]*10+[106, 128, 156, 191])
+        options = self.call('mission.view_groups', mission_group_category='exchange')
+        self.assertEqual(len(options.findall('mission_groups/mission_group')), 3)
+        rule = exchange.EXCHANGES[exchange.COMMON]
+        base = self.dd.base_owned(self.dd.state)
+        inventory = [card.item for card in self.dd.cards.values()
+                     if card.rank <= 60 and not card.imported and card.item not in base][:23]
+        self.assertEqual(len(inventory), 23)
+        state = dict(self.dd.state)
+        for item in inventory:
+            economy.give_item(state, item)
+        self.dd.save(state)
+        feed = self.call('mission.view_exchange', mission_id=rule.id).find('feed')
+        self.assertEqual((feed.get('page'), feed.get('total_pages')), ('1', '3'))
+        self.assertEqual(feed.find('mission').get('max_progress'), '2250')
+        self.assertEqual(len(feed.findall('items/item[@feed_value="100"]')), 8)
+        ids = ','.join(map(str, inventory))
+        args = dict(mission_id=rule.id, item_ids=ids, item_qtys=','.join('1' for _ in inventory))
+        before = self.path.read_bytes()
+        with self.assertRaises(economy.DDRequestError):
+            self.call('mission.advance', mission_id=rule.id, item_ids=inventory[0], item_qtys='1')
+        self.assertEqual(self.path.read_bytes(), before)
+        receipt = self.call('mission.advance', **args).find('advancement_results')
+        self.assertEqual(receipt.get('exchange_points'), '2300')
+        self.assertFalse(set(inventory) & self.dd.owned(self.dd.state))
+        self.assertEqual(self.dd.state['dd_exchanges']['points'][str(rule.id)], 2300)
+        self.assertEqual(sum(p['product'] == exchange.BRONZE for p in self.dd.state['packs'].values()), 1)
+        self.assertEqual(self.dd.state['progression']['stars'], 5)
+        saved = self.path.read_bytes()
+        self.restart()
+        self.call('mission.view_exchange', mission_id=rule.id)
+        reverse = dict(args, item_ids=','.join(map(str, reversed(inventory))))
+        replay = self.call('mission.advance', **reverse).find('advancement_results')
+        self.assertEqual(replay.attrib, receipt.attrib)
+        self.assertEqual(self.path.read_bytes(), saved)
+
+    def test_last_collected_copy_is_protected_but_spare_remains_available(self):
+        rule = exchange.EXCHANGES[exchange.STARTER_EXCHANGE]
+        definition = exchange.COLLECTIONS[27251]
+        base = self.dd.base_owned(self.dd.state)
+        item = next(item for item in exchange.collection_members(self.dd, definition) if item not in base)
+        state = dict(self.dd.state)
+        economy.give_item(state, item)
+        self.dd.save(state)
+        self.call('collection.advance', collection_id=definition.id, item_ids=item)
+        self.assertNotIn(item, exchange.eligible(self.dd, self.dd.state, rule))
+        state = dict(self.dd.state)
+        economy.give_item(state, item)
+        self.dd.save(state)
+        self.assertEqual(exchange.eligible(self.dd, self.dd.state, rule)[item][0], 1)

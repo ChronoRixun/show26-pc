@@ -1,0 +1,59 @@
+diff --git a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterImage.cpp b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterImage.cpp
+index f0c29fe..00556b6 100644
+--- a/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterImage.cpp
++++ b/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterImage.cpp
+@@ -1256,7 +1256,13 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
+ 			return state.program.info.images[resource].dimension == ImageDimension::Dim3D;
+ 		};
+ 		const auto& indirect_images = state.program.info.images[mem.resource].indirect_resources;
+-		if (multisampled(mem.resource) || std::ranges::any_of(indirect_images, multisampled)) {
++		const auto sample_zero = [&state](uint32_t resource) {
++			return state.program.info.images[resource].dimension == ImageDimension::Dim2DMsaa;
++		};
++		const bool msaa_sample_zero = op == IR::ValueOpcode::ImageSampleRaw && !dref &&
++		                              sample_zero(mem.resource) && indirect_images.empty();
++		if (!msaa_sample_zero &&
++		    (multisampled(mem.resource) || std::ranges::any_of(indirect_images, multisampled))) {
+ 			ctx.Fail(inst, "samples a multisampled image");
+ 			return;
+ 		}
+@@ -1382,6 +1388,39 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
+ 		const auto samplers = LoadImageSamplers(ctx, inst);
+ 		const auto EmitSample = [&](uint32_t resource, uint32_t array_index, uint32_t result_type) {
+ 			const auto& candidate = state.program.info.images[resource];
++			if (msaa_sample_zero && candidate.dimension == ImageDimension::Dim2DMsaa) {
++				// Local Show 26 patch: image_sample of a 2D multisampled resource reads sample 0
++				// of the texel under the coordinate (point sampled) instead of stopping.
++				const auto f32        = TypeF32(state);
++				const auto u32        = TypeU32(state);
++				const auto descriptor = LoadImageDescriptor(state, resource, 0u, array_index);
++				state.builder.RequireCapability(spv::CapabilityImageQuery);
++				const auto size = state.builder.AllocateId();
++				state.builder.AddFunction(spv::OpImageQuerySize, TypeU32Vector(state, 2), size,
++				                          descriptor);
++				uint32_t texel[2];
++				for (uint32_t component = 0; component < 2u; component++) {
++					const auto extent = state.builder.AllocateId();
++					state.builder.AddFunction(spv::OpCompositeExtract, u32, extent, size, component);
++					const auto extent_f = Unary(state, spv::OpConvertUToF, f32, extent);
++					const auto scaled   = Binary(state, spv::OpFMul, f32,
++					                             AddressF32(ctx, mem, *address, layout.coord + component),
++					                             extent_f);
++					const auto floored  = EmitGlsl<GLSLstd450Floor, IR::Type::F32>(state, scaled);
++					const auto last     = Binary(state, spv::OpFSub, f32, extent_f,
++					                             ConstantF32Value(state, 1.0f));
++					const auto clamped  = EmitGlsl<GLSLstd450FClamp, IR::Type::F32>(
++					    state, floored, ConstantF32Value(state, 0.0f), last);
++					texel[component]    = Unary(state, spv::OpConvertFToU, u32, clamped);
++				}
++				const auto coord = state.builder.AllocateId();
++				state.builder.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 2), coord,
++				                          texel[0], texel[1]);
++				const auto fetched = state.builder.AllocateId();
++				state.builder.AddFunction(spv::OpImageFetch, result_type, fetched, descriptor, coord,
++				                          spv::ImageOperandsSampleMask, ConstantU32(state, 0));
++				return fetched;
++			}
+ 			const auto sampler = samplers[candidate.numeric_class != Prospero::TextureNumericClass::Float];
+ 			auto sample_operands = operands;
+ 			auto sample_operand_count = operand_count;

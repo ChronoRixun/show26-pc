@@ -1,0 +1,229 @@
+import asyncio
+import io
+import json
+import ssl
+import struct
+import unittest
+from hashlib import md5
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from xml.etree import ElementTree as ET
+from zipfile import ZipFile
+
+from card_art_runtime import ArtBundle, fallback_uuids, package_card
+from dd import DiamondDynasty, load_catalogue
+from dd_economy import give_item
+from olserver import CERTS, ROSTER_SOURCE, handle_https, server_context, service_reply
+from test_card_import26 import sample_card
+
+
+UUID = 'd65d49940d286531a8dc19b84a93581d'
+WEBP = bytes.fromhex('5249464612000000574542505650384c050000002f0000000000')
+
+
+def write_portrait(root, stem, pixel_byte):
+    folder = root / 'PS5/UI/ART/ACTIONSHOTS'
+    folder.mkdir(parents=True, exist_ok=True)
+    header = bytearray(448)
+    header[:8] = b'TX12PS5\0'
+    header[0x30:0x30+len(stem)] = stem.encode('ascii')
+    struct.pack_into('<IHH', header, 0x80, 98304, 372, 512)
+    struct.pack_into('<III', header, 0x154, 448, 256, 5)
+    (folder / (stem + '.TEX')).write_bytes(header + bytes([pixel_byte]) * 98304)
+
+
+class CardArtRuntimeTest(unittest.TestCase):
+    def test_reviewed_portrait_zip_keeps_native_live_border_and_separate_texture(self):
+        live = 'deab5caf2dc94776c992f7fec5e2fe62'
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            package_card(root, live, WEBP)
+            package_card(root, live, WEBP, live_portrait=True)
+            with self.assertRaisesRegex(ValueError, 'unreviewed Live portrait'):
+                package_card(root, UUID, WEBP, live_portrait=True)
+            bundle = ArtBundle.load(root, active={live})
+            self.assertEqual(len(bundle.downloads), 1)
+            self.assertEqual(bundle.bindings[live].border_style, 0)
+            texture = ET.fromstring(bundle.textures).find('texture')
+            self.assertEqual(texture.get('name'), bundle.bindings[live].name)
+            self.assertIn('-live-', texture.get('content_url'))
+            (root / f'{live}-live.zip').write_bytes(b'invalid')
+            bundle = ArtBundle.load(root, active={live}, log=lambda message: None)
+            self.assertEqual(bundle.bindings[live].border_style, 4)
+            self.assertNotEqual(bundle.bindings[live].name, texture.get('name'))
+
+    def test_reviewed_tex_alias_requires_the_expected_roster_id_and_payload(self):
+        heyward = '38287f1a7cc04a5bcdb0b3293bdb221c'
+        hamel = 'c00ee324eb592491104add2a49780ca1'
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            index = root / 'coverage.csv'
+            index.write_text(
+                'uuid,roster_player_id,series,art_source,disc_path,shared_publisher_base\n'
+                f'{heyward},14154,Live,publisher_placeholder,,1\n'
+                f'{hamel},12345,Live,publisher_placeholder,,1\n', encoding='utf-8')
+            write_portrait(root, 'ACTIONGENERIC', 1)
+            write_portrait(root, 'HEYWARD_JASON', 2)
+            write_portrait(root, 'HAMEL_DOMINIC', 2)
+            identities = [SimpleNamespace(player_id=player, first='Jason', last='Heyward')
+                          for player in (14154, 16832)]
+            bundle = ArtBundle.load(root, app0=root, coverage=index, identities=identities)
+            self.assertEqual(set(bundle.bindings), {heyward})
+            self.assertEqual(bundle.bindings[heyward].handle, 'HEYWARD_JASON')
+            write_portrait(root, 'HEYWARD_JASON', 1)
+            bundle = ArtBundle.load(root, app0=root, coverage=index, identities=identities)
+            self.assertFalse(bundle.bindings)
+
+    def test_shared_website_silhouette_can_use_unique_mounted_webp(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            index = root / 'coverage.csv'
+            index.write_text(
+                'uuid,roster_player_id,series,art_source,disc_path,shared_publisher_base\n'
+                f'{UUID},1,Live,publisher_placeholder,,1\n'
+                f'{"a"*32},2,Live,publisher_placeholder,,1\n', encoding='utf-8')
+            live = root / 'CROSS/LIVE'
+            live.mkdir(parents=True)
+            (live / 'AS_PLAYER_SAMPLE_42.WEBP').write_bytes(WEBP)
+            (live / 'AS_NAME_COMMON_43.WEBP').write_bytes(WEBP)
+            identities = [SimpleNamespace(player_id=1, first='Sample', last='Player'),
+                          SimpleNamespace(player_id=2, first='Common', last='Name'),
+                          SimpleNamespace(player_id=3, first='Common', last='Name')]
+            bundle = ArtBundle.load(root / 'packages', app0=root, coverage=index, identities=identities)
+            self.assertEqual(set(bundle.bindings), {UUID})
+            self.assertEqual(bundle.bindings[UUID].name, 'as_PLAYER_SAMPLE_42')
+            self.assertEqual(bundle.bindings[UUID].border_style, 0)
+            self.assertFalse(bundle.downloads)
+
+    def test_stock_live_cards_use_real_tex_or_the_matching_website_zip(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            index = root / 'coverage.csv'
+            index.write_text(
+                'uuid,roster_player_id,series,art_source,disc_path,shared_publisher_base\n'
+                f'{UUID},1,Live,disc_portrait_candidate,PS5/UI/ART/ACTIONSHOTS/NEWCOMB_SEAN.TEX,0\n'
+                f'{"a"*32},2,Live,disc_portrait_candidate,PS5/UI/ART/ACTIONSHOTS/GURRIELJR_LOURDES.TEX,0\n'
+                f'{"b"*32},3,Live,disc_portrait_candidate,PS5/UI/ART/ACTIONSHOTS/MISSING_TEX.TEX,0\n',
+                encoding='utf-8')
+            write_portrait(root, 'ACTIONGENERIC', 1)
+            write_portrait(root, 'NEWCOMB_SEAN', 1)
+            write_portrait(root, 'GURRIELJR_LOURDES', 2)
+            package_card(root, UUID, WEBP)
+            package_card(root, 'a' * 32, WEBP)
+            self.assertEqual(fallback_uuids(index, app0=root), [UUID, 'b' * 32])
+            roster = [SimpleNamespace(player_id=1, first='Sean', last='Newcomb'),
+                      SimpleNamespace(player_id=2, first='Lourdes', last='Gurriel Jr.')]
+            bundle = ArtBundle.load(root, app0=root, coverage=index, roster=roster)
+            self.assertEqual(len(bundle.downloads), 1)
+            self.assertEqual(bundle.roster_bindings[1], bundle.bindings[UUID])
+            self.assertEqual(bundle.roster_bindings[2].handle, 'GURRIELJR_LOURDES')
+            self.assertIsNone(bundle.roster_bindings[2].id)
+
+    def test_coverage_selects_only_playable_distinct_fallbacks(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            index = root / 'disc-coverage.csv'
+            index.write_text(
+                'uuid,roster_player_id,series,art_source,disc_path,shared_publisher_base\n'
+                f'{UUID},1,Live,website_face,,0\n'
+                f'{"a"*32},2,Topps Now,disc_face,CROSS/LIVE/AS_TN_SAMPLE_PLAYER_42.WEBP,0\n'
+                f'{"b"*32},3,Live,disc_portrait_candidate,PS5/UI/ART/ACTIONSHOTS/SAMPLE_PLAYER.TEX,0\n'
+                f'{"c"*32},4,Live,publisher_placeholder,,1\n'
+                f'{"e"*32},,Live,website_face,,0\n'
+                f'{"f"*32},5,Live,disc_face,../../AS_ESCAPE_4.WEBP,0\n', encoding='utf-8')
+            for asset in ('CROSS/LIVE/AS_TN_SAMPLE_PLAYER_42.WEBP', 'PS5/UI/ART/ACTIONSHOTS/SAMPLE_PLAYER.TEX'):
+                target = root / asset
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.touch()
+            write_portrait(root, 'SAMPLE_PLAYER', 2)
+            self.assertEqual(fallback_uuids(index), [UUID])
+            bundle = ArtBundle.load(root / 'packages', app0=root, coverage=index)
+            self.assertEqual(set(bundle.bindings), {'a'*32, 'b'*32})
+            special = bundle.bindings['a'*32]
+            portrait = bundle.bindings['b'*32]
+            self.assertEqual((special.name, special.border_style), ('as_TN_SAMPLE_PLAYER_42', 4))
+            self.assertEqual((portrait.handle, portrait.id, portrait.border_style), ('SAMPLE_PLAYER', None, 0))
+            self.assertFalse(bundle.downloads)
+            self.assertEqual(bundle.textures, '')
+
+    def test_corrupt_or_unmapped_zip_is_omitted(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / f'{UUID}.zip').write_bytes(b'invalid')
+            package_card(root, 'a' * 32, WEBP)
+            messages = []
+            bundle = ArtBundle.load(root, active={UUID}, log=messages.append)
+            self.assertFalse(bundle.bindings)
+            self.assertFalse(bundle.downloads)
+            self.assertEqual(len(messages), 1)
+
+    def test_inventory_and_detail_keep_the_same_card_texture(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            catalogue = root / 'items.json'
+            catalogue.write_text(json.dumps([sample_card(uuid=UUID, name='Aaron Judge', series='Spotlight',
+                series_id=10047, team='Yankees', team_short_name='NYY', display_position='RF',
+                height='6\'7"', locations=['THE SHOW PACK'])]), encoding='utf-8')
+            dd = DiamondDynasty(root / 'state.json', load_catalogue(ROSTER_SOURCE, imported_path=catalogue))
+            dd.reply('arena_team.create', {})
+            card = next(card for card in dd.cards.values() if card.imported is not None)
+            give_item(dd.state, card.item)
+            package_card(root, UUID, WEBP)
+            dd.bind_card_art(ArtBundle.load(root).bindings)
+            dd.save(dd.state)
+            self.assertNotIn('art', dd.state['imported_cards'][str(card.item)])
+            rows = ET.fromstring(dd.reply('inventory.view_collection',
+                                         {'filter_series': 'Spotlight', 'filter_type': 'Mlb Player'}))
+            inventory = rows.find('items/item')
+            detail = ET.fromstring(dd.reply('inventory.view_item', {'item_id': card.item})).find('player')
+            self.assertEqual(inventory.get('uuid'), UUID)
+            for field in ('id', 'rank', 'actionshot_handle', 'actionshot_id', 'border_style', 'quantity', 'no_sell'):
+                self.assertEqual(inventory.get(field), detail.get(field))
+            self.assertNotEqual(detail.get('actionshot_handle'), 'ACTIONGENERIC')
+            self.assertIn('ovr|', detail.get('attribute_names'))
+
+    def test_login_texture_and_download_agree(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            package_card(root, UUID, WEBP)
+            bundle = ArtBundle.load(root)
+            art = bundle.bindings[UUID]
+            response = service_reply('mlb_login.post_update', art=bundle)
+            texture = ET.fromstring(response).find('.//textures/texture')
+            self.assertEqual(texture.get('name'), f'as_{art.handle}_{art.id}')
+            url = texture.get('content_url')
+            self.assertTrue(url.startswith('https://localhost:10443/'))
+            body = bundle.downloads[url.removeprefix('https://localhost:10443')]
+            self.assertEqual(texture.get('md5'), md5(body, usedforsecurity=False).hexdigest())
+            with ZipFile(io.BytesIO(body)) as archive:
+                self.assertEqual(archive.namelist(), [texture.get('name') + '.webp'])
+                self.assertEqual(archive.read(archive.namelist()[0]), WEBP)
+
+
+class CardArtHttpsTest(unittest.IsolatedAsyncioTestCase):
+    async def test_only_registered_texture_zip_is_served(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            package_card(root, UUID, WEBP)
+            bundle = ArtBundle.load(root)
+            [route] = bundle.downloads
+            web = await asyncio.start_server(
+                lambda reader, writer: handle_https(reader, writer, lambda msg: None, bundle.downloads),
+                '127.0.0.1', 0, ssl=server_context(),
+            )
+            trust = ssl.create_default_context(cafile=str(CERTS / 'ca.pem'))
+            async with web:
+                for suffix, status in (('', b'200 OK'), ('-missing', b'404 Not Found')):
+                    reader, writer = await asyncio.open_connection(
+                        '127.0.0.1', web.sockets[0].getsockname()[1], ssl=trust, server_hostname='localhost')
+                    try:
+                        writer.write(f'GET {route}{suffix} HTTP/1.1\r\nHost: localhost\r\n\r\n'.encode('ascii'))
+                        await writer.drain()
+                        header = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 2)
+                        self.assertIn(status, header)
+                        body = await asyncio.wait_for(reader.read(), 2)
+                        self.assertEqual(body, b'{}' if suffix else bundle.downloads[route])
+                    finally:
+                        writer.close()
+                        await writer.wait_closed()

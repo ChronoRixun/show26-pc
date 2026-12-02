@@ -1,0 +1,9 @@
+format = 1
+
+[[patch]]
+name = "show26_direct_ping_ownership"
+target = "input.elf"
+va = 0xd2c057
+expected = "0fb6430b418b4e240fb6530a41bfffffffff83f807410f43c739c8755080fa07440f42fa4139cf750fc4c17a104424184189c7c5fa114304"
+value = "41bfffffffff31ff418b7608e85858010084c0742366837b0800747266ff4b08746cc4c17a10442418c5fa11430490909090909090909090"
+description = "Batting peer echoes without restamping; fielding peer counts rounds and stamps its own clock"

@@ -1,0 +1,25 @@
+format = 1
+
+[[patch]]
+name = "show26_direct_join_startup_disconnect"
+target = "input.elf"
+va = 0xc74275
+expected = "e8668beeff"
+value = "e830b36401"
+description = "Route only the hidden join start through the pending-disconnect reset"
+
+[[patch]]
+name = "show26_direct_host_startup_disconnect"
+target = "input.elf"
+va = 0xc74306
+expected = "e8d58aeeff"
+value = "e89fb26401"
+description = "Route only the hidden host start through the pending-disconnect reset"
+
+[[patch]]
+name = "show26_direct_startup_disconnect_thunk"
+target = "input.elf"
+va = 0x22bf5aa
+expected = "cccccccccccccccccccccccccccccccccc"
+value = "66817e080d7a7504c6471f00e925d889fe"
+description = "On port 3450 clear session byte +0x1f once before the original RDP factory"

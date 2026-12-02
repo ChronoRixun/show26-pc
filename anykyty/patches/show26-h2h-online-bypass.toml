@@ -1,0 +1,53 @@
+format = 1
+
+# TEST VARIANT ONLY (plan step 7d): after the local server's MatchResult, skip the stock game-control
+# session and let the Online Rated module queue run to its end, as Show 23's in-game S3 bypass did.
+# These edits are unconditional, so an image carrying them cannot play a stock online match.
+
+[[patch]]
+name = "show26_h2h_joinmatch_no_game_control"
+target = "input.elf"
+va = 0xb89d23
+expected = "ff5130"
+value = "909090"
+description = "JoinMatch begin does not open the game-control stream (netmgr slot +0x30)"
+
+[[patch]]
+name = "show26_h2h_joinmatch_done"
+target = "input.elf"
+va = 0xb8a050
+expected = "554889e54156"
+value = "b801000000c3"
+description = "CChallengeModuleJoinMatch update reports done"
+
+[[patch]]
+name = "show26_h2h_start_done"
+target = "input.elf"
+va = 0xb8beb0
+expected = "488b06488d15"
+value = "b801000000c3"
+description = "CChallengeModuleStart update reports done"
+
+[[patch]]
+name = "show26_h2h_user_settings_done"
+target = "input.elf"
+va = 0xb8b470
+expected = "554889e54157"
+value = "b801000000c3"
+description = "CChallengeModuleUserSettings update reports done"
+
+[[patch]]
+name = "show26_h2h_audio_unlockables_done"
+target = "input.elf"
+va = 0xb8b560
+expected = "554889e5e847"
+value = "b801000000c3"
+description = "CChallengeModuleAudioUnlockables update reports done"
+
+[[patch]]
+name = "show26_h2h_syncup_done"
+target = "input.elf"
+va = 0xb8f320
+expected = "488d05716dd1"
+value = "b801000000c3"
+description = "CChallengeModuleSyncUp update reports done"

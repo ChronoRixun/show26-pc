@@ -1,0 +1,154 @@
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+from dd import DDRequestError, DiamondDynasty, load_catalogue, load_clubs, load_players
+from dd_economy import GOLD_STARTER, STARTING_STUBS
+from olserver import ROSTER_SOURCE
+
+
+class DiamondDynastyTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.catalogue = load_catalogue(ROSTER_SOURCE)
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / 'state.json'
+        self.dd = DiamondDynasty(self.path, self.catalogue)
+
+    def request(self, route, **params):
+        return ET.fromstring(self.dd.reply(route, params))
+
+    def create(self):
+        return self.request('arena_team.create', name='Loopback', location='Local', abbreviation='LOC')
+
+    def lineup(self):
+        return self.request('arena_squad.view_lineup').find('arena_lineups')
+
+    def test_team_and_legal_squad_persist(self):
+        self.assertEqual(self.request('arena_team.check_arena_state').get('has_team'), '0')
+        self.assertEqual(self.create().find('arena_team').get('id'), '10001')
+        uniform = self.request('arena_team.update_uniform', home_uniform_id=10001,
+                               away_uniform_id=-1, uniform_cap_home=[1, 2, 3]).find('uniforms')
+        self.assertEqual(uniform.get('home_uniform_id'), '10001')
+        lineup = self.lineup()
+        self.assertEqual([len(lineup.findall(f'{group}/position')) for group in
+                          ('lineup', 'bench', 'starters', 'relief')], [9, 4, 5, 8])
+        before = [row.get('id') for row in lineup.findall('lineup/position')]
+        self.assertEqual(len({row.get('roster_player_id') for row in lineup.findall('*/position')}), 26)
+        self.request('arena_squad.swap_player', type1='lineup', type2='lineup', slot_from='0', slot_to='1')
+        self.dd = DiamondDynasty(self.path, self.catalogue)
+        self.create()
+        after = [row.get('id') for row in self.lineup().findall('lineup/position')]
+        self.assertEqual(after, before[1::-1] + before[2:])
+
+    def test_active_roster_includes_position_players(self):
+        self.create()
+        players = self.request('arena_team.view').find('arena_players')
+        roster = players.findall('arena_player')
+        self.assertEqual(len(roster), 26)
+        # The explicit profile reader returns before assigning the primary position
+        # if any of its mandatory biographical fields are missing.
+        required = {
+            'first_name_id', 'last_name_id', 'age', 'throw_hand', 'bat_hand', 'weight',
+            'height', 'jersey_number', 'original_jersey_number', 'ethnicity', 'position',
+            'role', 'player_icon', 'has_actionshot', 'birthplace', 'anim_walkup',
+            'anim_take_pitch_strike', 'anim_practice_swing', 'anim_stride', 'anim_take_pitch',
+            'anim_miss', 'anim_follow_through', 'anim_batting_style', 'anim_home_run_celeb',
+            'anim_pitching_style', 'anim_homerun_left', 'anim_homerun_right', 'years_pro',
+            'mlb_service_years', 'mlb_service_days', 'i_am_legend',
+            *(f'secondary_pos_{pos}' for pos in 'sp rp cp c 1b 2b 3b ss lf cf rf'.split()),
+        }
+        self.assertTrue(all(required <= row.attrib.keys() for row in roster))
+        raleigh = self.dd.cards[self.dd.reward].game_fields()
+        self.assertEqual((raleigh['weight'], raleigh['jersey_number'], raleigh['position']), (235, 29, 1))
+        attrs = dict(zip(players.get('attribute_names').split('|'),
+                         raleigh['player_attributes'].split('|'), strict=True))
+        self.assertEqual((attrs['ovr'], attrs['CONTACT_LEFT'], attrs['PITCH_TYPE_0']), ('98', '82', '0'))
+        self.assertEqual(len(attrs['hit_zones'].split(',')), 3)
+        hitters = [row for row in roster if row.get('position') != '0']
+        self.assertEqual(len(hitters), 13)
+        self.assertTrue(all(row.get('pitching_role') == '0' and row.get('pitching_position') == '0'
+                            and row.get('is_active') == 'true' for row in hitters))
+        designated = next(row for row in hitters if row.get('rwdh_pos') == '9')
+        self.assertGreaterEqual(int(designated.get('position')), 1)
+        self.assertLess(int(designated.get('position')), 9)
+
+    def test_cpu_setup_uses_local_club_roster(self):
+        players = load_players(ROSTER_SOURCE)
+        self.dd.clubs = load_clubs(ROSTER_SOURCE, players)
+        self.create()
+        levels = self.request('arena_team.view_cpu_teams').findall('vscpu_value/skill_level')
+        self.assertEqual(len(levels), 5)
+        self.assertEqual([int(row.get('team_id')) for row in levels[0].findall('team')], list(range(30)))
+        reply = self.request('arena_team.view_by_team', team_id=0)
+        self.assertEqual(reply.find('arena_team').get('name'), 'Orioles')
+        roster = reply.findall('arena_players/arena_player')
+        self.assertEqual(len({row.get('roster_player_id') for row in roster}), 26)
+        self.assertEqual(sum(row.get('position') != '0' for row in roster), 13)
+        options = self.request('game_option.view', game_type='ARENA').find('game_options')
+        self.assertEqual(options.get('innings'), '1')
+        game = self.request('game_player.create_game_and_join_server_cpu', team_id_away=0,
+                            team_id_home=10001).find('game')
+        self.assertEqual(game.get('id'), '1')
+
+    def test_starter_pack_receipt_and_assignment(self):
+        self.create()
+        pack = next(row for row in self.request('inventory.view_packs').findall('items/item')
+                    if row.get('name') == 'DD Starter Pack')
+        item = int(pack.get('item_id'))
+        before = self.path.read_bytes()
+        with self.assertRaises(DDRequestError):
+            self.request('arena_squad.assign_player', type='starters', slot=0, item_mlb_player_id=GOLD_STARTER)
+        self.assertEqual(self.path.read_bytes(), before)
+        first = self.request('inventory.open_pack', item_id=item).find('items/item')
+        opened = self.path.read_bytes()
+        self.dd = DiamondDynasty(self.path, self.catalogue)
+        repeat = self.request('inventory.open_pack', item_id=item).find('items/item')
+        self.assertEqual(self.path.read_bytes(), opened)
+        self.assertEqual(first.attrib, repeat.attrib)
+        self.assertEqual(first.get('quantity'), '1')
+        remaining = self.request('inventory.view_packs').findall('items/item')
+        self.assertEqual([row.get('name') for row in remaining], ['The Show Pack'])
+        self.request('arena_squad.assign_player', type='starters', slot=0, item_mlb_player_id=first.get('id'))
+        self.dd = DiamondDynasty(self.path, self.catalogue)
+        self.assertEqual(self.lineup().find('starters/position').get('id'), first.get('id'))
+
+    def test_starter_collection_survives_reconnect_and_pays_once(self):
+        self.create()
+        group = self.request('collection.view_groups').find('collection_groups/collection_group')
+        tile = self.request('collection.view_collections', collection_group_id=group.get('id')).find(
+            'collections/collection')
+        collection_id = tile.get('id')
+        detail = self.request('collection.view', collection_id=collection_id).find('collection')
+        ids = [row.get('id') for row in detail.findall('items/item')]
+        self.assertEqual(len(ids), 3)
+        self.assertEqual(detail.get('complete'), '0')
+        self.assertEqual([row.get('is_collectable') for row in detail.findall('items/item')], ['1'] * 3)
+        self.assertEqual(len(self.request('collection.view_collect_all', collection_id=collection_id)
+                             .findall('items/available/item')), 3)
+        before = self.path.read_bytes()
+        with self.assertRaises(DDRequestError):
+            self.request('collection.advance', collection_id=collection_id, item_ids=f'{ids[0]},999')
+        self.assertEqual(self.path.read_bytes(), before)
+        self.request('collection.advance', collection_id=collection_id, item_ids=ids[0])
+        self.assertEqual(int(self.request('universal_profile.view_currency').find('wallet').get('currency')),
+                         STARTING_STUBS)
+        self.dd = DiamondDynasty(self.path, self.catalogue)
+        claimed = self.request('collection.advance', collection_id=collection_id, item_ids=','.join(ids))
+        self.assertEqual(claimed.find('collection').get('complete'), '1')
+        self.assertEqual(claimed.find('collection/rewards/reward').get('has_collected'), 'true')
+        self.assertEqual(int(self.request('universal_profile.view_currency').find('wallet').get('currency')),
+                         STARTING_STUBS + 100)
+        saved = self.path.read_bytes()
+        self.dd = DiamondDynasty(self.path, self.catalogue)
+        retry = self.request('collection.advance', collection_id=collection_id, item_ids=','.join(ids))
+        self.assertEqual(retry.find('collection').get('is_complete'), 'true')
+        self.assertEqual(self.path.read_bytes(), saved)
+
+
+if __name__ == '__main__':
+    unittest.main()

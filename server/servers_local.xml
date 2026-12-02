@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<servers>
+    <server name="Local 26" short_name="prod" maintenance_loc="https://localhost:10443/maint/message.json">
+        <auth address="127.0.0.1" port="10026"/>
+        <session address="127.0.0.1" port="10026"/>
+    </server>
+</servers>

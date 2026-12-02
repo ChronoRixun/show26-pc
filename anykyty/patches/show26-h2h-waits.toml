@@ -1,0 +1,33 @@
+format = 1
+
+[[patch]]
+name = "show26_direct_host_connected_wait"
+target = "input.elf"
+va = 0xd3df82
+expected = "74fc"
+value = "74e8"
+description = "Host wait retries at the load of cfg+0x294"
+
+[[patch]]
+name = "show26_direct_host_ready_wait"
+target = "input.elf"
+va = 0xd3dfa4
+expected = "75da"
+value = "75c6"
+description = "Host secondary wait also reloads connection and readiness"
+
+[[patch]]
+name = "show26_direct_join_connected_wait"
+target = "input.elf"
+va = 0xd3e232
+expected = "74fc"
+value = "74df"
+description = "Join wait retries at the load of cfg+0x294"
+
+[[patch]]
+name = "show26_direct_join_ready_wait"
+target = "input.elf"
+va = 0xd3e253
+expected = "75db"
+value = "75be"
+description = "Join secondary wait also reloads connection and readiness"

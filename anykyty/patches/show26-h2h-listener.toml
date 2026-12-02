@@ -1,0 +1,17 @@
+format = 1
+
+[[patch]]
+name = "show26_direct_listener_address"
+target = "input.elf"
+va = 0xc744f0
+expected = "31c0c3"
+value = "b001c3"
+description = "Permit a connection through the hidden direct-mode listener"
+
+[[patch]]
+name = "show26_direct_listener_connection"
+target = "input.elf"
+va = 0xc74500
+expected = "31c0c3"
+value = "b001c3"
+description = "Accept the direct-mode listener connection"
