@@ -6,20 +6,21 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import olserver as ol
-from dd import DiamondDynasty, club_catalogue, load_clubs, load_players, starter_catalogue
+from dd import TEAM_ID, DiamondDynasty, club_catalogue, load_clubs, load_players, starter_catalogue
 
 GAME_UUID = '50c024c7-64fb-606d-4c5e-bcda4dd3dec5'
 
 
 def fixture(outcome='FINISHED', game_uuid=GAME_UUID, log=None,
-            score_rows=((2, 1, 0), (0, 0, 1))):
+            score_rows=((2, 1, 0), (0, 0, 1)), *,
+            clubs=(TEAM_ID, 0), participants=(ol.ACCOUNT_ID, 0)):
     report = (ol.Writer().u8(0x18).string('ARENA').string(outcome).string(game_uuid)
               .u32(0).u32(3).u64(0).string('').raw(bytes(32)))
-    for account in (ol.ACCOUNT_ID, 0):
+    for account in participants:
         report.u8(3).u64(account).u64(0).u64(0)
     for _ in range(2):
         report.u8(3).raw(bytes(12))
-    report.u32(10001).u32(0).raw(bytes(10)).u32(0xffffffff).u32(1).u32(0).u32(0)
+    report.u32(clubs[0]).u32(clubs[1]).raw(bytes(10)).u32(0xffffffff).u32(1).u32(0).u32(0)
     for hits, runs, errors in score_rows:
         stats = [0] * 35
         stats[0], stats[7], stats[17] = hits, runs, errors
@@ -34,6 +35,76 @@ def fixture(outcome='FINISHED', game_uuid=GAME_UUID, log=None,
                f'Runs: {home_runs} Hits: {home_hits} Walks: 0 Errors: {away_errors} Pitches: 5')
     report.string(log)
     return bytes(report.b)
+
+
+class CPUIdentityTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        players = load_players(ol.ROSTER_SOURCE)
+        cls.catalogues = starter_catalogue(players.values()), load_clubs(ol.ROSTER_SOURCE, players)
+
+    def setup_match(self, path, clubs):
+        dd = DiamondDynasty(path, *self.catalogues)
+        dd.reply('arena_team.create', {'name': 'bdtd'})
+        dd.reply('arena_squad.get_loading_screen', dict(home_team_id=clubs[0], away_team_id=clubs[1]))
+        return dd
+
+    def settle(self, dd, data):
+        return dd.record_cpu_report(ol.decode_cpu_report(data), hashlib.sha256(data).hexdigest(),
+                                    ol.ACCOUNT_ID, ol.USER_NAME, 1)
+
+    def test_cpu_markers_on_both_sides_pay_once(self):
+        for club in (3, 29):
+            for cpu_id in (0, club):
+                for local_side in ('home', 'away'):
+                    with self.subTest(club=club, cpu_id=cpu_id, local_side=local_side), \
+                            tempfile.TemporaryDirectory() as temporary:
+                        path = Path(temporary) / 'state.json'
+                        clubs = (TEAM_ID, club)
+                        participants = (ol.ACCOUNT_ID, cpu_id)
+                        score_rows = ((2, 1, 0), (0, 0, 1))
+                        if local_side == 'away':
+                            clubs = clubs[::-1]
+                            participants = participants[::-1]
+                            score_rows = score_rows[::-1]
+                        dd = self.setup_match(path, clubs)
+                        data = fixture(clubs=clubs, participants=participants, score_rows=score_rows)
+                        with patch('dd_economy.randbelow', return_value=0):
+                            self.assertEqual(self.settle(dd, data), 'accepted')
+                        receipt = dd.state['cpu_receipts'][GAME_UUID]
+                        self.assertGreater(receipt['xp'], 0)
+                        self.assertIn('rookie_reward', receipt)
+                        cpu_side = 'away' if local_side == 'home' else 'home'
+                        self.assertEqual(receipt['teams'][cpu_side]['owner_id'], 0)
+                        self.assertEqual(receipt['teams'][local_side]['owner_id'], ol.ACCOUNT_ID)
+                        before = path.read_bytes()
+                        dd = DiamondDynasty(path, *self.catalogues)
+                        self.assertEqual(self.settle(dd, data), 'duplicate')
+                        alternate = fixture(clubs=clubs, participants=tuple(
+                            ol.ACCOUNT_ID if team == TEAM_ID else (0 if cpu_id else club)
+                            for team in clubs), score_rows=score_rows)
+                        with self.assertRaisesRegex(ValueError, 'conflicting CPU report'):
+                            self.settle(dd, alternate)
+                        self.assertEqual(path.read_bytes(), before)
+
+    def test_invalid_identity_or_club_leaves_pending_match_and_save_untouched(self):
+        for clubs in ((TEAM_ID, 3), (3, TEAM_ID)):
+            with self.subTest(clubs=clubs), tempfile.TemporaryDirectory() as temporary:
+                path = Path(temporary) / 'state.json'
+                dd = self.setup_match(path, clubs)
+                before = path.read_bytes()
+                for local_id, cpu_id in ((0, 3), (TEAM_ID, 3), (ol.ACCOUNT_ID + 1, 3),
+                                         (ol.ACCOUNT_ID, 29), (ol.ACCOUNT_ID, ol.ACCOUNT_ID),
+                                         (ol.ACCOUNT_ID, TEAM_ID)):
+                    with self.subTest(local_id=local_id, cpu_id=cpu_id):
+                        participants = tuple(local_id if team == TEAM_ID else cpu_id for team in clubs)
+                        with self.assertRaisesRegex(ValueError, 'report player does not match'):
+                            self.settle(dd, fixture(clubs=clubs, participants=participants))
+                other_clubs = tuple(TEAM_ID if team == TEAM_ID else 29 for team in clubs)
+                other_participants = tuple(ol.ACCOUNT_ID if team == TEAM_ID else 29 for team in other_clubs)
+                with self.assertRaisesRegex(ValueError, 'does not match the selected CPU matchup'):
+                    self.settle(dd, fixture(clubs=other_clubs, participants=other_participants))
+                self.assertEqual(path.read_bytes(), before)
 
 
 class GameReportTest(unittest.TestCase):

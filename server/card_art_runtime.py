@@ -131,6 +131,20 @@ def publisher_texture(uuid, webp, *, size=256):
     return texture_archive(web_binding(uuid).name, resized.getvalue())
 
 
+def read_texture_webp(data, binding):
+    if len(data) > MAX_ZIP:
+        raise ValueError('oversize texture archive')
+    with ZipFile(io.BytesIO(data)) as archive:
+        members = archive.infolist()
+        if (len(members) != 1 or members[0].compress_type != ZIP_STORED
+                or members[0].filename != binding.name + '.webp' or members[0].file_size > MAX_ZIP):
+            raise ValueError('invalid texture archive member')
+        webp = archive.read(members[0])
+    if not is_webp(webp):
+        raise ValueError('invalid texture archive image')
+    return webp
+
+
 def read_coverage(path):
     if not path.is_file():
         return []
@@ -410,12 +424,7 @@ class ArtBundle:
                 if path.stat().st_size > MAX_ZIP:
                     raise ValueError('oversize texture archive')
                 data = path.read_bytes()
-                with ZipFile(io.BytesIO(data)) as archive:
-                    members = archive.infolist()
-                    if (len(members) != 1 or members[0].compress_type != ZIP_STORED
-                            or members[0].filename != binding.name + '.webp'
-                            or members[0].file_size > MAX_ZIP or not is_webp(archive.read(members[0]))):
-                        raise ValueError('invalid texture archive member')
+                read_texture_webp(data, binding)
             except (BadZipFile, OSError, RuntimeError, ValueError) as error:
                 log(f'card art skipped {path.name}: {error}')
                 continue

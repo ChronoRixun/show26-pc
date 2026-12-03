@@ -1,0 +1,429 @@
+from contextlib import ExitStack, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import prepare26 as prep
+
+
+class SimulatedInterruption(BaseException):
+    pass
+
+
+@unittest.skipUnless(sys.platform == 'win32', 'Windows prepared runs')
+class PersistentInstallTest(unittest.TestCase):
+    def setUp(self):
+        from install26 import Install
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.dump = root / 'app0'
+        self.dump.mkdir()
+        self.server = root / 'server'
+        self.server.mkdir()
+        (self.server / 'servers_local.xml').write_bytes(b'overlay')
+        (self.server / 'prepare_guest.py').write_bytes(b'trust helper')
+        self.build = root / 'build'
+        self.relinker = self.build / 'core' / 'relinker' / 'relinker.exe'
+        self.relinker.parent.mkdir(parents=True)
+        self.relinker.write_bytes(b'relinker')
+        (root / 'tools').mkdir()
+        (root / 'tools' / 'unwrap_self.py').write_bytes(b'unwrap helper')
+        self.library = root / 'libc.prx'
+        self.library.write_bytes(b'runtime libc')
+        net_library = root / 'libSceNet.prx'
+        net_library.write_bytes(prep.BOX_SCORE_HOOK)
+        (self.dump / 'eboot.bin').write_bytes(b'dump eboot')
+        (self.dump / 'sce_module').mkdir()
+        (self.dump / prep.DUMP_LIBC).write_bytes(b'dump libc')
+        self.install = Install(root / 'install' / 'run', root / 'install' / 'import-cache', self.dump)
+        mocks = self.enterContext(ExitStack())
+        mocks.enter_context(patch.multiple(prep, ROOT=root, SERVER=self.server, RUNTIME=root, PACKAGED=False))
+        self.verify_dump = mocks.enter_context(patch.object(prep, 'verify_dump', return_value={}))
+        mocks.enter_context(patch.object(prep, 'asset_sources', return_value=({'app0/eboot.bin': self.dump / 'eboot.bin'}, {})))
+        mocks.enter_context(patch.object(
+            prep, 'runtime_files', return_value={'libc.prx': self.library, 'libSceNet.prx': net_library},
+        ))
+        mocks.enter_context(patch.object(prep, 'create_certificates', side_effect=self.certificates))
+        self.relink = mocks.enter_context(patch.object(prep, 'relink_images', side_effect=self.fake_relink))
+        mocks.enter_context(redirect_stdout(io.StringIO()))
+
+    @staticmethod
+    def certificates(certs, *_):
+        certs.mkdir()
+        for name in prep.CERT_FILES:
+            (certs / name).write_bytes(name.encode())
+
+    @staticmethod
+    def fake_relink(_dump, stage, _scratch, relinker, _runtime_bin, _h2h, *, libc_free=False):
+        for name in prep.BASE_IMAGES:
+            (stage / name).write_bytes(relinker.read_bytes() + name.encode())
+        if not libc_free:
+            libc = stage / prep.GUEST_LIBC
+            libc.parent.mkdir(parents=True, exist_ok=True)
+            libc.write_bytes(b'guest libc')
+
+    def prepare(self, version='0.1.7', **options):
+        self.install.prepare(self.build, self.library.parent, None, version, **options)
+
+    def snapshot(self):
+        return {
+            str(path): (path.stat().st_mtime_ns, path.read_bytes())
+            for path in self.install.root.rglob('*') if path.is_file()
+        }
+
+    def test_unchanged_inputs_write_nothing_and_do_not_relink(self):
+        self.prepare()
+        before = self.snapshot()
+        self.prepare()
+        self.assertEqual(before, self.snapshot())
+        self.assertEqual(self.relink.call_count, 1)
+
+    def test_box_score_defaults_on_and_preserves_an_existing_opt_out(self):
+        def setting():
+            receipt = json.loads((self.install.run / prep.STAMP).read_bytes())
+            return receipt['inputs']['box_score_names']
+
+        self.prepare()
+        default_key = self.install.selection()['input_key']
+        self.assertIs(setting(), True)
+
+        self.prepare(box_score_names=False)
+        disabled_key = self.install.selection()['input_key']
+        self.assertIs(setting(), False)
+        self.assertNotEqual(default_key, disabled_key)
+        self.prepare('0.1.8')
+        self.prepare('0.1.8', verify=True)
+        self.assertIs(setting(), False)
+        self.assertEqual(self.install.selection()['input_key'], disabled_key)
+
+        self.prepare('0.1.8', box_score_names=True)
+        self.assertIs(setting(), True)
+        self.assertEqual(self.install.selection()['input_key'], default_key)
+        self.assertEqual(self.relink.call_count, 1)
+
+    def test_accepted_metadata_updates_managed_receipt_without_relink(self):
+        self.prepare()
+        original_key = self.install.selection()['input_key']
+        line = 'accepted: sce_sys/param.json differs only in pubtools'
+        accepted = {'sce_sys/param.json': {'sha256': 'f' * 64, 'acceptance': line}}
+        self.verify_dump.return_value = accepted
+
+        self.prepare()
+        key = self.install.selection()['input_key']
+        receipt = json.loads((self.install.run / prep.STAMP).read_bytes())
+        self.assertNotEqual(key, original_key)
+        self.assertEqual(receipt['inputs']['dump_metadata'], accepted)
+        self.assertIn(line, (self.install.prepared / key / 'prepare.log').read_text(encoding='utf-8'))
+        self.assertEqual(self.relink.call_count, 1)
+        self.prepare(verify=True)
+
+    def test_server_only_update_and_rollback_share_preparation_and_clear_shaders(self):
+        self.prepare()
+        first = self.install.selection()
+        image = self.install.run / prep.BASE_IMAGES[0]
+        mtime = image.stat().st_mtime_ns
+        for version in ('0.1.8', '0.1.7'):
+            shader = self.install.run / '_PipelineCache'
+            shader.mkdir()
+            (shader / 'pipeline.bin').write_bytes(b'cache')
+            (self.server / 'server-only.py').write_text(version)
+            self.prepare(version)
+            selection = self.install.selection()
+            self.assertEqual(selection['package']['version'], version)
+            self.assertEqual(selection['input_key'], first['input_key'])
+            self.assertFalse(shader.exists())
+            self.assertEqual(image.stat().st_mtime_ns, mtime)
+        self.assertEqual(self.relink.call_count, 1)
+
+    def test_engine_change_relinks_and_preserves_player_files(self):
+        self.prepare()
+        progress = self.install.run / 'dd-state.json'
+        progress.write_bytes(b'progress')
+        self.relinker.write_bytes(b'next relinker')
+        self.prepare('0.1.8')
+        self.assertEqual(self.relink.call_count, 2)
+        self.assertEqual(progress.read_bytes(), b'progress')
+        self.assertEqual((self.install.run / prep.BASE_IMAGES[0]).read_bytes(), b'next relinkerapp.exe')
+
+    def test_online_cache_patch_changes_preparation_once(self):
+        with patch.object(prep, 'ONLINE_PATCHES', ()):
+            self.prepare()
+        previous = self.install.selection()['input_key']
+        progress = self.install.run / 'dd-state.json'
+        progress.write_bytes(b'progress')
+
+        self.prepare()
+        prepared = self.install.selection()['input_key']
+        self.assertNotEqual(prepared, previous)
+        updated = json.loads((self.install.run / prep.STAMP).read_bytes())
+        self.assertEqual(set(updated['inputs']['patches']), set(prep.ONLINE_PATCHES))
+        self.assertEqual(progress.read_bytes(), b'progress')
+        self.assertEqual(self.relink.call_count, 2)
+
+        self.prepare()
+        self.assertEqual(self.install.selection()['input_key'], prepared)
+        self.assertEqual(self.relink.call_count, 2)
+
+    def test_rollback_survives_missing_active_prepared_generation(self):
+        self.prepare()
+        previous = self.install.selection()['input_key']
+        self.relinker.write_bytes(b'next relinker')
+        self.prepare('0.1.8')
+        missing = self.install.prepared / self.install.selection()['input_key']
+        shutil.rmtree(missing)
+        self.relinker.write_bytes(b'relinker')
+        self.prepare()
+        self.assertEqual(self.install.selection()['input_key'], previous)
+        self.assertEqual(self.relink.call_count, 2)
+
+    def test_interrupted_switch_recovers_previous_selection_and_run(self):
+        self.prepare()
+        before = self.snapshot()
+        self.relinker.write_bytes(b'next relinker')
+        rename = Path.rename
+        image = self.install.run / prep.BASE_IMAGES[0]
+
+        def interrupt(path, target):
+            if target == image:
+                raise SimulatedInterruption
+            return rename(path, target)
+
+        with patch.object(Path, 'rename', interrupt), self.assertRaises(SimulatedInterruption):
+            self.prepare('0.1.8')
+        self.assertTrue(self.install.pending.exists())
+        self.install.recover()
+        self.assertFalse(self.install.pending.exists())
+        actual = self.snapshot()
+        self.assertEqual({name: actual[name] for name in before}, before)
+
+    def test_committed_switch_keeps_the_new_run_during_recovery(self):
+        self.prepare()
+        self.relinker.write_bytes(b'next relinker')
+        recover = self.install.recover
+
+        def interrupt_after_select():
+            if self.install.pending.exists():
+                raise SimulatedInterruption
+            recover()
+
+        with patch.object(self.install, 'recover', interrupt_after_select), self.assertRaises(SimulatedInterruption):
+            self.prepare('0.1.8')
+        self.assertEqual(self.install.selection()['package']['version'], '0.1.8')
+        before = self.snapshot()
+        with self.assertRaisesRegex(ValueError, 'needs recovery'):
+            self.prepare('0.1.8', verify=True)
+        self.assertEqual(self.snapshot(), before)
+        recover()
+        self.assertFalse(self.install.pending.exists())
+        self.prepare('0.1.8', verify=True)
+
+    def test_verify_only_writes_nothing_on_success_or_failure(self):
+        self.prepare()
+        before = self.snapshot()
+        self.prepare(verify=True)
+        self.assertEqual(self.snapshot(), before)
+        (self.install.run / prep.BASE_IMAGES[0]).write_bytes(b'corrupt')
+        before = self.snapshot()
+        with self.assertRaises(ValueError):
+            self.prepare(verify=True)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_both_libc_modes_switch_and_reuse(self):
+        self.prepare()
+        linked = self.install.selection()['input_key']
+        guest = self.install.run / prep.GUEST_LIBC
+        self.assertTrue(guest.is_file())
+        self.prepare(libc_free=True)
+        self.assertFalse(guest.exists())
+        self.assertNotEqual(self.install.selection()['input_key'], linked)
+        self.prepare(libc_free=False)
+        self.assertTrue(guest.is_file())
+        self.assertEqual(self.install.selection()['input_key'], linked)
+        self.assertEqual(self.relink.call_count, 2)
+
+    def migrate_fixture(self, version, *, hardlinks, interrupt=False, stale_zip=False):
+        from PIL import Image
+        from card_art_runtime import publisher_texture
+        from card_import26 import ITEMS_URL, META_URL, digest, encode, import_catalogue
+
+        legacy = self.install.root.parent / 'legacy'
+        old_run = legacy / 'out' / 'launcher-legacy'
+        (old_run / '_sd').mkdir(parents=True)
+        (old_run / '_sd' / 'save.bin').write_bytes(b'legacy player files')
+        (old_run / 'dd-state.json').write_bytes(b'{"version":1}')
+        (legacy / 'show26-package.json').write_bytes(encode({'format': 1, 'version': version}))
+        (old_run / prep.STAMP).write_bytes(encode({'inputs': {
+            'title': prep.TITLE, 'version': prep.VERSION, 'eboot_sha256': prep.EBOOT_SHA256,
+            'package_version': version,
+        }}))
+        content = legacy / 'server' / 'content' / prep.TITLE
+        raw = content / 'card-art'
+        raw.mkdir(parents=True)
+        uuid = 'a' * 32
+        url = f'https://cards.theshow.com/mlb26/{uuid}-baked-lg.webp'
+        card = dict(uuid=uuid, type='mlb_card', name='Fixture Player', series='Live', rarity='Diamond',
+                    team='Mets', team_short_name='NYM', display_position='CF', ovr=90, baked_img_lg=url)
+        responses = {
+            META_URL: dict(series=[dict(name='Live', series_id=1)], sets=['']),
+            ITEMS_URL.format(page=1): dict(page=1, total_pages=1, per_page=1, items=[card]),
+        }
+        import_catalogue(content / 'cards', fetch=lambda url: encode(responses[url]))
+        picture = io.BytesIO()
+        Image.new('RGB', (32, 32), 'red').save(picture, 'WEBP')
+        webp = picture.getvalue()
+        filename = uuid + '.webp'
+        (raw / filename).write_bytes(webp)
+        (raw / 'manifest.json').write_bytes(encode({'files': {
+            filename: {'url': url, 'size': len(webp), 'sha256': digest(webp)},
+        }}))
+        (old_run / 'card-art').mkdir()
+        archive = publisher_texture(uuid, webp)
+        legacy_zip = old_run / 'card-art' / f'{uuid}.zip'
+        legacy_zip.write_bytes(archive)
+        if stale_zip:
+            updated = io.BytesIO()
+            Image.new('RGB', (32, 32), 'blue').save(updated, 'WEBP')
+            webp = updated.getvalue()
+            raw_file = raw / filename
+            raw_file.write_bytes(webp)
+            newer = legacy_zip.stat().st_mtime_ns + 2_000_000_000
+            os.utime(raw_file, ns=(newer, newer))
+            (raw / 'manifest.json').write_bytes(encode({'files': {
+                filename: {'url': url, 'size': len(webp), 'sha256': digest(webp)},
+            }}))
+            archive = publisher_texture(uuid, webp)
+        (old_run / '_PipelineCache').mkdir()
+        (old_run / '_PipelineCache' / 'shader').write_bytes(b'stale cache')
+        (old_run / 'peer').mkdir()
+        (old_run / 'peer' / 'unknown-progress').write_bytes(b'kept with legacy')
+        source_files = (*tuple((content / 'cards').iterdir()), raw / filename)
+        if hardlinks:
+            for source in source_files:
+                os.link(source, legacy / source.name)
+                self.assertEqual(source.stat().st_nlink, 2)
+
+        args = SimpleNamespace(
+            dump=self.dump, output=self.install.run, import_cache=self.install.cache,
+            legacy_package=legacy, carry_from=old_run, carry_check=False,
+            package_version='0.1.7', build=self.build, runtime_bin=self.library.parent, openssl=None,
+            fetch_cards=False, fetch_card_art=False, h2h=None, render_1080p=None, box_score_names=None,
+            libc_free=None, verify_only=False, update_in_place=False,
+        )
+        with (
+            patch.object(prep.shutil, 'which', return_value=sys.executable),
+            patch.object(prep, 'fetch_cards', side_effect=AssertionError('migration contacted the publisher')),
+            patch('carry26.validate_dd') as validate,
+            patch('carry_cards26.publisher_texture', wraps=publisher_texture) as render,
+        ):
+            if interrupt:
+                from install26 import atomic_record
+
+                def interrupt_before_select(path, value):
+                    if path == self.install.selection_path:
+                        raise SimulatedInterruption
+                    atomic_record(path, value)
+
+                with patch('install26.atomic_record', side_effect=interrupt_before_select):
+                    with self.assertRaises(SimulatedInterruption):
+                        prep.carry_run(args)
+                self.assertTrue(self.install.pending.exists())
+                self.assertTrue(self.install.run.is_dir())
+                self.assertFalse(self.install.selection_path.exists())
+                alternate = self.install.root.parent / 'other-legacy'
+                shutil.copytree(legacy, alternate)
+                other_args = SimpleNamespace(**vars(args))
+                other_args.legacy_package = alternate
+                other_args.carry_from = alternate / old_run.relative_to(legacy)
+                with self.assertRaisesRegex(ValueError, 'belongs to a different legacy migration'):
+                    prep.carry_run(other_args)
+            self.assertEqual(prep.carry_run(args), 0)
+        self.assertEqual(render.call_count, int(stale_zip))
+        self.assertEqual(validate.call_args.kwargs['imported_path'],
+                         self.install.cache / 'cards' / 'items-mlb_card.json')
+        receipt = json.loads((self.install.run / 'carry-over.json').read_bytes())
+        if not interrupt:
+            self.assertEqual(receipt['card_cache']['copied'], len(source_files))
+            self.assertEqual(receipt['card_cache']['linked'], 0)
+            self.assertEqual(receipt['card_cache']['textures']['reused'], int(not stale_zip))
+        self.assertFalse(self.install.pending.exists())
+        self.assertEqual(receipt['legacy_cleanup']['unclassified_run_entries'], ['peer'])
+        self.assertFalse((self.install.run / '_PipelineCache').exists())
+        self.assertEqual((self.install.run / '_sd' / 'save.bin').read_bytes(), b'legacy player files')
+        self.assertEqual((self.install.cache / 'textures' / self.install.selection()['art_key'] /
+                          f'{uuid}.zip').read_bytes(), archive)
+        targets = {}
+        for source in source_files:
+            target = self.install.cache / source.relative_to(content)
+            self.assertFalse(os.path.samefile(source, target))
+            self.assertEqual(target.stat().st_nlink, 1)
+            targets[target] = source.read_bytes()
+        shutil.rmtree(legacy)
+        for target, data in targets.items():
+            self.assertEqual(target.read_bytes(), data)
+
+    def test_migrates_015_files_with_verified_texture_reuse(self):
+        self.migrate_fixture('0.1.5', hardlinks=False)
+
+    def test_migrates_016_hard_links_into_independent_copies(self):
+        self.migrate_fixture('0.1.6', hardlinks=True)
+
+    def test_migration_retry_recovers_a_staged_but_unselected_run(self):
+        self.migrate_fixture('0.1.6', hardlinks=True, interrupt=True)
+
+    def test_migration_rebuilds_legacy_zip_older_than_its_raw_picture(self):
+        self.migrate_fixture('0.1.6', hardlinks=False, stale_zip=True)
+
+    def test_art_regenerates_only_for_changed_pictures_or_format(self):
+        from PIL import Image
+        import carry_cards26 as art
+
+        raw = self.install.cache / 'card-art'
+        raw.mkdir(parents=True)
+        same = 'a' * 32
+        changed = 'b' * 32
+        Image.new('RGB', (48, 48), 'red').save(raw / f'{same}.webp', 'WEBP')
+        Image.new('RGB', (48, 48), 'blue').save(raw / f'{changed}.webp', 'WEBP')
+        with patch.object(art, 'publisher_texture', wraps=art.publisher_texture) as render:
+            self.prepare()
+            before = self.install.selection()['art_key']
+            self.assertEqual(render.call_count, 2)
+            self.prepare('0.1.8')
+            self.assertEqual(self.install.selection()['art_key'], before)
+            self.assertEqual(render.call_count, 2)
+            Image.new('RGB', (48, 48), 'green').save(raw / f'{changed}.webp', 'WEBP')
+            self.prepare('0.1.8')
+            after = self.install.selection()['art_key']
+            self.assertNotEqual(after, before)
+            self.assertEqual(render.call_count, 3)
+            self.assertEqual(render.call_args.args[0], changed)
+            with patch.object(art, 'TEXTURE_FORMAT', art.TEXTURE_FORMAT + 1):
+                self.prepare('0.1.8')
+                self.assertNotEqual(self.install.selection()['art_key'], after)
+                self.assertEqual(render.call_count, 5)
+        self.assertEqual(self.relink.call_count, 1)
+
+    def test_missing_texture_generation_is_rebuilt_from_local_cache(self):
+        from PIL import Image
+
+        raw = self.install.cache / 'card-art'
+        raw.mkdir(parents=True)
+        Image.new('RGB', (48, 48), 'red').save(raw / ('a' * 32 + '.webp'), 'WEBP')
+        self.prepare()
+        key = self.install.selection()['art_key']
+        prepared = self.install.cache / 'textures' / key
+        shutil.rmtree(prepared)
+        self.prepare()
+        self.assertEqual(self.install.selection()['art_key'], key)
+        self.assertTrue(prepared.is_dir())
+        self.assertEqual(self.relink.call_count, 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -855,10 +855,13 @@ class DiamondDynasty:
             if team_id == TEAM_ID:
                 team = self.team_attrs()
                 owner_id, owner_name = account_id, account_name
+                player_ids = (account_id,)
             else:
                 team = self.clubs[team_id][0]
                 owner_id, owner_name = 0, 'CPU'
-            if owner_id != report['players'][side]:
+                # The v12 report can use the CPU club ID as its participant ID.
+                player_ids = (0, team_id)
+            if report['players'][side] not in player_ids:
                 raise ValueError('report player does not match the selected team')
             teams[side] = dict(id=team_id, name=team['name'], location=team['location'],
                                owner_id=owner_id, owner_name=owner_name)

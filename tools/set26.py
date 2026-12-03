@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 
 MIN_LAUNCHER = '1.2.1'
-NAME = re.compile(r'show26-pc-(\d+\.\d+\.\d+)\.zip')
+NAME = re.compile(r'show26-pc-([0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9-]+(?:\.[a-z0-9-]+)*)?)\.zip')
 
 
 def set_record(package: Path, channel: str) -> dict:
@@ -22,14 +22,12 @@ def set_record(package: Path, channel: str) -> dict:
         raise ValueError(f'expected show26-pc-<version>.zip, got {package.name}')
     if channel not in ('beta', 'stable'):
         raise ValueError('channel must be beta or stable')
-    digest = hashlib.sha256()
     with package.open('rb') as source:
-        for block in iter(lambda: source.read(1 << 20), b''):
-            digest.update(block)
+        digest = hashlib.file_digest(source, 'sha256').hexdigest()
     return {
         'schema': 1, 'game': 'show26', 'version': match.group(1), 'channel': channel,
         'min_launcher': MIN_LAUNCHER,
-        'package': {'name': package.name, 'size': package.stat().st_size, 'sha256': digest.hexdigest()},
+        'package': {'name': package.name, 'size': package.stat().st_size, 'sha256': digest},
     }
 
 

@@ -1,4 +1,5 @@
 from contextlib import ExitStack, nullcontext
+import hashlib
 import json
 import os
 import socket
@@ -13,6 +14,265 @@ from unittest.mock import Mock, patch
 import play26
 from play26 import online_box_score_names
 from prepare26 import BOX_SCORE_HOOK
+
+
+class PreparedAssetsTest(unittest.TestCase):
+    def test_online_preflight_rejects_missing_title_server_table(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            image = 'app-online.exe'
+            (root / image).touch()
+            frontend = root / 'app0' / 'FRONTEND'
+            frontend.mkdir(parents=True)
+            (frontend / 'servers_local.xml').touch()
+
+            with self.assertRaisesRegex(ValueError, 'app0/FRONTEND/SERVERS.XML'):
+                play26.check_lane(root, 'a', image, False)
+
+            (frontend / 'SERVERS.XML').touch()
+            play26.check_lane(root, 'a', image, False)
+
+
+class ReadyReceiptTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.run = self.tmp / 'run'
+        self.run.mkdir()
+        self.receipt = self.tmp / 'ready.json'
+        self.manifest = b'{ "version": "0.1.7" }\r\n'
+        self.sums = b'index with exact line endings\r\n'
+        (self.tmp / 'show26-package.json').write_bytes(self.manifest)
+        (self.tmp / 'SHA256SUMS.txt').write_bytes(self.sums)
+        self.enterContext(patch.object(play26, 'ROOT', self.tmp))
+        self.enterContext(patch.object(play26, 'read_setup', return_value={'h2h': True}))
+        self.enterContext(patch.object(play26, 'check_lane'))
+        self.enterContext(patch.object(play26, 'lock_lane', return_value=nullcontext()))
+        self.enterContext(patch.object(play26, 'bind_play_lifetime'))
+        self.enterContext(patch.object(play26, 'readback_requested', return_value=False))
+        self.create_time = self.enterContext(patch.object(play26, 'process_created', return_value=134150000000000000))
+        self.enterContext(patch.object(play26, 'process_handle', side_effect=lambda pid, access: nullcontext(pid)))
+        import _winapi
+
+        self.wait_for_game = self.enterContext(patch.object(_winapi, 'WaitForSingleObject',
+                                                           return_value=_winapi.WAIT_TIMEOUT))
+        self.game = Mock(pid=201, returncode=0, **{'poll.return_value': None})
+        self.peer = Mock(pid=202, returncode=0, **{'poll.return_value': None})
+        self.server = Mock(pid=203, returncode=0, **{'poll.return_value': None})
+        self.start_server = self.enterContext(patch.object(play26, 'start_server', return_value=self.server))
+        self.port_owners = self.enterContext(patch.object(play26, 'port_owners', return_value={self.server.pid}))
+        self.enterContext(patch.object(play26, 'stop_process'))
+
+    @staticmethod
+    def transition(screen, state):
+        return f'uiEngine: Entering screen: [TitleLoadingScreen->{screen} ({state})]\n'.encode()
+
+    def session(self, mode, boot, *, tick=None, peer=b'', **options):
+        def start(root, side, mode, image, env, logs, seconds, guarded, address):
+            self.logs = logs
+            (logs / f'{side}-game.log').write_bytes(boot if side == 'a' or mode == 'h2h-join' else peer)
+            if guarded:
+                folder = play26.lane(root, side)
+                folder.mkdir(exist_ok=True)
+                (folder / 'launch.pid').write_text(str(301 if side == 'a' else 302), encoding='ascii')
+            return self.game if side == 'a' else self.peer
+
+        def sleep(_):
+            self.elapsed += 0.25
+            if tick is not None:
+                tick()
+            if self.elapsed >= 4:
+                self.game.poll.return_value = self.peer.poll.return_value = 0
+
+        self.elapsed = 0
+        with (
+            patch.object(play26, 'start_game', side_effect=start),
+            patch.object(play26.time, 'monotonic', side_effect=lambda: self.elapsed),
+            patch.object(play26.time, 'sleep', side_effect=sleep),
+        ):
+            play26.play(self.run, mode, ready_receipt=self.receipt, **options)
+
+    def test_publishes_exact_contract_and_play_stays_alive(self):
+        publication = []
+
+        def tick():
+            if self.receipt.is_file():
+                publication.append(self.receipt.read_bytes())
+                self.assertIsNone(self.game.poll())
+
+        self.session('online', self.transition('GameModesMain', 62), tick=tick)
+        self.assertGreater(len(publication), 1)
+        self.assertTrue(all(value == publication[0] for value in publication))
+        value = json.loads(publication[0])
+        times = [value.pop(key) for key in ('started_at', 'ready_at')]
+        self.assertTrue(all(time.endswith('Z') for time in times))
+        self.assertLessEqual(*times)
+        self.assertEqual(value, {
+            'schema': 1, 'set_version': '0.1.7', 'run': str(self.run), 'mode': 'online',
+            'milestone': 'interactive-title-menu', 'game_pid': 201, 'server_pid': 203,
+            'package_fingerprint': hashlib.sha256(self.manifest + self.sums).hexdigest(),
+        })
+
+    def test_early_online_entries_and_repeats_never_confirm(self):
+        boot = b''.join(self.transition('GameModesMain', state) for state in (59, 59, 60, 61))
+        self.session('online', boot + b'uiEngine: Entering screen: [Selection Box 2->Selection Box 2 (0)]\n')
+        self.assertFalse(self.receipt.exists())
+
+    def test_modal_after_menu_needs_later_menu_activity(self):
+        menu = self.transition('GameModesMain', 62)
+        modal = b'uiEngine: Entering screen: [Selection Box 2->Selection Box 2 (0)]\n'
+
+        def tick():
+            if self.elapsed == 2:
+                self.assertFalse(self.receipt.exists())
+                with (self.logs / 'a-game.log').open('ab') as log:
+                    log.write(b'[src/Open.cpp:407 sceKernelOpen] path=/app0/PS5/UI/MOVIES/BACKGROUND/MAINMENU_RTTS.BK2 flags=0x0\n')
+
+        self.session('online', b'Shaders: VS 51 | ' + menu.rstrip(b'\n') + modal + menu, tick=tick)
+        self.assertTrue(self.receipt.exists())
+
+    def test_login_dialog_blocks_final_menu_transition_until_activity(self):
+        modal = b'uiEngine: Entering screen: [Selection Box 2->Selection Box 2 (0)]\n'
+        boot = (self.transition('ol_OnlineEntry', 0) + modal
+                + self.transition('ol_Announcements', 1) + self.transition('ol_OnlineEntry', 14)
+                + self.transition('ol_LoginMisc', 0) + self.transition('ol_OnlineEntry', 2)
+                + self.transition('GameModesMain', 62))
+
+        def tick():
+            if self.elapsed == 2:
+                self.assertFalse(self.receipt.exists())
+                with (self.logs / 'a-game.log').open('ab') as log:
+                    log.write(self.transition('dd_Home', 3))
+
+        self.session('online', boot, tick=tick)
+        self.assertTrue(self.receipt.exists())
+
+    def test_server_must_still_own_both_listeners(self):
+        self.port_owners.side_effect = lambda port: {203} if port == play26.PORT else {999}
+        self.session('online', self.transition('GameModesMain', 62))
+        self.assertFalse(self.receipt.exists())
+
+    def test_dd_home_confirms_menu_input_after_roster_dialog(self):
+        menu = self.transition('GameModesMain', 62)
+        modal = b'uiEngine: Entering screen: [Selection Box 2->Selection Box 2 (0)]\n'
+
+        def tick():
+            if self.elapsed == 2:
+                self.assertFalse(self.receipt.exists())
+                with (self.logs / 'a-game.log').open('ab') as log:
+                    log.write(self.transition('ol_OnlineEntry', 1) + self.transition('dd_Home', 3))
+
+        self.session('online', menu + modal, tick=tick)
+        self.assertTrue(self.receipt.exists())
+
+    def test_server_that_loses_listener_during_draft_write_cannot_confirm(self):
+        dump_json = json.dump
+
+        def stop_listening(*args, **kwargs):
+            dump_json(*args, **kwargs)
+            self.port_owners.return_value = set()
+
+        with patch.object(play26.json, 'dump', side_effect=stop_listening):
+            self.session('online', self.transition('GameModesMain', 62))
+        self.assertFalse(self.receipt.exists())
+        self.assertEqual(list(self.tmp.glob('*.tmp')), [])
+
+    def test_server_exit_and_game_crash_prevent_publication(self):
+        for process, error in ((self.server, 'server exited'), (self.game, 'side a exited')):
+            with self.subTest(error=error):
+                process.poll.return_value = 2
+                with self.assertRaisesRegex(ValueError, error):
+                    self.session('online', self.transition('GameModesMain', 62))
+                self.assertFalse(self.receipt.exists())
+                process.poll.return_value = None
+
+    def test_existing_path_refused_before_play(self):
+        self.receipt.write_bytes(b'prior trial')
+        with self.assertRaisesRegex(ValueError, 'already exists'):
+            play26.play(self.run, 'online', ready_receipt=self.receipt)
+        self.start_server.assert_not_called()
+        self.assertEqual(self.receipt.read_bytes(), b'prior trial')
+
+    def test_missing_receipt_directory_refused_before_play(self):
+        with (
+            patch.object(play26, 'start_game', return_value=Mock(pid=201, **{'poll.return_value': 0})),
+            self.assertRaisesRegex(ValueError, 'receipt directory'),
+        ):
+            play26.play(self.run, 'online', ready_receipt=self.tmp / 'missing' / 'ready.json')
+        self.start_server.assert_not_called()
+
+    def test_a_file_created_during_play_is_preserved(self):
+        def tick():
+            if self.elapsed == 0.25:
+                self.receipt.write_bytes(b'another writer')
+
+        self.session('offline', self.transition('GameModesMain', 0), tick=tick)
+        self.assertEqual(self.receipt.read_bytes(), b'another writer')
+        self.assertEqual(list(self.tmp.glob('*.tmp')), [])
+
+    def test_dry_run_and_guarded_default_cannot_publish(self):
+        with patch.object(play26, 'dry_run') as dry_run:
+            play26.play(self.run, 'online', dry=True, ready_receipt=self.receipt)
+            dry_run.assert_called_once()
+        with self.assertRaisesRegex(ValueError, '--allow-test-ready-receipt'):
+            play26.play(self.run, 'online', guarded=True, ready_receipt=self.receipt)
+        self.start_server.assert_not_called()
+        self.assertFalse(self.receipt.exists())
+
+    def test_managed_selection_and_package_receipt_use_same_identity(self):
+        cache = self.tmp / 'import-cache'
+        with patch.object(play26, 'selected_install', return_value=nullcontext('art-key')) as install:
+            self.session('online', self.transition('GameModesMain', 62), import_cache=cache)
+        install.assert_called_once_with(self.run, cache, False)
+        self.assertEqual(self.start_server.call_args.kwargs, {'import_cache': cache, 'art_key': 'art-key'})
+        self.assertEqual(json.loads(self.receipt.read_bytes())['set_version'], '0.1.7')
+
+    def test_h2h_join_uses_its_sole_peer_and_no_server(self):
+        self.session('h2h-join', self.transition('GameModesMain', 0), address='127.0.0.1')
+        value = json.loads(self.receipt.read_bytes())
+        self.assertEqual((value['mode'], value['game_pid'], value['server_pid']), ('h2h-join', 202, None))
+        self.start_server.assert_not_called()
+        self.port_owners.assert_not_called()
+
+    def test_guarded_h2h_waits_for_side_a_and_reports_game_not_guard(self):
+        def tick():
+            if self.elapsed == 2:
+                self.assertFalse(self.receipt.exists())
+                (self.logs / 'a-game.log').write_bytes(self.transition('GameModesMain', 62))
+
+        self.session('h2h', b'', tick=tick, peer=self.transition('GameModesMain', 62), guarded=True,
+                     allow_test_ready_receipt=True, seconds=90)
+        value = json.loads(self.receipt.read_bytes())
+        self.assertEqual((value['mode'], value['game_pid'], value['server_pid']), ('h2h', 301, 203))
+
+    def test_stopped_guarded_session_does_not_publish_queued_menu(self):
+        def tick():
+            if self.elapsed == 0.25:
+                (self.run / 'launch.stop').touch()
+
+        self.session('online', self.transition('GameModesMain', 62), tick=tick, guarded=True,
+                     allow_test_ready_receipt=True, seconds=90)
+        self.assertFalse(self.receipt.exists())
+
+    def test_guarded_h2h_checks_peer_game_even_if_its_guard_is_live(self):
+        import _winapi
+
+        self.wait_for_game.side_effect = lambda handle, _: (
+            _winapi.WAIT_OBJECT_0 if handle == 302 else _winapi.WAIT_TIMEOUT)
+        self.session('h2h', self.transition('GameModesMain', 62), guarded=True,
+                     allow_test_ready_receipt=True, seconds=90)
+        self.assertFalse(self.receipt.exists())
+
+    def test_partial_menu_record_is_not_used_until_complete(self):
+        line = self.transition('GameModesMain', 0)
+
+        def tick():
+            if self.elapsed == 1.5:
+                self.assertFalse(self.receipt.exists())
+                with (self.logs / 'a-game.log').open('ab') as log:
+                    log.write(line[-4:])
+
+        self.session('offline', line[:-4], tick=tick)
+        self.assertTrue(self.receipt.exists())
 
 
 class ServerStartupTest(unittest.TestCase):

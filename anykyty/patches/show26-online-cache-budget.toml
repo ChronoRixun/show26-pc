@@ -1,0 +1,25 @@
+format = 1
+
+[[patch]]
+name = "reset_native_cache_check_budget"
+target = "input.elf"
+va = 0xcf8d86
+expected = "488d4340488945c0"
+value = "c745c81000000090"
+description = "Start a budget of sixteen ZIP MD5 checks for this update"
+
+[[patch]]
+name = "yield_after_native_cache_checks"
+target = "input.elf"
+va = 0xcf8e20
+expected = "bf0d000000488d352127ee0131c04d8d7e28e88937e500"
+value = "837dc8000f8422010000ff4dc84d8d7e28909090909090"
+description = "Yield with pending state intact when the per-update ZIP check budget is exhausted"
+
+[[patch]]
+name = "use_native_download_context"
+target = "input.elf"
+va = 0xcf8e7f
+expected = "488b7dc0"
+value = "488d7b40"
+description = "Load the download context directly on a missing or stale ZIP"

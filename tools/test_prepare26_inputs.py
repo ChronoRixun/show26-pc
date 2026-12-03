@@ -52,10 +52,35 @@ class DumpInputsTest(unittest.TestCase):
         (self.dump / prepare26.DUMP_LIBC).write_bytes(b'PKG-extracted libc')
         self.assertTrue(prepare26.select_libc_mode(self.dump))
 
-    def test_automatic_fallback_refuses_each_other_changed_pin(self):
+    def test_changed_ampr_index_is_accepted_without_switching_libc(self):
+        name = 'ampr_emu.index'
+        observed = digest(b'PKG-extracted index')
+        (self.dump / name).write_bytes(b'PKG-extracted index')
+        mode, accepted = prepare26.verified_dump_inputs(self.dump)
+        self.assertFalse(mode)
+        self.assertEqual(accepted, {name: {
+            'sha256': observed,
+            'acceptance': f'accepted: {name} differs (not read by this runtime) (found {observed[:12]})',
+        }})
+
+        (self.dump / prepare26.DUMP_LIBC).write_bytes(b'PKG-extracted libc')
+        self.assertEqual(prepare26.verified_dump_inputs(self.dump), (True, accepted))
+
+    def test_missing_ampr_index_is_refused_in_both_libc_modes(self):
+        name = 'ampr_emu.index'
+        self.assertIn(f'app0/{name}', prepare26.asset_sources(self.dump)[0])
+        (self.dump / name).unlink()
+        for libc_free in (False, True):
+            with self.subTest(libc_free=libc_free):
+                with self.assertRaises(prepare26.DumpMismatch) as rejected:
+                    prepare26.verified_dump_inputs(self.dump, libc_free=libc_free)
+                self.assertEqual([path for path, _ in rejected.exception.missing], [name])
+                self.assertIn(f'Affected files are {name}.', str(rejected.exception))
+
+    def test_automatic_fallback_refuses_each_incompatible_changed_pin(self):
         (self.dump / prepare26.DUMP_LIBC).write_bytes(b'PKG-extracted libc')
         for name, data in self.files.items():
-            if name == prepare26.DUMP_LIBC:
+            if name in (prepare26.DUMP_LIBC, 'ampr_emu.index'):
                 continue
             with self.subTest(name=name):
                 try:
@@ -117,7 +142,7 @@ class DumpInputsTest(unittest.TestCase):
         prepare26.verify_dump(self.dump, libc_free=True)
 
     @unittest.skipUnless(sys.platform == 'win32', 'Show 26 setup requires Windows')
-    def test_mixed_dump_cli_keeps_hashes_out_of_the_launcher_message(self):
+    def test_mixed_dump_cli_shows_short_hashes_and_keeps_full_stderr_details(self):
         # Keep the eboot and version metadata unchanged, as with a partial update.
         changed = {
             'sce_module/libc.prx': b'updated libc',
@@ -140,16 +165,40 @@ class DumpInputsTest(unittest.TestCase):
         lines = stderr.getvalue().splitlines()
         self.assertEqual(lines[-1], (
             "Prepare failed: Your game folder doesn't match the expected unmodified PPSA30630 "
-            '01.018.000 copy (sce_module/libc.prx and 3 others). Try a fresh dump of 01.018.000. '
-            'Affected files are sce_module/libc.prx, ampr_emu.index, FRONTEND/FACE.DAT, '
-            'FRONTEND/STATS/PLAYERS_LIVE.BIN.'
+            '01.018.000 copy (sce_module/libc.prx and 2 others). Try a fresh dump of 01.018.000. '
+            f'Affected files are sce_module/libc.prx (found {digest(changed["sce_module/libc.prx"])[:12]}), '
+            f'FRONTEND/FACE.DAT (found {digest(changed["FRONTEND/FACE.DAT"])[:12]}), '
+            f'FRONTEND/STATS/PLAYERS_LIVE.BIN (found {digest(changed["FRONTEND/STATS/PLAYERS_LIVE.BIN"])[:12]}).'
         ))
         details = '\n'.join(lines[:-1])
         for name, data in changed.items():
+            if name == 'ampr_emu.index':
+                self.assertIn(f'accepted: {name}', details)
+                self.assertIn(digest(data), details)
+                continue
             self.assertIn(
                 f'{name}: expected SHA-256 {digest(self.files[name])}, found SHA-256 {digest(data)}',
                 details,
             )
+
+    def test_visible_mismatch_lists_six_files_and_counts_the_rest(self):
+        files = {}
+        for index in range(8):
+            name = f'FRONTEND/fixture-{index}.dat'
+            data = f'updated fixture {index}'.encode()
+            (self.dump / name).write_bytes(data)
+            prepare26.DUMP_SHA256[name] = digest(b'original fixture')
+            files[name] = digest(data)
+        with self.assertRaises(prepare26.DumpMismatch) as rejected:
+            prepare26.verify_dump(self.dump)
+        message = str(rejected.exception)
+        self.assertTrue(message.endswith(', and 2 more.'))
+        self.assertEqual(message.count(' (found '), 6)
+        for index, (name, observed) in enumerate(files.items()):
+            item = f'{name} (found {observed[:12]})'
+            self.assertEqual(item in message, index < 6)
+            self.assertIn(f'{name}: expected SHA-256 {digest(b"original fixture")}, found SHA-256 {observed}',
+                          rejected.exception.details)
 
     def test_unpinned_modules_and_frontend_copies_are_refused(self):
         for name in ('sce_module/EXTRA.PRX', 'FRONTEND/EXTRA.DAT'):
@@ -179,6 +228,16 @@ class RelinkInputsTest(unittest.TestCase):
         self.eboot = b'unwrapped eboot fixture'
         self.relinker = self.root / 'relinker.exe'
 
+    def test_legacy_setup_defaults_to_box_score_names_with_an_opt_out(self):
+        output = self.scratch / 'run'
+        for flags, expected in (([], True), (['--no-box-score-names'], False)):
+            with self.subTest(flags=flags):
+                argv = ['prepare26.py', str(self.dump), str(output), '--openssl', sys.executable, *flags]
+                with (patch.object(sys, 'argv', argv), patch.object(prepare26, 'PACKAGED', False),
+                      patch.object(prepare26, 'prepare') as prepare):
+                    prepare26.main()
+                self.assertIs(prepare.call_args.kwargs['box_score_names'], expected)
+
     def exercise(self, *, eboot=None, refuse_pe=False, h2h=False, libc_free=True):
         def run(args, *, cwd, stdout, **_kwargs):
             if args[2:3] == (prepare26.RUNTIME / 'tools/unwrap_self.py',):
@@ -204,8 +263,15 @@ class RelinkInputsTest(unittest.TestCase):
         unwraps = [args[-1] for args in commands if args[2:3] == (prepare26.RUNTIME / 'tools/unwrap_self.py',)]
         self.assertEqual(unwraps, ['input.elf'])
         relinks = [args for args in commands if args[0] == self.relinker]
-        self.assertEqual(len(relinks), 3)
+        self.assertEqual([args[-1].name for args in relinks],
+                         ['app.exe', 'online-plain.exe', 'app-h2h.exe', 'menu-plain.exe'])
+        self.assertNotIn('--patches', relinks[0])
+        self.assertTrue(all('--patches' in args for args in relinks[1:]))
         self.assertTrue(all('--skip-sce-module' in args for args in relinks))
+        installs = [args for args in commands if args[2:3] == (prepare26.SERVER / 'prepare_guest.py',)]
+        self.assertIn('--online-cache-budget', installs[0])
+        self.assertNotIn('--online-cache-budget', installs[1])
+        self.assertFalse((self.stage / 'online-plain.exe').exists())
 
     def test_unexpected_unwrapped_eboot_is_refused_before_relink(self):
         changed = self.eboot + b'!'

@@ -4,8 +4,6 @@ import argparse
 from contextlib import contextmanager
 import gzip
 import hashlib
-import io
-import json
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -14,9 +12,10 @@ import subprocess
 import tarfile
 import tempfile
 import tomllib
-from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
+from zipfile import ZipFile
 
-from prepare26 import BUILD, CERTGEN, MENU_PATCHES, PATCHES, ROOT, RUNTIME, WINLIBS, runtime_files, sha256
+from parts26 import CERTGEN, DESCRIPTOR, json_bytes, package_descriptor, validate_version_channel, write_release, write_zip
+from prepare26 import BUILD, MENU_PATCHES, ONLINE_PATCHES, PATCHES, ROOT, RUNTIME, WINLIBS, runtime_files, sha256
 
 SERVER_FILES = (
     'card_art26.py', 'card_art_runtime.py', 'card_import26.py', 'challenge.py', 'dd.py',
@@ -47,9 +46,10 @@ PYTHON_SHA256 = 'd297e5ff019966817ad8502465176139f2d3d840fa4ed84b13bed399a6ab1f1
 PILLOW_RELEASE = '13.0.0'
 PILLOW_WHEEL = f'pillow-{PILLOW_RELEASE}-cp314-cp314-win_amd64.whl'
 PILLOW_SHA256 = 'f7cbb7a64e7ec664775195e4f81923bc8a93d9451b963f844e59118f63147a7a'
-PYTHON_EXE = 'python/python.exe'
 SEALED_PYTHON_PATH = b'python314.zip\n.\n../tools\n../server\n../python-packages\n'
 CERT_PROGRAMS = {'gen_key': 'programs/pkey/gen_key.exe', 'cert_write': 'programs/x509/cert_write.exe'}
+PACKAGE_TOOLS = ('prepare26.py', 'play26.py', 'carry26.py', 'carry_cards26.py', 'uniform_cache26.py')
+PROJECT_HELPERS = ('tools/install26.py', 'tools/pkg_metadata26.py')
 LICENSE_NAMES = ('LICENSE', 'LICENCE', 'COPYING', 'COPYRIGHT', 'NOTICE', 'AUTHORS')
 GIT_ENV = dict(os.environ, GIT_ALLOW_PROTOCOL='file', GIT_NO_LAZY_FETCH='1', GIT_OPTIONAL_LOCKS='0')
 
@@ -145,8 +145,8 @@ def licenses(repos):
                 yield str(PurePosixPath('licenses/runtime') / path / name), git(repo, 'cat-file', 'blob', oid)
 
 
-def describe_patch(path):
-    manifest = tomllib.loads(path.read_text(encoding='utf-8'))
+def describe_patch(path, data=None):
+    manifest = tomllib.loads(path.read_text(encoding='utf-8') if data is None else data.decode('utf-8'))
     if set(manifest) != {'format', 'patch'} or manifest['format'] != 1:
         raise ValueError(f'unexpected patch file format in {path.name}')
     for entry in manifest['patch']:
@@ -157,33 +157,6 @@ def describe_patch(path):
             raise ValueError(f'unexpected patch target or size in {path.name}')
         entry.update(length=len(before), sha256=hashlib.sha256(before).hexdigest())
     return json_bytes(manifest)
-
-
-def json_bytes(data):
-    return (json.dumps(data, indent=2, sort_keys=True) + '\n').encode('utf-8')
-
-
-def write_zip(output, members):
-    sums = {}
-    with ZipFile(output, 'w', allowZip64=True, compresslevel=6) as archive:
-        for name, item in sorted(members.items()):
-            digest = hashlib.sha256()
-            info = zip_info(name)
-            opener = item.open('rb') if isinstance(item, Path) else io.BytesIO(item)
-            with opener as source, archive.open(info, 'w') as member:
-                while block := source.read(1024 * 1024):
-                    digest.update(block)
-                    member.write(block)
-            sums[name] = digest.hexdigest()
-        archive.writestr(zip_info('SHA256SUMS.txt'), ''.join(f'{digest}  {name}\n' for name, digest in sums.items()))
-
-
-def zip_info(name):
-    entry = ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
-    entry.create_system = 3
-    entry.external_attr = 0o100644 << 16
-    entry.compress_type = ZIP_STORED if name.endswith(('.tar.gz', '.zip')) else ZIP_DEFLATED
-    return entry
 
 
 def verify_build(source, build, runtime_bin):
@@ -223,6 +196,11 @@ def python_members(python_zip, pillow_wheel):
 
 
 def release_members(args, revision, relinker, repos, missing, source_zip):
+    project_ref = getattr(args, 'project_ref', None)
+
+    def project_file(relative):
+        return git(ROOT, 'show', f'{project_ref}:{relative}') if project_ref else ROOT / relative
+
     runtime = runtime_files(args.build / 'core/libs/libs', args.runtime_bin)
     prxs = sorted(name for name in runtime if name.endswith('.prx'))
     if len(prxs) != EXPECTED_PRXS:
@@ -234,14 +212,15 @@ def release_members(args, revision, relinker, repos, missing, source_zip):
     server_tree = git(ROOT, 'rev-parse', f'{args.server_ref}:server').decode().strip()
     files = {f'runtime/libs/{name}': path for name, path in runtime.items()}
     files.update({
-        'README.md': ROOT / 'notes/preview-player-readme.md',
-        'licenses/MIT.txt': ROOT / 'LICENSE',
+        'README.md': project_file('notes/preview-player-readme.md'),
+        'licenses/MIT.txt': project_file('LICENSE'),
         'licenses/runtime/GPL-2.0.txt': git(args.source, 'show', f'{revision}:LICENSE'),
         'runtime/relinker.exe': relinker,
-        'runtime/tools/launch.py': ROOT / 'anykyty/scripts/launch.py',
+        'runtime/tools/launch.py': project_file('anykyty/scripts/launch.py'),
         RUNTIME_SOURCE_MEMBER: source_zip,
         'source/build-info.json': json_bytes({
             'runtime_revision': revision, 'server_tree': server_tree,
+            **({'project_revision': project_ref} if project_ref else {}),
             'submodules': {path: oid for path, (_, oid) in repos.items() if path},
             'omitted_gitlinks': missing, 'runtime_prxs': prxs,
             'python_zip_sha256': PYTHON_SHA256, 'pillow_wheel_sha256': PILLOW_SHA256,
@@ -252,18 +231,22 @@ def release_members(args, revision, relinker, repos, missing, source_zip):
                 'source_url': FFMPEG_SOURCE_URL,
             },
         }),
-        'show26-package.json': json_bytes({
-            'format': 1, 'carry_over': 1, 'version': args.version, 'python': PYTHON_EXE, 'prepare': 'tools/prepare26.py',
-            'play': 'tools/play26.py', 'sums': 'SHA256SUMS.txt',
-            'tools': {'certgen': CERTGEN},
-        }),
+        DESCRIPTOR: package_descriptor(args.version),
     })
-    files.update((f'tools/{name}', ROOT / 'tools' / name)
-                 for name in ('prepare26.py', 'play26.py', 'carry26.py', 'carry_cards26.py', 'uniform_cache26.py'))
+    files.update((f'tools/{name}', project_file(f'tools/{name}')) for name in PACKAGE_TOOLS)
+    # Older Prepare scripts do not import every helper.
+    for helper in PROJECT_HELPERS:
+        present = (git(ROOT, 'ls-tree', project_ref, '--', helper) if project_ref
+                   else (ROOT / helper).is_file())
+        if present:
+            files[helper] = project_file(helper)
     files.update((f'runtime/tools/{name}', git(args.source, 'show', f'{revision}:tools/{name}'))
                  for name in ('unwrap_self.py', 'pad_input.py'))
     files.update((f'server/{name}', git(ROOT, 'show', f'{server_tree}:{name}')) for name in SERVER_FILES)
-    files.update((f'patches/{Path(name).stem}.json', describe_patch(PATCHES / name)) for name in MENU_PATCHES)
+    for name in (*ONLINE_PATCHES, *MENU_PATCHES):
+        patch = PATCHES / name
+        pinned = project_file(f'anykyty/patches/{name}') if project_ref else None
+        files[f'patches/{patch.stem}.json'] = describe_patch(patch, pinned)
     files.update(licenses(repos))
     files.update(python_members(args.python_zip, args.pillow_wheel))
     for name, relative in CERT_PROGRAMS.items():
@@ -298,6 +281,20 @@ def temporary_zip(output):
 def package(args):
     if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?', args.version):
         raise ValueError('version must look like 0.1.0 or 0.1.0-preview.1')
+    if args.channel:
+        validate_version_channel(args.version, args.channel)
+        if args.output.exists() or args.output.is_symlink():
+            raise ValueError('multipart output must be a new directory')
+        project_ref = args.project_ref or 'HEAD'
+        args.project_ref = git(ROOT, 'rev-parse', '--verify', '--end-of-options', f'{project_ref}^{{commit}}').decode().strip()
+        if args.server_ref == 'HEAD' and project_ref == 'HEAD':
+            args.server_ref = args.project_ref
+        else:
+            args.server_ref = git(ROOT, 'rev-parse', '--verify', '--end-of-options',
+                                  f'{args.server_ref}^{{commit}}').decode().strip()
+        print(f'Packaging project {args.project_ref} and server {args.server_ref}.', flush=True)
+    elif args.previous or args.project_ref:
+        raise ValueError('--previous and --project-ref require --channel')
     if not args.ffmpeg_source.is_file() or sha256(args.ffmpeg_source) != FFMPEG_SOURCE_SHA256:
         raise ValueError(f'expected the pinned FFmpeg source archive at {args.ffmpeg_source} '
                          f'(SHA-256 {FFMPEG_SOURCE_SHA256})')
@@ -308,15 +305,21 @@ def package(args):
     repos, missing = repositories(args.source, revision, args.submodule_source)
     if repos.get('3rdparty/ffmpeg-core', (None, None))[1] != FFMPEG_RECIPE:
         raise ValueError('the runtime FFmpeg submodule does not match the pinned source archive')
-    args.output.mkdir(parents=True, exist_ok=True)
     output = args.output / f'show26-pc-{args.version}.zip'
     with tempfile.TemporaryDirectory(prefix='show26-source-') as scratch:
         source_zip = Path(scratch) / Path(RUNTIME_SOURCE_MEMBER).name
         files = release_members(args, revision, relinker, repos, missing, source_zip)
         print(f'Archiving runtime source at {revision} and {len(repos) - 1} pinned submodules.', flush=True)
         source_archive(source_zip, repos, args.ffmpeg_source)
-        with temporary_zip(output) as temp:
-            write_zip(temp, files)
+        if args.channel:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            index = write_release(args.output, files, args.version, args.channel, previous=args.previous)
+            for row in index['parts']:
+                print(f'{row["part"]}: {row["name"]}  {row["size"]:,} bytes  {row["sha256"]}')
+        else:
+            args.output.mkdir(parents=True, exist_ok=True)
+            with temporary_zip(output) as temp:
+                write_zip(temp, files, with_inventory=True)
     if missing:
         print(f'Source gitlink unavailable offline: {", ".join(missing)}')
     print(f'Wrote {output.resolve()} ({output.stat().st_size:,} bytes)')
@@ -329,6 +332,9 @@ def main():
     parser.add_argument('--build', type=Path, default=BUILD)
     parser.add_argument('--runtime-bin', type=Path, default=WINLIBS)
     parser.add_argument('--server-ref', default='HEAD', help='commit containing the server snapshot')
+    parser.add_argument('--channel', choices=('beta', 'stable'), help='emit multipart and legacy assets for this channel')
+    parser.add_argument('--previous', type=Path, help='prior schema-2 set.json for unchanged part names and versions')
+    parser.add_argument('--project-ref', help='commit containing multipart tools, patches and README (default: HEAD)')
     parser.add_argument('--submodule-source', type=Path, default=RUNTIME.with_name('AnyKyty'),
                         help='local checkout containing pinned submodule Git objects')
     parser.add_argument('--ffmpeg-notices', type=Path)
@@ -342,9 +348,10 @@ def main():
     git_notices = next((parent / 'mingw64/share/licenses' for parent in Path(git_exe).parents
                         if (parent / 'mingw64/share/licenses/gcc-libs').is_dir()), None) if git_exe else None
     parser.add_argument('--toolchain-notices', type=Path, default=git_notices)
-    parser.add_argument('--output', type=Path, default=ROOT / 'out/package')
+    parser.add_argument('--output', type=Path, help='default: out/release-<version> with --channel, else out/package')
     args = parser.parse_args()
-    for attr in ('source', 'build', 'runtime_bin', 'submodule_source', 'output'):
+    args.output = (args.output or ROOT / 'out' / (f'release-{args.version}' if args.channel else 'package')).absolute()
+    for attr in ('source', 'build', 'runtime_bin', 'submodule_source'):
         setattr(args, attr, getattr(args, attr).resolve())
     try:
         if args.toolchain_notices is None:

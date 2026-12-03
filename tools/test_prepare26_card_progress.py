@@ -119,6 +119,19 @@ class CardProgressTest(unittest.TestCase):
         self.assertEqual(self.stdout.getvalue(), 'import: page 1/2\nimport: page 2/2\nimport: done 4 cards\n')
         self.assertEqual(self.stderr.getvalue(), '')
 
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows card import cache')
+    def test_cards_target_shared_import_cache(self):
+        from card_art26 import IMAGE_ROOT
+
+        cache = self.root / 'import-cache'
+        cache.mkdir()
+        self.pictures[f'{IMAGE_ROOT}{self.ids[0]}-baked-lg.webp'] = self.webp(20)
+        prepare26.fetch_cards(self.root / 'app0', self.root / 'run', art=True, import_cache=cache)
+        self.assertTrue((cache / 'cards' / 'items-mlb_card.json').is_file())
+        self.assertTrue((cache / 'card-art' / f'{self.ids[1]}.webp').is_file())
+        self.assertFalse((self.root / 'cards').exists())
+        self.package.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -23,6 +23,7 @@ from xml.etree import ElementTree as ET
 
 from challenge import ChallengeBoard
 from card_art_runtime import ArtBundle, PACKAGES, ROUTE as CARD_ART_ROUTE
+from card_import26 import ITEMS_FILE
 from dd import DDRequestError, DiamondDynasty, LOCAL_ACCOUNT_ID, load_card_records, load_catalogue, load_clubs, load_players
 from dd_showdown_local import cover_textures
 from local_ports import BIND, HTTPS_PORT, PORT, bind_conflict_message, is_port_conflict
@@ -644,7 +645,7 @@ async def bind_listener(start, port):
 
 
 async def run(dd_save=DD_SAVE, *, roster_source=ROSTER_SOURCE, certs=CERTS, cpu_reports=CPU_REPORTS, art_dir=PACKAGES,
-              unlock_setting=None, unlock_all_cards=None, download_cache=None):
+              unlock_setting=None, unlock_all_cards=None, download_cache=None, import_cache=None, art_key=None):
     def log(message):
         print(f'{datetime.datetime.now().isoformat(timespec="milliseconds")} {message}', flush=True)
 
@@ -656,7 +657,11 @@ async def run(dd_save=DD_SAVE, *, roster_source=ROSTER_SOURCE, certs=CERTS, cpu_
         metadata[kind] = roster_reply(kind, archive)
         downloads[roster_route(kind)] = archive
     players = load_players(roster_source)
-    records = load_card_records()
+    if import_cache is None:
+        records = load_card_records()
+    else:
+        catalogue, art_dir = imported_card_paths(import_cache, art_key)
+        records = load_card_records(catalogue)
     identities = load_players(roster_source, include_non_mlb=True)
     dd = DiamondDynasty(dd_save, load_catalogue(roster_source, players=players, records=records),
                         load_clubs(roster_source, players),
@@ -701,12 +706,28 @@ async def run(dd_save=DD_SAVE, *, roster_source=ROSTER_SOURCE, certs=CERTS, cpu_
             await asyncio.gather(binary.serve_forever(), web.serve_forever())
 
 
+def imported_card_paths(cache, key):
+    if key is not None and not re.fullmatch(r'[0-9a-f]{64}', key):
+        raise ValueError('invalid prepared card art key')
+    catalogue = cache / 'cards' / ITEMS_FILE
+    textures = cache / 'textures'
+    art = textures / key if key is not None else textures
+    if any(path.resolve() != path for path in (cache, catalogue, art)):
+        raise ValueError('unexpected links in the import cache')
+    return catalogue, art
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=f'{TITLE} local startup service')
     parser.add_argument('--dd-save', type=Path)
     parser.add_argument('--run-dir', type=Path, help='prepared run folder with certs, app0 and local state')
+    parser.add_argument('--import-cache', type=Path, help='persistent cards and pictures directory')
+    parser.add_argument('--art-key', help='selected generated texture inventory in the import cache')
     parser.add_argument('--unlock-all-cards', action=argparse.BooleanOptionalAction, default=None)
     args = parser.parse_args()
+    if args.art_key is not None and args.import_cache is None:
+        parser.error('--art-key requires --import-cache')
+    import_cache = args.import_cache.absolute() if args.import_cache is not None else None
     if args.run_dir:
         directory = args.run_dir.resolve()
         override = directory / 'card-art'
@@ -715,8 +736,9 @@ if __name__ == '__main__':
                         certs=directory / 'certs', cpu_reports=directory / 'cpu-reports',
                         art_dir=override if override.is_dir() else PACKAGES,
                         download_cache=directory / 'download0',
+                        import_cache=import_cache, art_key=args.art_key,
                         unlock_setting=directory / 'unlock-all-cards.json', unlock_all_cards=args.unlock_all_cards))
     else:
         save = args.dd_save or DD_SAVE
         asyncio.run(run(save, unlock_setting=save.with_name('unlock-all-cards.json'),
-                        unlock_all_cards=args.unlock_all_cards))
+                        unlock_all_cards=args.unlock_all_cards, import_cache=import_cache, art_key=args.art_key))

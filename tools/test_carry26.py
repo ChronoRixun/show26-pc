@@ -42,7 +42,7 @@ class CarryOverTest(unittest.TestCase):
         self.put(build, 'core/relinker/relinker.exe', b'')
         self.args.build = build
         self.start_patch('prepare26.shutil.which', return_value=sys.executable)
-        self.start_patch('prepare26.verify_dump')
+        self.start_patch('prepare26.verify_dump', return_value={})
         self.start_patch('prepare26.runtime_files', return_value={})
         self.start_patch('prepare26.stage_assets', side_effect=self.assets)
         self.start_patch('prepare26.create_certificates', side_effect=self.certificates)
@@ -72,6 +72,7 @@ class CarryOverTest(unittest.TestCase):
         for relative in prepare26.RUN_SUPPORT[1:]:
             self.put(stage, relative, b'')
         CreateJunction(str(dump), str(stage / 'app0' / 'FRONTEND' / 'STATS'))
+        return prepare26.RUN_SUPPORT[1:]
 
     def certificates(self, certs, *_):
         for name in prepare26.CERT_FILES:

@@ -1,14 +1,16 @@
 """Play a prepared Show 26 install or run its guarded pad-file tests."""
 
 import argparse
-from contextlib import contextmanager, ExitStack, suppress
+from contextlib import contextmanager, ExitStack, nullcontext, suppress
 import ctypes
 from ctypes import wintypes as win
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+import hashlib
 from ipaddress import IPv4Address
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -35,6 +37,11 @@ LAUNCHER = (RUNTIME / 'tools' if PACKAGED else RUNTIME.parent / 'scripts') / 'la
 PAD = RUNTIME / 'tools' / 'pad_input.py'
 TEST_ACTIVE = '.test-active.json'
 SERVER_PID = '.olserver.pid'
+MENU_SETTLE_SECONDS = 1.0
+MENU_EVENTS = re.compile(
+    rb'uiEngine: Entering screen: \[(?P<source>[^\]\r\n]+?)->(?P<screen>[^\]\r\n]+?) \((?P<state>\d+)\)\]'
+    rb'|sceKernelOpen\] path=/app0/PS5/UI/MOVIES/BACKGROUND/MAINMENU_[A-Z0-9_]+\.BK2(?= )'
+)
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_TERMINATE = 0x0001
 SYNCHRONIZE = 0x100000
@@ -108,6 +115,10 @@ def check_lane(root, side, image, guarded):
         raise ValueError(f'run folder has an unexpected link for side {side}')
     if not (folder / image).is_file():
         raise ValueError(f'run prepare26.py again to stage {image} for side {side}')
+    if image in (BASE_IMAGES[1], render_1080p_name(BASE_IMAGES[1])):
+        for name in ('app0/FRONTEND/SERVERS.XML', 'app0/FRONTEND/servers_local.xml'):
+            if not (folder / name).is_file():
+                raise ValueError(f'run prepare26.py again to stage {name} for side {side}')
     if guarded:
         library = folder / 'libs' / 'libSceVideoOut.prx'
         if b'native pad-file-only ready:' not in library.read_bytes():
@@ -213,6 +224,108 @@ def process_created(handle):
     return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
 
 
+def utc_timestamp(value):
+    return value.isoformat(timespec='microseconds').replace('+00:00', 'Z')
+
+
+class TitleMenu:
+    def __init__(self, local):
+        self.local = local
+        self.states = (b'0', b'62') if local else (b'0', b'60')
+        self.state = None
+        self.candidate_at = None
+        self.before_online_announcements = False
+        self.login_dialog = False
+        self.offset = 0
+        self.partial = b''
+
+    def ready(self, log):
+        with log.open('rb') as stream:
+            stream.seek(self.offset)
+            chunk = stream.read(65536)
+            self.offset = stream.tell()
+        # Only interpret complete records. A runtime thread can prefix a UI
+        # event with its own text or append a second event on the same line.
+        lines, _, self.partial = (self.partial + chunk).rpartition(b'\n')
+        self.partial = self.partial[-512:]
+        now = time.monotonic()
+        for event in MENU_EVENTS.finditer(lines):
+            source, screen, state = event.groups()
+            if source is None:
+                if self.state is not None and self.candidate_at is None:
+                    self.login_dialog = False
+                    self.candidate_at = now
+            elif screen == b'TitleLoadingScreen':
+                self.state = self.candidate_at = None
+                self.before_online_announcements = self.login_dialog = False
+            elif source == b'TitleLoadingScreen' and screen == b'GameModesMain':
+                if state in self.states and state != self.state:
+                    self.state = state
+                    self.candidate_at = None if self.login_dialog else now
+            elif (self.local and self.state is not None and self.candidate_at is None
+                  and source == b'TitleLoadingScreen' and screen == b'dd_Home' and state == b'3'):
+                # Entering DD from the menu proves input worked even when the
+                # player went straight there without opening a menu movie.
+                self.login_dialog = False
+                self.candidate_at = now
+            elif screen == b'ol_Announcements':
+                self.before_online_announcements = False
+            elif screen in (b'Selection Box 2', b'Dialog', b'BootFlowConfig',
+                             b'ol_RewardPopup', b'ol_DailyLogin', b'ol_LoginMisc') or (
+                                 screen == b'ol_OnlineEntry' and state == b'0'):
+                if self.local and screen == b'ol_OnlineEntry':
+                    self.before_online_announcements = True
+                if self.before_online_announcements and screen in (b'Selection Box 2', b'Dialog'):
+                    # Login can advance to state 62 under an open network dialog.
+                    self.login_dialog = True
+                self.candidate_at = None
+        return (len(chunk) < 65536 and b'uiEngine:' not in self.partial and self.candidate_at is not None
+                and now - self.candidate_at >= MENU_SETTLE_SECONDS)
+
+
+class ReadinessReceipt:
+    def __init__(self, path, root, mode):
+        manifest = (ROOT / 'show26-package.json').read_bytes()
+        sums = (ROOT / 'SHA256SUMS.txt').read_bytes()
+        descriptor = json.loads(manifest)
+        version = descriptor.get('version') if isinstance(descriptor, dict) else None
+        if not isinstance(version, str) or not version:
+            raise ValueError('the Show 26 package descriptor needs a version for --ready-receipt')
+        self.path = path
+        self.fields = {
+            'schema': 1, 'set_version': version,
+            'package_fingerprint': hashlib.sha256(manifest + sums).hexdigest(),
+            'run': str(root.resolve(strict=True)), 'mode': mode,
+            'milestone': 'interactive-title-menu',
+        }
+
+    def publish(self, game_pid, game_handle, server, ready):
+        if not ready():
+            return False
+        started = datetime(1601, 1, 1, tzinfo=timezone.utc) + timedelta(
+            microseconds=process_created(game_handle) // 10)
+        value = {
+            **self.fields, 'started_at': utc_timestamp(started), 'ready_at': utc_timestamp(datetime.now(timezone.utc)),
+            'game_pid': game_pid, 'server_pid': server.pid if server is not None else None,
+        }
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', newline='\n', suffix='.tmp',
+                                         prefix='.ready-', dir=self.path.parent, delete=False) as stream:
+            draft = Path(stream.name)
+            try:
+                json.dump(value, stream, ensure_ascii=False)
+                stream.write('\n')
+                stream.close()
+                if not ready():
+                    return False
+                # Path.rename on Windows publishes atomically and refuses an
+                # existing destination, including one created since preflight.
+                draft.rename(self.path)
+            finally:
+                draft.unlink(missing_ok=True)
+        print(f'Trial ready receipt {self.path}', flush=True)
+        return True
+
+
 def conflicting_ports():
     conflicts = {}
     for port in (PORT, HTTPS_PORT):
@@ -229,7 +342,7 @@ def conflicting_ports():
     return conflicts
 
 
-def stop_leftover(root, pid, record, conflicts):
+def stop_leftover(root, pid, record, conflicts, *, import_cache=None, art_key=None):
     import _winapi
 
     if not isinstance(record, dict) or record.get('pid') != pid:
@@ -241,7 +354,7 @@ def stop_leftover(root, pid, record, conflicts):
             if record.get('created') != process_created(handle):
                 return False
             args = process_arguments(pid)
-            expected = server_command(root)
+            expected = server_command(root, import_cache=import_cache, art_key=art_key)
             if len(args) < len(expected):
                 return False
             actual = tuple(Path(arg) if isinstance(wanted, Path) else arg
@@ -257,7 +370,7 @@ def stop_leftover(root, pid, record, conflicts):
         return False
 
 
-def clear_server_ports(root):
+def clear_server_ports(root, *, import_cache=None, art_key=None):
     pid_file = root / SERVER_PID
     conflicts = conflicting_ports()
     if conflicts:
@@ -268,7 +381,7 @@ def clear_server_ports(root):
             record = None
             with suppress(OSError, ValueError):
                 record = json.loads(pid_file.read_text(encoding='ascii'))
-            if stop_leftover(root, pid, record, conflicts):
+            if stop_leftover(root, pid, record, conflicts, import_cache=import_cache, art_key=art_key):
                 print(f'Stopped leftover Show 26 local server (PID {pid}, {root}).', flush=True)
         remaining = conflicting_ports()
         if remaining:
@@ -277,8 +390,12 @@ def clear_server_ports(root):
     pid_file.unlink(missing_ok=True)
 
 
-def server_command(root, unlock_all_cards=None):
+def server_command(root, unlock_all_cards=None, *, import_cache=None, art_key=None):
     command = [Path(sys.executable), '-E', '-s', '-B', '-X', 'utf8', SERVER / 'olserver.py', '--run-dir', root]
+    if import_cache is not None:
+        command.extend(('--import-cache', import_cache))
+        if art_key is not None:
+            command.extend(('--art-key', art_key))
     if unlock_all_cards is not None:
         command.append('--unlock-all-cards' if unlock_all_cards else '--no-unlock-all-cards')
     return command
@@ -289,10 +406,10 @@ SERVER_CACHE_QUIET = 120
 SERVER_START_LIMIT = 600
 
 
-def start_server(root, env, log, unlock_all_cards=None):
-    clear_server_ports(root)
+def start_server(root, env, log, unlock_all_cards=None, *, import_cache=None, art_key=None):
+    clear_server_ports(root, import_cache=import_cache, art_key=art_key)
     pid_file = root / SERVER_PID
-    server = spawn(server_command(root, unlock_all_cards), root, env, log)
+    server = spawn(server_command(root, unlock_all_cards, import_cache=import_cache, art_key=art_key), root, env, log)
     try:
         with process_handle(server.pid, PROCESS_QUERY_LIMITED_INFORMATION) as handle:
             pid_file.write_text(json.dumps({'pid': server.pid, 'created': process_created(handle)}), encoding='ascii')
@@ -366,7 +483,8 @@ def start_game(root, side, mode, image, env, logs, seconds, guarded, address):
     return process
 
 
-def dry_run(root, sides, mode, image, local, guarded, seconds, address, setup, unlock_all_cards=None):
+def dry_run(root, sides, mode, image, local, guarded, seconds, address, setup, unlock_all_cards=None, *,
+            import_cache=None, art_key=None):
     check_existing(root, setup)
     stamp = json.loads((root / STAMP).read_bytes())
     dump = Path(setup['dump'])
@@ -375,7 +493,7 @@ def dry_run(root, sides, mode, image, local, guarded, seconds, address, setup, u
     paths = [root]
     commands = []
     if local:
-        commands.append(server_command(root, unlock_all_cards))
+        commands.append(server_command(root, unlock_all_cards, import_cache=import_cache, art_key=art_key))
         paths.extend((SERVER / 'olserver.py', SERVER / 'ol-messages.csv', root / 'certs'))
     if guarded:
         paths.extend((PAD, LAUNCHER))
@@ -385,7 +503,8 @@ def dry_run(root, sides, mode, image, local, guarded, seconds, address, setup, u
         commands.append(game_command(folder, mode, image, root / 'logs' / f'{side}-game.log',
                                      seconds, guarded, address))
     for path in paths:
-        if not path.exists() or (PACKAGED and not path.resolve().is_relative_to(ROOT)):
+        local_paths = (ROOT,) if import_cache is None else (ROOT, root)
+        if not path.exists() or (PACKAGED and not any(path.resolve().is_relative_to(p) for p in local_paths)):
             raise ValueError(f'missing or external package path: {path}')
     print(json.dumps({
         'mode': mode, 'prepared_files_verified': len(stamp['files']),
@@ -404,8 +523,58 @@ def online_box_score_names(root, setup, override):
 
 
 def play(root, mode, *, guarded=False, seconds=None, address=None, dry=False, render_1080p=False,
-         unlock_all_cards=None, box_score_names=None):
-    if PACKAGED and not root.is_relative_to(ROOT):
+         unlock_all_cards=None, box_score_names=None, import_cache=None, ready_receipt=None,
+         allow_test_ready_receipt=False):
+    if ready_receipt is not None:
+        ready_receipt = ready_receipt.absolute()
+        try:
+            ready_receipt.lstat()
+        except FileNotFoundError:
+            if not ready_receipt.parent.is_dir():
+                raise ValueError(f'trial ready receipt directory does not exist: {ready_receipt.parent}') from None
+        else:
+            raise ValueError(f'trial ready receipt path already exists: {ready_receipt}')
+        if guarded and not allow_test_ready_receipt:
+            raise ValueError('guarded Play needs --allow-test-ready-receipt to publish a receipt')
+    if import_cache is None:
+        lock = nullcontext(None)
+    else:
+        lock = selected_install(root, import_cache, dry)
+    with lock as art_key:
+        receipt = ReadinessReceipt(ready_receipt, root, mode) if ready_receipt is not None and not dry else None
+        play_selected(root, mode, guarded, seconds, address, dry, render_1080p, unlock_all_cards,
+                      box_score_names, import_cache, art_key, receipt=receipt)
+
+
+@contextmanager
+def selected_install(root, cache, dry):
+    from carry26 import read_record
+    from install26 import Install, exists, file_matches, package_identity
+
+    install = Install(root, cache)
+    with install.locked():
+        if dry and exists(install.pending):
+            raise ValueError('an interrupted switch needs recovery by Prepare or Play')
+        if not dry:
+            install.recover()
+        selection = install.selection()
+        version = (read_record(ROOT / 'show26-package.json')['version'] if PACKAGED
+                   else selection['package'].get('version'))
+        if selection['package'] != package_identity(version):
+            raise ValueError('the supplied package is not the selected persistent runtime')
+        if not file_matches(root / STAMP, selection['inventory_sha256']):
+            raise ValueError('the persistent run needs verification or repair by Prepare')
+        art_key = selection['art_key']
+        if art_key is not None:
+            textures = install.cache / 'textures' / art_key
+            if not textures.is_dir() or textures.resolve() != textures:
+                raise ValueError('the selected card textures are missing or linked')
+        yield art_key
+
+
+def play_selected(root, mode, guarded, seconds, address, dry, render_1080p, unlock_all_cards, box_score_names,
+                  import_cache, art_key, *, receipt=None):
+    if PACKAGED and import_cache is None and not root.is_relative_to(ROOT):
         raise ValueError('choose a run directory inside the extracted package folder')
     setup = read_setup(root)
     local = mode in ('online', 'h2h')
@@ -424,7 +593,8 @@ def play(root, mode, *, guarded=False, seconds=None, address=None, dry=False, re
         check_lane(root, side, image, guarded)
     show_box_names = mode == 'online' and online_box_score_names(root, setup, box_score_names)
     if dry:
-        dry_run(root, sides, mode, image, local, guarded, seconds, address, setup, unlock_all_cards)
+        dry_run(root, sides, mode, image, local, guarded, seconds, address, setup, unlock_all_cards,
+                import_cache=import_cache, art_key=art_key)
         return
     with ExitStack() as locks:
         for side in sides:
@@ -442,7 +612,8 @@ def play(root, mode, *, guarded=False, seconds=None, address=None, dry=False, re
                 print('Custom uniform read-back is not in this runtime; prepare again to get it.', flush=True)
                 os.environ[READBACK_SWITCH] = '0'
         launch_session(root, sides, mode, image, local, guarded, seconds, address,
-                       unlock_all_cards=unlock_all_cards, show_box_names=show_box_names)
+                       unlock_all_cards=unlock_all_cards, show_box_names=show_box_names,
+                       import_cache=import_cache, art_key=art_key, receipt=receipt)
 
 
 def readback_supported(folder):
@@ -453,7 +624,7 @@ def readback_supported(folder):
 
 
 def launch_session(root, sides, mode, image, local, guarded, seconds, address, *,
-                   unlock_all_cards=None, show_box_names=False):
+                   unlock_all_cards=None, show_box_names=False, import_cache=None, art_key=None, receipt=None):
     env = game_environment(root, local=local, guarded=guarded)
     if mode in ('online', 'offline'):
         chosen = os.environ.get('BB_USER_NAME', '').strip()
@@ -467,22 +638,64 @@ def launch_session(root, sides, mode, image, local, guarded, seconds, address, *
     server = None
     active = []
     marker = root / TEST_ACTIVE
+    receipt_handles = ExitStack()
     try:
         if local:
-            server = start_server(root, env, logs / 'server.log', unlock_all_cards)
+            server = start_server(root, env, logs / 'server.log', unlock_all_cards,
+                                  import_cache=import_cache, art_key=art_key)
         for side in sides:
             started = start_game(root, side, mode, image, env, logs, seconds, guarded, address)
             active.append((side, started))
+        receipt_side = sides[0]
+        pids = {}
         if guarded:
             deadline = time.monotonic() + 25
-            while not all((lane(root, side) / 'launch.pid').is_file() for side in sides):
+            while len(pids) < len(sides):
+                for side in sides:
+                    if side not in pids:
+                        with suppress(FileNotFoundError, ValueError):
+                            pid = int((lane(root, side) / 'launch.pid').read_text(encoding='ascii'))
+                            if pid > 0:
+                                pids[side] = pid
+                if len(pids) == len(sides):
+                    break
                 if any(process.poll() is not None for _, process in active) or time.monotonic() >= deadline:
                     raise ValueError(f'an input guard did not start. See {logs}')
                 time.sleep(0.1)
-            for side in sides:
-                pid = (lane(root, side) / 'launch.pid').read_text(encoding='ascii').strip()
+            for side, pid in pids.items():
                 print(f'Side {side} game PID {pid}', flush=True)
             marker.write_text(json.dumps(sides), encoding='utf-8')
+        elif receipt is not None:
+            pids = {side: process.pid for side, process in active}
+        game_handles = {}
+        game_log = logs / f'{receipt_side}-game.log'
+        menu = TitleMenu(local) if receipt is not None else None
+        if receipt is not None:
+            try:
+                for side, pid in pids.items():
+                    game_handles[side] = receipt_handles.enter_context(process_handle(
+                        pid, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE))
+            except OSError as error:
+                print(f'Could not monitor trial ready receipt: {error}', file=sys.stderr, flush=True)
+                receipt = None
+                receipt_handles.close()
+
+        def ready_to_publish():
+            import _winapi
+
+            if not menu.ready(game_log):
+                return False
+            if server is not None and (server.poll() is not None
+                                       or not all(server.pid in port_owners(port) for port in (PORT, HTTPS_PORT))):
+                return False
+            if guarded and any((lane(root, side) / name).exists()
+                               for side in sides for name in ('launch.stop', 'launch.capture')):
+                return False
+            return (all(process.poll() is None for _, process in active)
+                    and all(_winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_TIMEOUT
+                            for handle in game_handles.values())
+                    and (server is None or server.poll() is None))
+
         while True:
             if server is not None and server.poll() is not None:
                 raise ValueError(f'local server exited. See {logs / "server.log"}')
@@ -491,6 +704,15 @@ def launch_session(root, sides, mode, image, local, guarded, seconds, address, *
                     raise ValueError(f'side {side} exited with code {process.returncode}. See {logs}')
             if all(process.poll() == 0 for _, process in active):
                 return
+            if receipt is not None:
+                try:
+                    if receipt.publish(pids[receipt_side], game_handles[receipt_side], server, ready_to_publish):
+                        receipt = None
+                        receipt_handles.close()
+                except OSError as error:
+                    print(f'Could not publish trial ready receipt: {error}', file=sys.stderr, flush=True)
+                    receipt = None
+                    receipt_handles.close()
             time.sleep(0.25)
     finally:
         try:
@@ -505,9 +727,12 @@ def launch_session(root, sides, mode, image, local, guarded, seconds, address, *
                 for _, process in active:
                     stop_process(process)
         finally:
-            if server is not None:
-                stop_process(server)
-                (root / SERVER_PID).unlink(missing_ok=True)
+            try:
+                receipt_handles.close()
+            finally:
+                if server is not None:
+                    stop_process(server)
+                    (root / SERVER_PID).unlink(missing_ok=True)
 
 
 def control(root, action, side=None, button=None, hold_ms=300):
@@ -531,12 +756,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run', type=Path, default=DEFAULT_RUN,
                         help=f'prepared directory (default {DEFAULT_RUN.relative_to(ROOT)})')
+    parser.add_argument('--import-cache', type=Path, help='persistent Show 26 card import cache')
     parser.add_argument('--dry-run', action='store_true', help='verify paths without launching any processes')
+    parser.add_argument('--ready-receipt', type=Path, help='publish trial readiness to this fresh path')
+    parser.add_argument('--allow-test-ready-receipt', action='store_true',
+                        help='allow --ready-receipt for a guarded test launch')
     parser.add_argument('--render-1080p', action='store_true', help='use the prepared 1080p render table')
     parser.add_argument('--unlock-all-cards', action=argparse.BooleanOptionalAction, default=None,
                         help='override the prepared run\'s unlock-all-cards.json for this Play')
     parser.add_argument('--box-score-names', action=argparse.BooleanOptionalAction, default=None,
-                        help='override the prepared run\'s online DD box-score and line-score names')
+                        help='override the prepared DD box-score and line-score setting for this session (on for new runs)')
     commands = parser.add_subparsers(dest='mode', required=True)
     for mode in ('offline', 'online', 'h2h-host', 'h2h-join'):
         command = commands.add_parser(mode)
@@ -556,14 +785,21 @@ def main():
     try:
         if sys.platform != 'win32':
             raise ValueError('this launcher requires Windows')
-        root = args.run.resolve()
+        root = args.run.absolute() if args.import_cache is not None else args.run.resolve()
+        import_cache = args.import_cache.absolute() if args.import_cache is not None else None
+        test_launch = args.mode == 'test' and args.action not in ('stop', 'pad')
+        if args.allow_test_ready_receipt and (not test_launch or args.ready_receipt is None):
+            raise ValueError('--allow-test-ready-receipt needs --ready-receipt and a guarded test launch')
         if args.mode != 'test':
             address = join_address(args.address) if args.mode == 'h2h-join' else None
             play(root, args.mode, address=address, dry=args.dry_run, render_1080p=args.render_1080p,
-                 unlock_all_cards=args.unlock_all_cards, box_score_names=args.box_score_names)
+                 unlock_all_cards=args.unlock_all_cards, box_score_names=args.box_score_names,
+                 import_cache=import_cache, ready_receipt=args.ready_receipt)
         elif args.action in ('stop', 'pad'):
             if args.dry_run:
                 raise ValueError('--dry-run needs a play mode')
+            if args.ready_receipt is not None:
+                raise ValueError('--ready-receipt needs a play mode')
             control(root, args.action, getattr(args, 'side', None), getattr(args, 'button', None),
                     getattr(args, 'hold_ms', 300))
         else:
@@ -571,7 +807,8 @@ def main():
                 raise ValueError('allow at least 65 seconds for the input guard check')
             play(root, args.action, guarded=True, seconds=args.seconds, dry=args.dry_run,
                  render_1080p=args.render_1080p, unlock_all_cards=args.unlock_all_cards,
-                 box_score_names=args.box_score_names)
+                 box_score_names=args.box_score_names, import_cache=import_cache, ready_receipt=args.ready_receipt,
+                 allow_test_ready_receipt=args.allow_test_ready_receipt)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f'Play failed: {error}\n')
     except KeyboardInterrupt:

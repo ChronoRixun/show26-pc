@@ -162,10 +162,10 @@ def empty_destination(path):
 
 
 @contextmanager
-def source_lock(root, *, check=False):
+def source_lock(root, *, check=False, lock_name=LOCK):
     import msvcrt
 
-    lock = root / LOCK
+    lock = root / lock_name
     with ExitStack() as handles:
         transient = False
         try:
@@ -289,13 +289,14 @@ def validate_native(file, path, size, sizes):
         raise Refused('invalid unlock-all-cards.json preference')
 
 
-def validate_dd(path, roster_source):
+def validate_dd(path, roster_source, *, imported_path=None):
     from dd import DiamondDynasty, load_catalogue, load_clubs, load_players
 
     # Use the same catalogue, roster and loader as online Play, with no service
     # startup, art preparation or state writes.
     players = load_players(roster_source)
-    catalogue = load_catalogue(roster_source, players=players)
+    options = {} if imported_path is None else {'imported_path': imported_path}
+    catalogue = load_catalogue(roster_source, players=players, **options)
     clubs = load_clubs(roster_source, players)
     try:
         dd = DiamondDynasty(path, catalogue, clubs, read_only=True)
@@ -336,6 +337,8 @@ class Transfer:
     original: dict = field(default_factory=dict)
     source_package: Path | None = None
     card_cache: dict | None = None
+    imported_path: Path | None = None
+    legacy_cleanup: dict | None = None
 
     def inventory(self):
         entries = {}
@@ -410,7 +413,8 @@ class Transfer:
                                 hashlib.file_digest(dest, 'sha256').hexdigest() != digest):
                             raise Refused(f'player data copy did not verify: {relative}')
                 if parts == ['dd-state.json']:
-                    validate_dd(source if stage is None else target, self.roster_source)
+                    options = {} if self.imported_path is None else {'imported_path': self.imported_path}
+                    validate_dd(source if stage is None else target, self.roster_source, **options)
             self.files.append({'path': relative.as_posix(), 'size': size, 'sha256': digest})
             if parts[0] == 'download0' and parts[1] not in DOWNLOAD_PLAYER and not (
                     len(parts) == 2 and DOWNLOAD_ACCOUNT.fullmatch(parts[1])):
@@ -431,6 +435,8 @@ class Transfer:
         }
         if self.card_cache is not None:
             result['card_cache'] = self.card_cache
+        if self.legacy_cleanup is not None:
+            result['legacy_cleanup'] = self.legacy_cleanup
         return result
 
     def receipt_payload(self):

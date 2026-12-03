@@ -18,6 +18,8 @@ LIBC_FREE_PINNED = {
     '3b1012863e131d81810843c850c74e11457d5ab767e90985d1ef525a1523b7b4',
     'c9b28694b5ba163feb71ddb46d5cc510438285f2a4a72ab3a6c8e5a89a24f50a',
 }
+ONLINE_CACHE_SHA256 = 'ebd3e986972b5b426dc7408afddb4ec0596c4193b8763f3caf5486f1720768a0'
+LIBC_FREE_ONLINE_CACHE_SHA256 = '13b6f7a594987ebe80ecf5453cc0467db472398e95ffe8383efe0d7c5b07defb'
 TRUST_RVA = 0x2C5104B
 TRUST_LENGTH = 6863
 TRUST_SHA256 = 'cd354ba3887ee7e779ccbdb4db8d39ea68767ff4bbcdc91ab8d08ea2903d464a'
@@ -37,13 +39,17 @@ def section_offset(image, rva, size):
     raise ValueError('trust region is outside PE file data')
 
 
-def install_root(original, output, ca, *, libc_free=False):
+def install_root(original, output, ca, *, libc_free=False, online_cache_budget=False):
     if original.resolve() == output.resolve():
         raise ValueError('output must be a different executable')
     image = bytearray(original.read_bytes())
     digest = hashlib.sha256(image).hexdigest()
     fingerprint = f'observed SHA-256 {digest}, {len(image)} bytes'
-    if digest not in (LIBC_FREE_PINNED if libc_free else PINNED):
+    if online_cache_budget:
+        pinned = {LIBC_FREE_ONLINE_CACHE_SHA256 if libc_free else ONLINE_CACHE_SHA256}
+    else:
+        pinned = LIBC_FREE_PINNED if libc_free else PINNED
+    if digest not in pinned:
         raise ValueError(f'unexpected PPSA30630 01.018.000 AnyKyty executable ({fingerprint})')
     offset = section_offset(image, TRUST_RVA, TRUST_LENGTH + 1)
     if (hashlib.sha256(image[offset:offset + TRUST_LENGTH]).hexdigest() != TRUST_SHA256 or
@@ -70,5 +76,7 @@ if __name__ == '__main__':
     parser.add_argument('output', type=Path)
     parser.add_argument('ca', type=Path)
     parser.add_argument('--libc-free', action='store_true')
+    parser.add_argument('--online-cache-budget', action='store_true')
     args = parser.parse_args()
-    install_root(args.original, args.output, args.ca, libc_free=args.libc_free)
+    install_root(args.original, args.output, args.ca, libc_free=args.libc_free,
+                 online_cache_budget=args.online_cache_budget)
