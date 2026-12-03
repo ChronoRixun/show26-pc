@@ -27,7 +27,7 @@ SERVER_FILES = (
     'dd_shop_local.py',
     'dd_programs_015.py', 'dd_programs_015_moments.py',
     'dd_showdown.py', 'dd_showdown_derby.py', 'dd_showdown_local.py',
-    'ol-messages.csv', 'olserver.py', 'prepare_guest.py', 'servers_local.xml',
+    'local_ports.py', 'ol-messages.csv', 'olserver.py', 'player_name.py', 'prepare_guest.py', 'servers_local.xml',
 )
 EXPECTED_PRXS = 413
 MISSING_TEST262 = ('3rdparty/quickjs/test262', '5ef1e5723be95296f36afb0386676fed0205869c')
@@ -258,7 +258,8 @@ def release_members(args, revision, relinker, repos, missing, source_zip):
             'tools': {'certgen': CERTGEN},
         }),
     })
-    files.update((f'tools/{name}', ROOT / 'tools' / name) for name in ('prepare26.py', 'play26.py', 'carry26.py'))
+    files.update((f'tools/{name}', ROOT / 'tools' / name)
+                 for name in ('prepare26.py', 'play26.py', 'carry26.py', 'carry_cards26.py', 'uniform_cache26.py'))
     files.update((f'runtime/tools/{name}', git(args.source, 'show', f'{revision}:tools/{name}'))
                  for name in ('unwrap_self.py', 'pad_input.py'))
     files.update((f'server/{name}', git(ROOT, 'show', f'{server_tree}:{name}')) for name in SERVER_FILES)

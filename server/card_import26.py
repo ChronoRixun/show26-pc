@@ -31,6 +31,7 @@ RARITIES = ('Common', 'Bronze', 'Silver', 'Gold', 'Diamond', 'Red Diamond')
 RARITY_THRESHOLDS = (65, 75, 80, 85, 95)
 POSITIONS = ('SP', 'RP', 'CP', 'C', '1B', '2B', '3B', 'SS', 'LF', 'CF', 'RF', 'DH')
 UUID = re.compile(r'[a-f0-9]{32}')
+RAW_ARCHIVE = re.compile(r'raw-pages-[a-f0-9]{64}\.zip')
 MAX_RESPONSE = 2 * 1024 * 1024
 
 RATINGS = (
@@ -200,10 +201,22 @@ def collect(read, report):
             if card['uuid'] in cards:
                 raise ValueError(f'duplicate card {card["uuid"]} on page {page}')
             cards[card['uuid']] = card
-        if page == 1 or page % 25 == 0 or page == total:
-            report(f'Validated page {page}/{total}')
+        report(f'import: page {page}/{total}')
         page += 1
     return files, list(cards.values()), total, series, sets
+
+
+def read_archived_catalogue(archive_data, checksums, report):
+    with ZipFile(BytesIO(archive_data)) as archive:
+        def read(name, _url):
+            if archive.getinfo(name).file_size > MAX_RESPONSE:
+                raise ValueError('archived API response exceeds size limit')
+            data = archive.read(name)
+            if digest(data) != checksums.get(name):
+                raise ValueError('raw page SHA-256 mismatch')
+            return data
+
+        return collect(read, report)
 
 
 def import_catalogue(root=CARD_ROOT, *, offline=False, fetch=None, report=lambda message: None):
@@ -213,15 +226,12 @@ def import_catalogue(root=CARD_ROOT, *, offline=False, fetch=None, report=lambda
     if offline:
         saved = json.loads(manifest_path.read_bytes())
         archive = saved['raw_archive']
-        if not re.fullmatch(r'raw-pages-[a-f0-9]{64}\.zip', archive):
+        if not RAW_ARCHIVE.fullmatch(archive):
             raise ValueError('invalid raw archive name')
         archive_data = (root / archive).read_bytes()
         if digest(archive_data) != saved['sha256'][archive]:
             raise ValueError('raw archive SHA-256 mismatch')
-        with ZipFile(BytesIO(archive_data)) as zip_file:
-            files, cards, pages, series, sets = collect(lambda name, url: zip_file.read(name), report)
-        if any(digest(data) != saved['sha256'].get(name) for name, data in files.items()):
-            raise ValueError('raw page SHA-256 mismatch')
+        files, cards, pages, series, sets = read_archived_catalogue(archive_data, saved['sha256'], report)
         fetched = saved['fetched_utc']
     else:
         fetch = fetch or Fetch()

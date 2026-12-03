@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
-from card_art_runtime import ArtBundle, fallback_uuids, package_card
+from card_art_runtime import ArtBundle, fallback_uuids, package_card, publisher_texture, web_binding
 from dd import DiamondDynasty, load_catalogue
 from dd_economy import give_item
 from olserver import CERTS, ROSTER_SOURCE, handle_https, server_context, service_reply
@@ -34,6 +34,58 @@ def write_portrait(root, stem, pixel_byte):
 
 
 class CardArtRuntimeTest(unittest.TestCase):
+    def test_publisher_picture_rebuild_keeps_the_game_texture_name_and_dimensions(self):
+        from PIL import Image
+
+        original = io.BytesIO()
+        Image.new('RGB', (30, 40), 'red').save(original, 'WEBP')
+        with ZipFile(io.BytesIO(publisher_texture(UUID, original.getvalue()))) as archive:
+            self.assertEqual(archive.namelist(), [web_binding(UUID).name + '.webp'])
+            with Image.open(io.BytesIO(archive.read(archive.namelist()[0]))) as image:
+                self.assertEqual(image.size, (256, 256))
+
+    def test_seed_cache_matches_native_filename_and_keeps_other_index_entries(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            art = root / 'card-art'
+            download = root / 'download0'
+            download.mkdir()
+            index = download / 'TEXTURE_CACHE.XML'
+            index.write_text('<files><file name="icon_cotw" id="0" md5=""/></files>', encoding='ascii')
+            uuid = 'ecfb6c71023b8dce7c8a12901f4f7524'
+            package_card(art, uuid, WEBP)
+            bundle = ArtBundle.load(art, coverage=root / 'missing.csv')
+            cached = download / 'UI_DOWNLOAD' / 'CACHE_0009DFF2'
+            self.assertEqual(bundle.seed_cache(download), 1)
+            self.assertEqual(cached.read_bytes(), (art / f'{uuid}.zip').read_bytes())
+            rows = {row.get('name'): row.attrib for row in ET.parse(index).getroot()}
+            self.assertEqual(rows['icon_cotw'], dict(name='icon_cotw', id='0', md5=''))
+            texture = ET.fromstring(bundle.textures).find('texture')
+            self.assertEqual(rows[texture.get('name')],
+                             {key: texture.get(key) for key in ('name', 'id', 'md5')})
+            before = (cached.stat().st_mtime_ns, index.stat().st_mtime_ns)
+            self.assertEqual(bundle.seed_cache(download), 0)
+            self.assertEqual((cached.stat().st_mtime_ns, index.stat().st_mtime_ns), before)
+            original = cached.read_bytes()
+            cached.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+            self.assertEqual(bundle.seed_cache(download), 1)
+            self.assertEqual(cached.read_bytes(), original)
+            cached.unlink()
+            self.assertEqual(bundle.seed_cache(download), 1)
+            self.assertEqual(cached.read_bytes(), (art / f'{uuid}.zip').read_bytes())
+
+    def test_seed_cache_keeps_unreadable_index_for_native_fallback(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            package_card(root, UUID, WEBP)
+            bundle = ArtBundle.load(root)
+            index = root / 'TEXTURE_CACHE.XML'
+            index.write_bytes(b'<files>')
+            with self.assertRaises(ET.ParseError):
+                bundle.seed_cache(root)
+            self.assertEqual(index.read_bytes(), b'<files>')
+            self.assertFalse((root / 'UI_DOWNLOAD').exists())
+
     def test_reviewed_portrait_zip_keeps_native_live_border_and_separate_texture(self):
         live = 'deab5caf2dc94776c992f7fec5e2fe62'
         with TemporaryDirectory() as directory:

@@ -2,7 +2,7 @@
 
 from contextlib import redirect_stdout
 import hashlib
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
@@ -13,6 +13,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import carry26
 import package26
@@ -155,6 +156,136 @@ class CarryOverTest(unittest.TestCase):
         receipt = json.loads((self.output / carry26.RECEIPT).read_text(encoding='utf-8'))
         self.assertTrue(receipt['transient_source_lock'])
         self.assertEqual(self.snapshot(self.source), before)
+        self.assertNotIn('card_cache', receipt)
+
+    def card_package(self):
+        from PIL import Image
+
+        self.enterContext(patch.object(sys, 'path', [str(prepare26.SERVER), *sys.path]))
+        from card_import26 import ITEMS_URL, META_URL, encode, import_catalogue
+
+        self.start_patch('prepare26.ROOT', new=self.output.parent)
+        self.put(self.source.parent, 'show26-package.json', b'{"format":1,"version":"0.1.4"}')
+        source_content = self.source.parent / 'server/content/PPSA30630'
+        target_content = self.output.parent / 'server/content/PPSA30630'
+        uuid = 'a' * 32
+        url = f'https://cards.theshow.com/mlb26/{uuid}-baked-lg.webp'
+        card = dict(uuid=uuid, type='mlb_card', name='Fixture Player', series='Live',
+                    rarity='Diamond', team='Mets', team_short_name='NYM',
+                    display_position='CF', ovr=90, baked_img_lg=url)
+        pages = {
+            META_URL: dict(series=[dict(name='Live', series_id=1)], sets=['']),
+            ITEMS_URL.format(page=1): dict(page=1, total_pages=1, per_page=1, items=[card]),
+        }
+        import_catalogue(source_content / 'cards', fetch=lambda url: encode(pages[url]))
+        image = BytesIO()
+        Image.new('RGB', (12, 16), 'blue').save(image, 'WEBP')
+        picture = self.put(source_content, f'card-art/{uuid}.webp', image.getvalue())
+        record = dict(url=url, size=len(image.getvalue()), sha256=hashlib.sha256(image.getvalue()).hexdigest())
+        self.put(picture.parent, 'manifest.json', encode({'files': {picture.name: record}}))
+        return source_content, target_content, picture, uuid
+
+    def test_cards_link_and_generate_texture_with_receipt_counts(self):
+        from PIL import Image
+
+        source, target, picture, uuid = self.card_package()
+        # The previous package can itself have inherited this picture.
+        os.link(picture, self.root / 'older-picture.webp')
+        before = self.snapshot(source)
+        self.assertEqual(self.copy(), 0)
+        target_picture = target / picture.relative_to(source)
+        target_cards = target / 'cards/items-mlb_card.json'
+        self.assertTrue(os.path.samefile(picture, target_picture))
+        self.assertTrue(os.path.samefile(source / 'cards/items-mlb_card.json', target_cards))
+        archive = self.output / 'card-art' / f'{uuid}.zip'
+        with ZipFile(archive) as zip_file:
+            entries = zip_file.namelist()
+            self.assertEqual(len(entries), 1)
+            with Image.open(BytesIO(zip_file.read(entries[0]))) as texture:
+                self.assertEqual(texture.size, (256, 256))
+        receipt = json.loads((self.output / carry26.RECEIPT).read_bytes())
+        self.assertEqual(receipt['card_cache'], {
+            'catalogue': {'cards': 1, 'files': 3, 'bytes': sum(p.stat().st_size for p in (source / 'cards').iterdir())},
+            'pictures': {'files': 1, 'bytes': picture.stat().st_size},
+            'textures': {'files': 1, 'bytes': archive.stat().st_size},
+            'linked': 4, 'copied': 0, 'skipped': 0,
+        })
+        self.assertEqual(self.snapshot(source), before)
+
+    def test_card_copy_fallback(self):
+        source, target, picture, _ = self.card_package()
+        before = self.snapshot(source)
+        with patch('os.link', side_effect=OSError('cross-volume fixture')):
+            self.assertEqual(self.copy(), 0)
+        target_picture = target / picture.relative_to(source)
+        self.assertFalse(os.path.samefile(picture, target_picture))
+        self.assertEqual(target_picture.read_bytes(), picture.read_bytes())
+        receipt = json.loads((self.output / carry26.RECEIPT).read_bytes())
+        self.assertEqual(receipt['card_cache']['copied'], 4)
+        self.assertEqual(receipt['card_cache']['linked'], 0)
+        self.assertEqual(self.snapshot(source), before)
+
+    def test_refreshing_after_carry_replaces_files_without_writing_through_hardlinks(self):
+        from card_art26 import collect
+        from card_import26 import import_catalogue
+
+        source, target, picture, uuid = self.card_package()
+        before = self.snapshot(source)
+        self.assertEqual(self.copy(), 0)
+        source_cards = source / 'cards/items-mlb_card.json'
+        target_cards = target / 'cards/items-mlb_card.json'
+        target_picture = target / picture.relative_to(source)
+        self.assertTrue(os.path.samefile(source_cards, target_cards))
+        self.assertTrue(os.path.samefile(picture, target_picture))
+        import_catalogue(target / 'cards', offline=True)
+        self.assertFalse(os.path.samefile(source_cards, target_cards))
+        url = f'https://cards.theshow.com/mlb26/{uuid}-baked-lg.webp'
+        cache = target_picture.parent
+        manifest = cache / 'manifest.json'
+        index = json.loads(manifest.read_bytes())
+        index['files'][picture.name]['sha256'] = '0' * 64
+        manifest.write_text(json.dumps(index), encoding='utf-8')
+        totals = collect(cache, {uuid: url}, lambda _: picture.read_bytes(), report=lambda _: None)['totals']
+        self.assertEqual(totals['downloaded_this_run'], 1)
+        self.assertFalse(os.path.samefile(picture, target_picture))
+        self.assertEqual(self.snapshot(source), before)
+
+    def test_corrupt_catalogue_and_picture_are_skipped_independently(self):
+        source, target, picture, uuid = self.card_package()
+        (source / 'cards/items-mlb_card.json').write_bytes(b'{broken')
+        bad = 'b' * 32
+        invalid = b'RIFF\x0c\0\0\0WEBPVP8 \0\0\0\0'
+        self.put(picture.parent, f'{bad}.webp', invalid)
+        manifest = picture.parent / 'manifest.json'
+        record = json.loads(manifest.read_bytes())
+        record['files'][f'{bad}.webp'] = dict(
+            url=f'https://cards.theshow.com/mlb26/{bad}-baked-lg.webp',
+            size=len(invalid), sha256=hashlib.sha256(invalid).hexdigest(),
+        )
+        manifest.write_text(json.dumps(record), encoding='utf-8')
+        before = self.snapshot(source)
+        console = StringIO()
+        with redirect_stdout(console):
+            self.assertEqual(prepare26.carry_run(self.args), 0)
+        self.assertIn('skipped', console.getvalue().lower())
+        self.assertFalse((target / 'cards/items-mlb_card.json').exists())
+        self.assertTrue((target / f'card-art/{uuid}.webp').is_file())
+        self.assertFalse((target / f'card-art/{bad}.webp').exists())
+        self.assertTrue((self.output / f'card-art/{uuid}.zip').is_file())
+        self.assertFalse((self.output / f'card-art/{bad}.zip').exists())
+        self.assertEqual(self.snapshot(source), before)
+
+    def test_refuses_junction_in_optional_card_cache(self):
+        from _winapi import CreateJunction
+
+        source, target, picture, _ = self.card_package()
+        real_art = picture.parent.rename(self.root / 'unrelated-art')
+        CreateJunction(str(real_art), str(source / 'card-art'))
+        self.addCleanup((source / 'card-art').rmdir)
+        self.assertEqual(self.copy(), 0)
+        self.assertTrue((target / 'cards/items-mlb_card.json').is_file())
+        self.assertFalse((target / 'card-art').exists())
+        self.assertFalse((self.output / 'card-art').exists())
 
     def test_transient_lock_blocks_play26_and_is_removed(self):
         code = """
@@ -301,6 +432,7 @@ except (OSError, ValueError):
         self.assertEqual(manifest['version'], '0.1.5')
         self.assertEqual(manifest['carry_over'], 1)
         self.assertEqual(files['tools/carry26.py'], prepare26.ROOT / 'tools/carry26.py')
+        self.assertEqual(files['tools/carry_cards26.py'], prepare26.ROOT / 'tools/carry_cards26.py')
 
     def test_failure_before_publish_cleans_stage_and_preserves_source_and_dump(self):
         self.put(self.source, '_sd/save/F', b'source')

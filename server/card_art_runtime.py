@@ -11,6 +11,7 @@ import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 from xml.etree import ElementTree as ET
 from zipfile import ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
@@ -20,6 +21,7 @@ from card_import26 import UUID, digest, write_atomic
 
 ROUTE = '/content/card-art/'
 MAX_ZIP = 512 * 1024
+NATIVE_CACHE_SLOTS = 4000
 PACKAGES = ART_ROOT / 'packages'
 COVERAGE = ART_ROOT / 'disc-coverage.csv'
 WEBP_PATH = re.compile(r'CROSS/LIVE/AS_([A-Za-z0-9_]+)_([0-9]+)\.WEBP')
@@ -88,6 +90,14 @@ def texture_hash(name):
     return value | 0x80000000
 
 
+def cache_filename(name):
+    # UI_DOWNLOAD uses a separate, case-sensitive name hash (guest RVA 0x719820).
+    value = 0
+    for byte in name.encode('ascii'):
+        value = (131 * value + byte) & 0xffffffff
+    return f'CACHE_{value:08X}'
+
+
 def texture_archive(name, webp):
     if not is_webp(webp):
         raise ValueError(f'invalid WebP for {name}')
@@ -107,6 +117,18 @@ def package_card(root, uuid, webp, *, live_portrait=False):
     suffix = '-live' if live_portrait else ''
     write_atomic(root / f'{uuid}{suffix}.zip', data)
     return len(data)
+
+
+def publisher_texture(uuid, webp, *, size=256):
+    from PIL import Image
+
+    with Image.open(io.BytesIO(webp), formats=('WEBP',)) as source:
+        if max(source.size) > 4096 or source.n_frames != 1:
+            raise ValueError('unexpected publisher card image geometry')
+        asset = source.convert('RGB').resize((size, size), Image.Resampling.LANCZOS)
+    resized = io.BytesIO()
+    asset.save(resized, 'WEBP', quality=88, method=4)
+    return texture_archive(web_binding(uuid).name, resized.getvalue())
 
 
 def read_coverage(path):
@@ -307,6 +329,58 @@ class ArtBundle:
     extra_names: set = field(default_factory=set)
     mounted_rewards: MountedRewardArt | None = None
 
+    def seed_cache(self, download):
+        if not self.textures:
+            return 0
+        index = download / 'TEXTURE_CACHE.XML'
+        cache = download / 'UI_DOWNLOAD'
+        if (download.is_symlink() or download.is_junction() or cache.is_symlink()
+                or cache.is_junction() or index.is_symlink()):
+            raise ValueError('linked texture cache')
+        try:
+            files = ET.parse(index).getroot()
+        except FileNotFoundError:
+            files = ET.Element('files')
+        if files.tag != 'files':
+            raise ValueError('unexpected texture cache index')
+        indexed = {row.get('name'): row for row in files.findall('file') if row.get('name')}
+        textures = ET.fromstring(self.textures).findall('texture')
+        # Leave any hash collisions for the title's normal downloader.
+        wanted = {row.attrib['name']: cache_filename(row.attrib['name']) for row in textures}
+        names = wanted.keys() | {name for name, row in indexed.items() if row.get('md5') and name.isascii()}
+        keys = Counter(cache_filename(name) for name in names)
+        cache.mkdir(parents=True, exist_ok=True)
+        existing = {path.name.upper() for path in cache.glob('CACHE_*')}
+        if len(existing | {key for key in wanted.values() if keys[key] == 1}) > NATIVE_CACHE_SLOTS:
+            raise ValueError('texture cache would exceed the native file limit')
+        written = 0
+        changed_index = False
+        for texture in textures:
+            attrs = {key: texture.attrib[key] for key in ('name', 'id', 'md5')}
+            name = attrs['name']
+            key = wanted[name]
+            archive = cache / key
+            if keys[key] > 1 or archive.is_symlink():
+                continue
+            data = self.downloads[urlsplit(texture.attrib['content_url']).path]
+            # Read the bytes even if the index agrees, since a previous run
+            # may have stopped between writing the archive and the index.
+            current = (key in existing and archive.stat().st_size == len(data)
+                       and archive.read_bytes() == data)
+            if not current:
+                write_atomic(archive, data)
+                written += 1
+            row = indexed.get(name)
+            if row is None:
+                ET.SubElement(files, 'file', attrs)
+                changed_index = True
+            elif row.attrib != attrs:
+                row.attrib.update(attrs)
+                changed_index = True
+        if changed_index:
+            write_atomic(index, ET.tostring(files, encoding='utf-8', xml_declaration=True))
+        return written
+
     @classmethod
     def load(cls, root, *, app0=None, coverage=COVERAGE, active=None, roster=(), identities=(), display_only=(),
              port=10443, log=print, extra_textures=()):
@@ -435,18 +509,15 @@ def main():
     uuids = fallback_uuids(app0=args.app0) if args.fallbacks else args.uuids
     if not uuids:
         parser.error('the card coverage index contains no website fallbacks')
-    from PIL import Image
-
     manifest = json.loads((ART_ROOT / 'manifest.json').read_bytes())['files']
     total = 0
+    args.output.mkdir(parents=True, exist_ok=True)
     for uuid in uuids:
         web_binding(uuid)
         data = cached_publisher_face(ART_ROOT, manifest, uuid)
-        with Image.open(io.BytesIO(data)) as source:
-            asset = source.convert('RGB').resize((args.size, args.size), Image.Resampling.LANCZOS)
-        webp = io.BytesIO()
-        asset.save(webp, 'WEBP', quality=88, method=4)
-        total += package_card(args.output, uuid, webp.getvalue())
+        texture = publisher_texture(uuid, data, size=args.size)
+        write_atomic(args.output / f'{uuid}.zip', texture)
+        total += len(texture)
     print(f'Packaged {len(uuids)} card textures at {args.size} x {args.size} ({total} ZIP bytes).')
 
 

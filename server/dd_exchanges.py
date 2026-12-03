@@ -348,7 +348,8 @@ BASE_COLLECTIONS = (
     cosmetic('Socks', ('cosmetic', 'Sock', 4),
              tiles(((1, 100), (2, 200), (3, 300), (4, 1000, *((programs.SHOW,) * 5)))), 3),
     cosmetic('Classic Stadiums', ('cosmetic', 'Stadium', 11),
-             tiles(((1, 100), (3, 300))) + ((6, ()), (11, (programs.stubs(1000), programs.item('Kingdome Stadium')))), 4),
+             tiles(((1, 100), (3, 300))) + ((6, ()), (
+                 11, (programs.stubs(1000), programs.item('Kingdome Stadium', 1, 'STADIUM_KINGDOME')))), 4),
     *(live_team(index) for index in range(30)),
     *(live_division(index) for index in range(6)),
     Collection(27236, LIVE_GROUP, 'American League Live Series', LIVE_DIV_KEYS[:3],
@@ -387,9 +388,42 @@ PROGRAM_COLLECTIONS = (
       for i, (title, name, series, ovr, club, _) in enumerate(ALL_STAR_COLLECTIONS)),
 )
 COLLECTIONS = {entry.id: entry for entry in (*BASE_COLLECTIONS, *PROGRAM_COLLECTIONS)}
+GROUP_ART = {
+    27001: 'ANN_WIDEHALF_RED',
+    27003: 'COLLECT_GOAT_FULL',
+    27007: 'COLLECT_SERIES_ZOBRIST_BKG',
+    27008: 'COLLECT_SPOTLIGHT',
+    27009: 'COLLECT_SERIES_BELTRAN_BKG',
+    27010: 'COLLECT_SERIES_MARTINEZ_BKG',
+    27011: 'COLLECT_SERIES_CABRERA_BKG',
+    27012: 'COLLECT_LIVESERIES',
+    27013: 'COLLECT_HRD_ASG_PREDICTION_BKG',
+    27014: 'COLLECT_STARTER',
+    27015: 'COLLECT_UNIFORMS',
+    27016: 'COLLECT_UNLOCKABLES_EQUIPMENT',
+}
+COLLECTION_ART = {
+    27402: 'ANN_WIDEHALF_POSTSEASON',
+    27403: 'ANN_WIDEHALF_POSTSEASON',
+    27404: 'COLLECT_HRD_ASG_PREDICTION_WIN',
+    27405: 'COLLECT_HRD_ASG_PREDICTION_LOSE',
+    27410: 'COLLECT_UNLOCKABLES_AUDIOCALLS',
+    27411: 'COLLECT_UNLOCKABLES_STADIUMSOUNDS',
+    27412: 'COLLECT_EQUIPMENT_BATS',
+    27413: 'COLLECT_EQUIPMENT_SOCKS',
+    27414: 'COLLECT_STADIUMS_CLASSIC',
+    27251: 'COLLECT_STARTER_PLAYERS',
+    27252: 'COLLECT_STARTER_BATSKIN',
+    27253: 'COLLECT_STARTER_UNLOCKABLE',
+}
 GROUP_SHOWCASE = {
     27001: (ELLY,),
-    27003: tuple(programs.item(name) for name in ('G.O.A.T. Test Icon', 'G.O.A.T. Test Banner', 'Touch Grass Icon')),
+    27003: (
+        programs.item('G.O.A.T. Test Icon', texture_name_lg='ICON_GOAT_DIAMOND_LG', sub_category_id=10005),
+        programs.item('G.O.A.T. Test Banner', texture_name_sm='PROFILEBANNER_GOAT_DIAMOND_SM',
+                      sub_category_id=10006),
+        programs.item('Touch Grass Icon', texture_name_lg='ICON_TOUCHGRASS_LG', sub_category_id=10005),
+    ),
     27007: (programs.card('Ben Zobrist', 'MLBx'),),
     27009: (programs.card('Carlos Beltrán', 'Hall of Fame'),),
     27010: (programs.card('Victor Martinez', 'Awards'),),
@@ -465,19 +499,22 @@ def tile_attributes(state, definition):
     total = definition.tiers[-1][0]
     progress = len(collection_saved(state, definition.id).get('locked', ()))
     return dict(id=definition.id, name=definition.name, collection_group_id=definition.group,
-                description=definition.name, is_complete=str(progress >= total).lower(),
+                description=definition.name, texture_name=COLLECTION_ART.get(definition.id, ''),
+                is_complete=str(progress >= total).lower(),
                 progress_current=min(total, progress), progress_max=total, provenance=definition.provenance)
 
 
-def groups_reply(dd, node, response):
-    parent = response.find('collection_groups')
+def groups_reply(dd, node, parent):
     for group, name, total, items, description in COLLECTION_GROUPS:
         definitions = [entry for entry in COLLECTIONS.values() if entry.group == group]
         completed = sum(len(collection_saved(dd.state, entry.id).get('locked', ())) >= entry.tiers[-1][0]
                         for entry in definitions)
         count = sum(len(collection_saved(dd.state, entry.id).get('locked', ())) for entry in definitions)
         tile = node(parent, 'collection_group', id=group, name=name, description=description,
-                    collection_count=total, collections_complete=completed, total_items=items, collected_items=count)
+                    texture_name=GROUP_ART.get(group, ''),
+                    collection_count=total, collections_complete=completed, total_items=items, collected_items=count,
+                    num_complete_collections=completed, total_collections=total,
+                    progress_current=count, progress_max=items)
         featured = node(tile, 'featured_items')
         for reward in GROUP_SHOWCASE.get(group, ()):
             programs.reward_face(dd, node, featured, reward, tag='featured_item')

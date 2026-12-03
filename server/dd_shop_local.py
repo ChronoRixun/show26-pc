@@ -39,6 +39,11 @@ def banner(identifier, name, art):
     return cosmetic(identifier, name, 7, texture_name_sm=art, sub_category_id=10006)
 
 
+def uniform_fields(art, club, kit):
+    return dict(sub_category_id=10007, sub_texture_name=art, unlock_id=club, unlock_id2=kit,
+                description='Equip this uniform in Diamond Dynasty.')
+
+
 TURKEY_ITEMS = (
     bat(541020, 'Local Autumn Bat Skin', 'BATSKIN_THANKSGIVING'),
     icon(541021, 'Local Autumn Icon', 'ICON_THANKSGIVING_LG'),
@@ -67,27 +72,29 @@ AUDIO_SOUNDS = (
 )
 
 CITY_TEAMS = (
-    ('BAL', 'Baltimore Orioles'), ('KC', 'Kansas City Royals'), ('SD', 'San Diego Padres'),
-    ('ATL', 'Atlanta Braves'), ('CIN', 'Cincinnati Reds'), ('MIL', 'Milwaukee Brewers'),
-    ('PIT', 'Pittsburgh Pirates'), ('TEX', 'Texas Rangers'),
+    ('BAL', 'Baltimore Orioles', 0, 1643), ('KC', 'Kansas City Royals', 8, 1637),
+    ('SD', 'San Diego Padres', 28, 1667), ('ATL', 'Atlanta Braves', 15, 1604),
+    ('CIN', 'Cincinnati Reds', 21, 1619), ('MIL', 'Milwaukee Brewers', 22, 1649),
+    ('PIT', 'Pittsburgh Pirates', 23, 1664), ('TEX', 'Texas Rangers', 14, 1682),
 )
 
 
-def city_set(first, club, name):
+def city_set(first, club, name, club_id, kit):
     label = f'{name} 2026 City Connect'
+    art = f'UNI_{club}-CC2H'
     return (
-        cosmetic(first, f'{label} Uniform', 5, f'UNI_{club}-CC2H'),
+        cosmetic(first, f'{label} Uniform', 7, art, **uniform_fields(art, club_id, kit)),
         bat(first + 1, f'{label} Bat Skin', f'BATSKIN_CITYCONNECT{club}2026'),
         icon(first + 2, f'{label} Icon', f'ICON_{club}_CITYCONNECT26_LG'),
         banner(first + 3, f'{label} Banner', f'PROFILEBANNER_{club}_CITYCONNECT26_SM'),
     )
 
 
-CITY_SETS = {club: city_set(541040 + index * 4, club, name)
-             for index, (club, name) in enumerate(CITY_TEAMS)}
-CITY_ROUNDS = tuple(zip(*(CITY_SETS[club] for club, _ in CITY_TEAMS[:6]), strict=True))
+CITY_SETS = {team[0]: city_set(541040 + index * 4, *team) for index, team in enumerate(CITY_TEAMS)}
+CITY_ROUNDS = tuple(zip(*(CITY_SETS[team[0]] for team in CITY_TEAMS[:6]), strict=True))
 SHOW_ASSORTMENT = (
-    cosmetic(541072, 'Local New York Mets Alternate Home Uniform', 5, 'UNI_NYM-ALTH', grade=2),
+    cosmetic(541072, 'Local New York Mets Alternate Home Uniform', 7, 'UNI_NYM-ALTH', grade=2,
+             **uniform_fields('UNI_NYM-ALTH', 17, 172)),
     cosmetic(541073, 'Local Stadium Clap', 7, 'UNLOCKABLE_STADIUMSOUNDS', grade=2, sub_category_id=10001),
     cosmetic(541074, 'Local Checkered Bat Skin', 2, 'BATSKIN_CHECKEREDFLAG', grade=2, slot_type_id=0),
 )

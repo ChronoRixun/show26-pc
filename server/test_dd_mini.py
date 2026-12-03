@@ -126,7 +126,7 @@ class MiniSeasonCatalogTest(unittest.TestCase):
                 trophy = goals['League Trophy']
                 for goal, product, kind, texture in (
                         (finalist, BATSKIN, '6', 'CPACK_BATSKINS'),
-                        (trophy, LIVE90, '4', 'PACK_THESHOW')):
+                        (trophy, LIVE90, '4', 'PACK_LIVE_DIAMOND_90')):
                     item = goal.find('item')
                     self.assertEqual(goal.get('has_item'), '1', goal.get('name'))
                     self.assertEqual((item.get('id'), item.get('type_id'), item.get('texture_name'),

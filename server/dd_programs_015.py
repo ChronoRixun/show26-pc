@@ -124,12 +124,7 @@ def build_programs():
         ('Cam Schlittler', 90, 'NYY'), ('James Wood', 90, 'WAS'), ('Rafael Devers', 90, 'SF'),
         ('Shawn Armstrong', 88, 'CLE'), ('Torii Hunter', 88, 'LAA'), ('Masyn Winn', 88, 'STL'),
     )), 'CPACK_CHOCOLATE_EGGS', no_sell=False)
-    promos = ('MOONSHOT', 'PIPELINE', 'DEADLINE', 'ASG2026', 'SUMMER', 'VINTAGE',
-              'MURAL', 'CITYSCAPES', 'JRD', 'NEWTHREADS', 'WBC')
     premier_options = (*p.PREMIER_OPTIONS[:9], *p.PREMIER_OPTIONS[-2:])
-    for style, options in (('PREMIER', premier_options), ('ULTRA', p.ULTRA_OPTIONS)):
-        for stem, option in zip(promos, options, strict=True):
-            economy.PACKS[option.value] = replace(economy.PACKS[option.value], texture=f'PACK_{stem}_{style}')
     premier = choice('Premier', 'Choose 1 Premier Pack.',
                      (*premier_options[:9], bunny, eggs, *premier_options[9:]), 'CPACK_RANDOM_PREMIER')
     ultra = choice('Ultra or Finest', 'Choose 1 Ultra Pack or Finest Choice Pack.',
@@ -173,10 +168,10 @@ def build_programs():
     legend_description = 'Field of Dreams merges baseball history with the stars of today.'
     legend_names = frozenset(map(p.normalized, FIELD_LEGENDS))
     field = p.Program(p.FIELD_DREAMS, 'field-of-dreams', 'MLB at Field of Dreams', (
-        (5, (item('Field of Dreams', texture='STADIUM_FIELD_OF_DREAMS'),)),
+        (5, (item('Field of Dreams', 1, 'STADIUM_FIELD_OF_DREAMS'),)),
         *evenly(10, (
-            with_xp(dreams_cards[0], 1000), (item('Philadelphia Phillies Field of Dreams Uniform', 5, 'UNI_PHI-FOD', uniform_id=1661),),
-            with_xp(dreams_cards[1], 1000), (item('Minnesota Twins Field of Dreams Uniform', 5, 'UNI_MIN-FOD', uniform_id=1652),),
+            with_xp(dreams_cards[0], 1000), (p.uniform('Philadelphia Phillies Field of Dreams Uniform', 'UNI_PHI-FOD', 18, 1661),),
+            with_xp(dreams_cards[1], 1000), (p.uniform('Minnesota Twins Field of Dreams Uniform', 'UNI_MIN-FOD', 9, 1652),),
             with_xp(dreams_cards[2], 1000), (item('MLB at Field of Dreams Bat', 2, 'BATSKIN_FIELDOFDREAMS'),),
             with_xp(dreams_cards[3], 1000), (show,) * 3, with_xp(dreams_cards[4], 1000), with_xp(dreams_cards[5], 1000),
         )),

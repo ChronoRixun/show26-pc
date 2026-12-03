@@ -753,7 +753,16 @@ class DiamondDynasty:
             squad = squad_override
         if cards_override is not None:
             cards = cards_override
-        node(response, 'arena_team', **dict(team, **(team_overrides or {})))
+        # The native reader requires audio, HSV, and record fields before it
+        # installs the team identity and uniforms into the matchup.
+        fields = dict(wins=0, losses=0, rating=0, rating_coop=0, draft_state=0, logo_version=0,
+                      is_logo_approved='true', audio_comm_location=0, audio_comm_name=0,
+                      primary_hue=0, primary_saturation=0, primary_brightness=60,
+                      secondary_hue=0, secondary_saturation=0, secondary_brightness=255,
+                      tertiary_hue=0, tertiary_saturation=0, tertiary_brightness=0)
+        fields.update(team)
+        fields.update(team_overrides or {})
+        node(response, 'arena_team', **fields)
         players = node(response, 'arena_players', total=26, appearance_names='|'.join(APPEARANCE_NAMES),
                        attribute_names='|'.join(('ovr', *NATIVE_ATTRIBUTES, 'bat_prc_c_field')),
                        stat_names='ENERGY')
@@ -792,12 +801,31 @@ class DiamondDynasty:
                      pit_val=avg(pitchers, 3), def_val=avg(batting, 20), spd_val=avg(batting, 15),
                      record='0-0', team_avg='.000', team_era='0.00', **odds)
 
-    def cpu_setup(self, params):
+    def cpu_loading_screen(self, response, params):
+        if 'home_team_id' not in params or 'away_team_id' not in params:
+            return
         teams = {side: int(params[f'{side}_team_id']) for side in ('home', 'away')}
-        if TEAM_ID in teams.values() and any(club in self.clubs for club in teams.values()):
-            cards = ids(self.active_squad())
-            if self.state.get('cpu_setup') != teams or self.state.get('cpu_setup_cards') != cards:
-                self.save(dict(self.state, cpu_setup=teams, cpu_setup_cards=cards))
+        if TEAM_ID not in teams.values() or not any(club in self.clubs for club in teams.values()):
+            return
+        local_cards = ids(self.active_squad())
+        if self.state.get('cpu_setup') != teams or self.state.get('cpu_setup_cards') != local_cards:
+            self.save(dict(self.state, cpu_setup=teams, cpu_setup_cards=local_cards))
+
+        node(response, 'tourncheck', home=0, away=0)
+        cards = node(response, 'cards')
+        # The title looks up rows by roster ID within the two 26-player sides.
+        for side, club in teams.items():
+            if club == TEAM_ID:
+                squad = (self.cards[item] for item in local_cards)
+            else:
+                _, roster, lineup = self.clubs[club]
+                squad = (replace(roster[item], art=self.cards[item].art) if item in self.cards else roster[item]
+                         for item in ids(lineup))
+            for card in squad:
+                hands = card.lineup_text(card.position)
+                node(cards, 'player', **card.fields(), bat_hand='RLS'.index(hands['bat_hand']),
+                     throw_hand='RL'.index(hands['throw_hand']), captain=0, captained=0)
+            node(response, f'captains_{side}', has_pitcher=0, has_position=0)
 
     def record_cpu_report(self, report, digest, account_id, account_name, created_at):
         if self.state is None:
@@ -951,13 +979,18 @@ class DiamondDynasty:
                 tier = node(program, 'xp_reward', level=1, name='Stubs', tickets_required=CPU_TIER_XP)
                 node(node(tier, 'extra_reward'), 'reward', amount=CPU_TIER_STUBS, type_index=1, label='Stubs')
 
+    def collection_groups(self, response):
+        groups = node(response, 'collection_groups')
+        saved = self.state.get('starter_collection', {})
+        node(groups, 'collection_group', id=STARTER_GROUP_ID, name='Starter Collections',
+             texture_name='COLLECT_STARTER', description='Collect three players from your starter squad.',
+             num_complete_collections=int(bool(saved.get('claimed'))), total_collections=1,
+             progress_current=len(saved.get('locked', ())), progress_max=3)
+        dd_exchanges.groups_reply(self, node, groups)
+
     def starter_collection(self, response, route, params):
-        group = dict(id=STARTER_GROUP_ID, name='Starter Collections', texture_name='COLLECT_STARTER')
         tile = dict(id=STARTER_COLLECTION_ID, name='Starter Infield', texture_name='COLLECT_STARTER_INFIELD',
                     description='Collect three players from your starter squad.')
-        if route == 'collection.view_groups':
-            node(node(response, 'collection_groups'), 'collection_group', **group)
-            return
         saved = self.state.get('starter_collection', {})
         if route == 'collection.view_collections':
             tiles = node(response, 'collections')
@@ -1132,6 +1165,8 @@ class DiamondDynasty:
             if not dd_programs.pack_route(self, node, response, route, params):
                 dd_economy.reply(self, node, response, route, params)
                 dd_programs.decorate_packs(response, route, self.state)
+                if route == 'arena.enter' and self.has_team:
+                    self.collection_groups(response)
         elif route == 'arena_tutorial.check_y2y':
             node(response, 'y2y_tutorial', complete=1)
         elif route == 'arena_tutorial.get_user_progress':
@@ -1215,16 +1250,15 @@ class DiamondDynasty:
                     or dd_quest.boss_roster(self, response, club)):
                 self.view_team(response, club)
         elif route == 'arena_squad.get_loading_screen':
-            if 'home_team_id' in params and 'away_team_id' in params:
-                self.cpu_setup(params)
+            self.cpu_loading_screen(response, params)
         elif route == 'arena_game.summary':
             self.cpu_summary(response, params.get('uuid'))
-        elif route in ('collection.view_groups', 'collection.view_collections', 'collection.view',
+        elif route == 'collection.view_groups':
+            self.collection_groups(response)
+        elif route in ('collection.view_collections', 'collection.view',
                        'collection.view_collect_all', 'collection.advance', 'collection.view_live_series'):
             if not dd_exchanges.collection_reply(self, node, response, route, params):
                 self.starter_collection(response, route, params)
-                if route == 'collection.view_groups':
-                    dd_exchanges.groups_reply(self, node, response)
         elif route in ('mission.view_groups', 'mission.view_group', 'mission.view_exchange', 'mission.advance'):
             if not dd_exchanges.exchange_reply(self, node, response, route, params):
                 return None

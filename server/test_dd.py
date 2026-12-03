@@ -193,6 +193,39 @@ class DiamondDynastyTest(unittest.TestCase):
                             team_id_home=10001).find('game')
         self.assertEqual(game.get('id'), '1')
 
+    def test_cpu_loading_screen_projects_both_matchup_rosters(self):
+        self.dd.clubs = load_clubs(ROSTER_SOURCE, load_players(ROSTER_SOURCE))
+        self.request('arena_team.create', name='Loopback', location='Local', abbreviation='LOC',
+                     primary_hue=42, audio_comm_name=17)
+        self.request('arena_squad.swap_position', slot_from=0, slot_to=1)
+        team_id, club = 10001, 1
+        player_view = self.request('arena_team.view')
+        cpu_view = self.request('arena_team.view_by_team', team_id=club)
+        for view in (player_view, cpu_view):
+            team = view.find('arena_team')
+            for key in ('wins', 'losses', 'rating', 'rating_coop', 'draft_state', 'logo_version',
+                        'is_logo_approved', 'audio_comm_location', 'audio_comm_name',
+                        'primary_hue', 'primary_saturation', 'primary_brightness',
+                        'secondary_hue', 'secondary_saturation', 'secondary_brightness',
+                        'tertiary_hue', 'tertiary_saturation', 'tertiary_brightness'):
+                self.assertIn(key, team.attrib)
+        self.assertEqual(player_view.find('arena_team').get('primary_hue'), '42')
+        self.assertEqual(player_view.find('arena_team').get('audio_comm_name'), '17')
+        rows = {
+            side: [(row.get('roster_player_id'), row.get('rank'), row.get('last_name'))
+                   for row in view.findall('arena_players/arena_player')]
+            for side, view in ((team_id, player_view), (club, cpu_view))
+        }
+        for home, away in ((team_id, club), (club, team_id)):
+            with self.subTest(home=home):
+                reply = self.request('arena_squad.get_loading_screen', home_team_id=home, away_team_id=away)
+                players = reply.findall('cards/player')
+                self.assertEqual(len(players), 52)
+                self.assertEqual([(p.get('roster_player_id'), p.get('rank'), p.get('last_name'))
+                                  for p in players], rows[home] + rows[away])
+                self.assertEqual(self.dd.state['cpu_setup'], {'home': home, 'away': away})
+                self.assertEqual(self.dd.state['cpu_setup_cards'], ids(self.dd.active_squad()))
+
     def test_starter_pack_receipt_and_assignment(self):
         self.create()
         pack = next(row for row in self.request('inventory.view_packs').findall('items/item')

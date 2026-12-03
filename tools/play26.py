@@ -1,12 +1,15 @@
 """Play a prepared Show 26 install or run its guarded pad-file tests."""
 
 import argparse
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, suppress
+import ctypes
+from ctypes import wintypes as win
 from datetime import datetime
 from ipaddress import IPv4Address
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -16,10 +19,25 @@ from prepare26 import (
     BASE_IMAGES, DEFAULT_RUN, H2H_IMAGES, HOSTS, PACKAGED, ROOT, RUNTIME, SERVER, STAMP, TITLE, VERSION,
     box_score_supported, check_existing, render_1080p_name,
 )
+from uniform_cache26 import (
+    COMPRESSOR_HASHES, READBACK_SWITCH, SHADER_SELECTION, readback_forced, readback_requested, repair_blank_uniforms,
+)
+
+# The same module handles port diagnostics when olserver is run directly.
+sys.path.append(str(SERVER))
+from local_ports import (
+    BIND, CONFLICT_PREFIX, HTTPS_PORT, PORT, conflict_message, is_port_conflict,
+    port_owners, process_arguments, run_folder,
+)
+from player_name import LOCAL_NAME_ENV, validated_player_name
 
 LAUNCHER = (RUNTIME / 'tools' if PACKAGED else RUNTIME.parent / 'scripts') / 'launch.py'
 PAD = RUNTIME / 'tools' / 'pad_input.py'
 TEST_ACTIVE = '.test-active.json'
+SERVER_PID = '.olserver.pid'
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+PROCESS_TERMINATE = 0x0001
+SYNCHRONIZE = 0x100000
 SDL_MODE_FLAGS = {
     'SDL_AUDIODRIVER', 'SDL_VIDEODRIVER', 'SDL_MOUSE_AUTO_CAPTURE', 'SDL_WINDOW_NO_ACTIVATION_WHEN_SHOWN',
 }
@@ -39,7 +57,7 @@ def game_environment(root, *, local, guarded):
     env = {
         key: value for key, value in os.environ.items()
         if not key.upper().startswith(('APS5_NET_', 'APS5_LOCAL_NP', 'APS5_SHOW26_', 'LAUNCH_', 'APS5_PAD_'))
-        and key.upper() not in (SDL_MODE_FLAGS | {'APS5_NO_PAD_INPUT'})
+        and key.upper() not in (SDL_MODE_FLAGS | {'APS5_NO_PAD_INPUT', SHADER_SELECTION})
     }
     env.update(APS5_NET_LOOPBACK_ONLY='1', APS5_LOG_TIMESTAMPS='1')
     if local:
@@ -83,6 +101,7 @@ def check_lane(root, side, image, guarded):
     local_names = (
         image, 'libs', 'app0/FRONTEND', 'app0/sce_module', '_sd', 'download0', 'data', '_trophy',
         'user', '_PipelineCache', 'ssl', 'certs', 'logs', 'dd-state.json', 'cpu-reports', '.play26.lock',
+        SERVER_PID,
     )
     local_paths = (folder, *(folder / name for name in local_names))
     if any(not path.resolve().is_relative_to(root) for path in local_paths):
@@ -125,25 +144,184 @@ def stop_process(process):
         process.wait(30)
 
 
+class BasicJobLimits(ctypes.Structure):
+    _fields_ = [
+        ('process_time', ctypes.c_longlong), ('job_time', ctypes.c_longlong), ('flags', win.DWORD),
+        ('min_working_set', ctypes.c_size_t), ('max_working_set', ctypes.c_size_t),
+        ('active_processes', win.DWORD), ('affinity', ctypes.c_size_t),
+        ('priority_class', win.DWORD), ('scheduling_class', win.DWORD),
+    ]
+
+
+class ExtendedJobLimits(ctypes.Structure):
+    _fields_ = [
+        ('basic', BasicJobLimits), ('io_counters', ctypes.c_ulonglong * 6),
+        ('process_memory', ctypes.c_size_t), ('job_memory', ctypes.c_size_t),
+        ('peak_process_memory', ctypes.c_size_t), ('peak_job_memory', ctypes.c_size_t),
+    ]
+
+
+def bind_play_lifetime():
+    """Join a job before starting children so Windows enrolls them at creation."""
+    import _winapi
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    create = kernel.CreateJobObjectW
+    create.argtypes = (win.LPVOID, win.LPCWSTR)
+    create.restype = win.HANDLE
+    job = create(None, None)  # Unnamed and non-inheritable.
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        limits = ExtendedJobLimits()
+        limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        configure = kernel.SetInformationJobObject
+        configure.argtypes = (win.HANDLE, ctypes.c_int, win.LPVOID, win.DWORD)
+        configure.restype = win.BOOL
+        if not configure(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):  # JobObjectExtendedLimitInformation
+            raise ctypes.WinError(ctypes.get_last_error())
+        assign = kernel.AssignProcessToJobObject
+        assign.argtypes = (win.HANDLE, win.HANDLE)
+        assign.restype = win.BOOL
+        if not assign(job, _winapi.GetCurrentProcess()):
+            raise ctypes.WinError(ctypes.get_last_error())
+    except Exception:
+        _winapi.CloseHandle(job)
+        raise
+    # Play itself is now in the job. Keep the sole handle open until process exit.
+    # The guard's own stop-file handling still runs during normal cleanup.
+
+
+@contextmanager
+def process_handle(pid, access):
+    import _winapi
+
+    handle = _winapi.OpenProcess(access, False, pid)
+    try:
+        yield handle
+    finally:
+        _winapi.CloseHandle(handle)
+
+
+def process_created(handle):
+    query = ctypes.WinDLL('kernel32', use_last_error=True).GetProcessTimes
+    query.argtypes = (win.HANDLE, *(ctypes.POINTER(win.FILETIME),) * 4)
+    query.restype = win.BOOL
+    times = [win.FILETIME() for _ in range(4)]
+    if not query(handle, *(ctypes.byref(value) for value in times)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+
+
+def conflicting_ports():
+    conflicts = {}
+    for port in (PORT, HTTPS_PORT):
+        with socket.socket() as probe:
+            try:
+                probe.bind((BIND, port))
+            except OSError as error:
+                if not is_port_conflict(error):
+                    raise
+                try:
+                    conflicts[port] = port_owners(port)
+                except OSError:
+                    conflicts[port] = set()
+    return conflicts
+
+
+def stop_leftover(root, pid, record, conflicts):
+    import _winapi
+
+    if not isinstance(record, dict) or record.get('pid') != pid:
+        return False
+    access = SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE
+    try:
+        # Keep this handle open from identity check through termination.
+        with process_handle(pid, access) as handle:
+            if record.get('created') != process_created(handle):
+                return False
+            args = process_arguments(pid)
+            expected = server_command(root)
+            if len(args) < len(expected):
+                return False
+            actual = tuple(Path(arg) if isinstance(wanted, Path) else arg
+                           for arg, wanted in zip(args, expected))
+            flags = args[len(expected):]
+            if actual != tuple(expected) or flags not in ((), ('--unlock-all-cards',), ('--no-unlock-all-cards',)):
+                return False
+            if conflicting_ports() != conflicts:
+                return False
+            _winapi.TerminateProcess(handle, 1)
+            return _winapi.WaitForSingleObject(handle, 5000) == _winapi.WAIT_OBJECT_0
+    except OSError:
+        return False
+
+
+def clear_server_ports(root):
+    pid_file = root / SERVER_PID
+    conflicts = conflicting_ports()
+    if conflicts:
+        pids = {pid for owners in conflicts.values() for pid in owners}
+        # A missing or ambiguous owner must never result in a termination.
+        if len(pids) == 1 and all(conflicts.values()):
+            pid = next(iter(pids))
+            record = None
+            with suppress(OSError, ValueError):
+                record = json.loads(pid_file.read_text(encoding='ascii'))
+            if stop_leftover(root, pid, record, conflicts):
+                print(f'Stopped leftover Show 26 local server (PID {pid}, {root}).', flush=True)
+        remaining = conflicting_ports()
+        if remaining:
+            pid = min((pid for owners in remaining.values() for pid in owners), default=None)
+            raise ValueError(conflict_message(pid, run_folder(process_arguments(pid)) if pid else None))
+    pid_file.unlink(missing_ok=True)
+
+
 def server_command(root, unlock_all_cards=None):
-    command = [sys.executable, '-E', '-s', '-B', SERVER / 'olserver.py', '--run-dir', root]
+    command = [Path(sys.executable), '-E', '-s', '-B', '-X', 'utf8', SERVER / 'olserver.py', '--run-dir', root]
     if unlock_all_cards is not None:
         command.append('--unlock-all-cards' if unlock_all_cards else '--no-unlock-all-cards')
     return command
 
 
+SERVER_QUIET = 90
+SERVER_CACHE_QUIET = 120
+SERVER_START_LIMIT = 600
+
+
 def start_server(root, env, log, unlock_all_cards=None):
+    clear_server_ports(root)
+    pid_file = root / SERVER_PID
     server = spawn(server_command(root, unlock_all_cards), root, env, log)
     try:
-        deadline = time.monotonic() + 30
+        with process_handle(server.pid, PROCESS_QUERY_LIMITED_INFORMATION) as handle:
+            pid_file.write_text(json.dumps({'pid': server.pid, 'created': process_created(handle)}), encoding='ascii')
+        # A large card catalogue can take well over 30 s to load on a cold disk. Keep waiting while the
+        # server log grows (up to SERVER_START_LIMIT), and give up after SERVER_QUIET seconds without output.
+        started = time.monotonic()
+        deadline = started + SERVER_QUIET
+        preparing_cache = False
+        seen = 0
         while server.poll() is None and time.monotonic() < deadline:
-            if b'listening on' in log.read_bytes():
+            output = log.read_bytes()
+            if b'listening on' in output:
                 print(f'Local server PID {server.pid}', flush=True)
                 return server
+            if not preparing_cache and b'preparing local texture cache' in output:
+                print('Preparing local card art cache...', flush=True)
+                preparing_cache = True
+            if len(output) > seen:
+                seen = len(output)
+                quiet = SERVER_CACHE_QUIET if preparing_cache else SERVER_QUIET
+                deadline = min(time.monotonic() + quiet, started + SERVER_START_LIMIT)
             time.sleep(0.2)
+        for line in log.read_text(encoding='utf-8', errors='replace').splitlines():
+            if line.startswith(CONFLICT_PREFIX):
+                raise ValueError(line)
         raise ValueError(f'local server did not start. See {log}')
     except BaseException:
         stop_process(server)
+        pid_file.unlink(missing_ok=True)
         raise
 
 
@@ -164,6 +342,8 @@ def game_command(folder, mode, image, game_log, seconds, guarded, address):
 def start_game(root, side, mode, image, env, logs, seconds, guarded, address):
     folder = lane(root, side)
     game_env = env.copy()
+    if readback_requested():
+        game_env[SHADER_SELECTION] = ','.join(COMPRESSOR_HASHES)
     game_env['PATH'] = f'{folder / "libs"}{os.pathsep}{game_env.get("PATH", "")}'
     game_log = logs / f'{side}-game.log'
     if mode.startswith('h2h'):
@@ -249,13 +429,35 @@ def play(root, mode, *, guarded=False, seconds=None, address=None, dry=False, re
     with ExitStack() as locks:
         for side in sides:
             locks.enter_context(lock_lane(lane(root, side)))
+        bind_play_lifetime()
+        if readback_requested():
+            folders = [lane(root, side) for side in sides]
+            if all(readback_supported(folder) for folder in folders):
+                for folder in folders:
+                    repair_blank_uniforms(folder)
+            elif readback_forced():
+                raise ValueError(f'{READBACK_SWITCH} needs a runtime with storage-image read-back support')
+            else:
+                # An older prepared runtime: leave its caches alone and skip the switch.
+                print('Custom uniform read-back is not in this runtime; prepare again to get it.', flush=True)
+                os.environ[READBACK_SWITCH] = '0'
         launch_session(root, sides, mode, image, local, guarded, seconds, address,
                        unlock_all_cards=unlock_all_cards, show_box_names=show_box_names)
+
+
+def readback_supported(folder):
+    try:
+        return SHADER_SELECTION.encode('ascii') in (folder / 'libs' / 'libSceAgcDriver.prx').read_bytes()
+    except OSError:
+        return False
 
 
 def launch_session(root, sides, mode, image, local, guarded, seconds, address, *,
                    unlock_all_cards=None, show_box_names=False):
     env = game_environment(root, local=local, guarded=guarded)
+    if mode in ('online', 'offline'):
+        chosen = os.environ.get('BB_USER_NAME', '').strip()
+        env[LOCAL_NAME_ENV] = validated_player_name(chosen) or 'Player'
     if show_box_names:
         env['APS5_SHOW26_BOX_SCORE_NAMES'] = '1'
     log_root = root / 'logs'
@@ -305,6 +507,7 @@ def launch_session(root, sides, mode, image, local, guarded, seconds, address, *
         finally:
             if server is not None:
                 stop_process(server)
+                (root / SERVER_PID).unlink(missing_ok=True)
 
 
 def control(root, action, side=None, button=None, hold_ms=300):

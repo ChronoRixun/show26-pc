@@ -12,6 +12,9 @@ XP_PATH = 26026
 STARTER = 26027
 BONUS_INTERVAL = 30000
 GAMEPLAY_XP = 50  # Local fallback credit for finished games without verified native stats.
+# The track's PROGRESS_SUBTITLE query uses this XML key (hash 0x9d6f7654).
+TRACK_CURRENCY = 'progress_currency_paap5ap5_j1_'
+CURRENCY_XP, CURRENCY_AFFINITY, CURRENCY_STARS = 0, 1, 2
 
 
 @dataclass(frozen=True)
@@ -232,7 +235,8 @@ def tier_items(dd, node, row, rewards, no_sell):
         if reward.kind == 'pack':
             economy.pack_row(node, items, reward.value, {'product': reward.value, 'no_sell': no_sell})
         elif reward.kind in ('card', 'item'):
-            economy.profile_item(node, items, economy.item_fields(dd, reward.value), 1, no_sell)
+            face = economy.profile_item(node, items, economy.item_fields(dd, reward.value), 1, no_sell)
+            face.set(economy.ITEM_LABEL_FIELD, face.get('name'))
         else:
             node(extras, 'extra', amount=reward.value, type_index=1 if reward.kind == 'stubs' else 2,
                  label='Stubs' if reward.kind == 'stubs' else 'XP')
@@ -255,10 +259,12 @@ def program(dd, node, parent, program_id, progress, *, tiers=True):
                   xp_to_next_level=next_at - current, current_level=level,
                   next_level=min(level + 1, len(levels)), percent_complete=100 * current // maximum,
                   is_complete=int(current == maximum), current_stage=0,
-                  program_type='XP' if xp else 'STARS')
+                  program_type='XP' if xp else 'STARS', ui_type=0 if xp else 1,
+                  **{TRACK_CURRENCY: CURRENCY_XP if xp else CURRENCY_STARS})
     if not xp:
         header.attrib.update(xp_earned_apao34n_=str(current), reward_unlocks_aaaa0aaa_yvx=str(level),
                              subtitle='Earn Troy Tulowitzki!',
+                             texture_name='ANN_WIDEHALF_PURPLE',
                              featured_label_rtay_8i_='Earn Troy Tulowitzki!')
         featured = node(header, 'featured_items')
         winner = economy.profile_item(node, featured, economy.item_fields(dd, 542004), 1, True)
@@ -285,6 +291,8 @@ def program(dd, node, parent, program_id, progress, *, tiers=True):
         if not xp:
             primary = row.find('items/item')
             extra = row.find('extras/extra')
+            for bonus in row.findall('extras/extra[@label="XP"]'):
+                bonus.set('type_index', '0')
             row.attrib.update(stage_level_9irt____=str(index), reward_status_aafaaa9agx_5=str(threshold),
                               status_index=str(int(value >= threshold)),
                               display_index='3' if primary is not None and extra is not None else

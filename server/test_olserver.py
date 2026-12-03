@@ -2,6 +2,9 @@ import asyncio
 import hashlib
 import io
 import json
+import os
+import socket
+import sys
 import ssl
 import struct
 import tempfile
@@ -9,9 +12,24 @@ import unittest
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 import olserver as ol
 from dd import DiamondDynasty, load_catalogue
+
+
+class BindConflictTest(unittest.IsolatedAsyncioTestCase):
+    async def test_bind_failure_reports_the_loopback_port_owner(self):
+        with socket.socket() as listener:
+            listener.bind((ol.BIND, 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            with self.assertRaises(SystemExit) as raised:
+                await ol.bind_listener(asyncio.start_server(lambda r, w: None, ol.BIND, port), port)
+        pid = os.getpid() if sys.platform == 'win32' else 'unknown'
+        self.assertEqual(str(raised.exception),
+                         f'Another Show 26 local server is already running (PID {pid}, run folder unknown). '
+                         'Close it, or end that process, then press Play again.')
 
 
 class LoopbackTest(unittest.IsolatedAsyncioTestCase):
@@ -24,6 +42,47 @@ class LoopbackTest(unittest.IsolatedAsyncioTestCase):
     async def close_server(self):
         self.server.close()
         await self.server.wait_closed()
+
+    async def test_player_name_in_account_and_dd_profile(self):
+        trust = ssl.create_default_context(cafile=str(ol.CERTS / 'ca.pem'))
+        for override, code, account_id, expected in (
+            ('TestName26', ol.AUTH_CODE, ol.ACCOUNT_ID, 'TestName26'),
+            ('Player', ol.AUTH_CODE, ol.ACCOUNT_ID, 'Player'),
+            ('1<&bad', ol.AUTH_CODE, ol.ACCOUNT_ID, 'ScoutLocal'),
+            ('', ol.AUTH_CODE, ol.ACCOUNT_ID, 'ScoutLocal'),
+            ('TestName26', ol.AUTH_CODE + '-2', ol.ACCOUNT_ID + 1, 'ScoutLocal2'),
+        ):
+            with self.subTest(override=override, account=account_id):
+                with patch.dict(os.environ, {'APS5_LOCAL_NP_NAME': override}):
+                    server = await ol.start_binary(self.logs.append, port=0)
+                async with server:
+                    reader, writer = await asyncio.open_connection(ol.BIND, server.sockets[0].getsockname()[1],
+                                                                   ssl=trust)
+                    state = bytearray()
+
+                    async def exchange(name, payload, response):
+                        writer.write(ol.chunk(ol.frame(name, payload)))
+                        await writer.drain()
+                        message, reply = await asyncio.wait_for(ol.read_frame(reader, state), 2)
+                        self.assertEqual(message, ol.IDS[response])
+                        return ol.Reader(reply)
+
+                    try:
+                        await exchange('olAuthLoginPS5V2', ol.Writer().string(code), 'olAuthLoginResultV3')
+                        ticket = await exchange('olAccountLoginRequest', b'', 'olAccountLoginResponse')
+                        self.assertEqual((ticket.u8(), ticket.u64(), ticket.u64(), ticket.string()),
+                                         (0, account_id, account_id, expected))
+                        if code == ol.AUTH_CODE:
+                            route = 'mlb_login.post_update'
+                            reply = await exchange('olServiceRequest', ol.Writer().u32(1).string(route).string('{}'),
+                                                   'olServiceResponse')
+                            self.assertEqual((reply.u32(), reply.string()), (1, route))
+                            profile = ET.fromstring(reply.string()).find('response/player_profile')
+                            self.assertEqual((profile.get('player_id'), profile.get('player_name')),
+                                             (str(account_id), expected))
+                    finally:
+                        writer.close()
+                        await writer.wait_closed()
 
     async def test_show26_startup(self):
         self.assertEqual(len(ol.IDS), 162)

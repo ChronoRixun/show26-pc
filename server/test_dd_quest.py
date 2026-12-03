@@ -418,6 +418,31 @@ class DiamondQuestTest(unittest.TestCase):
         self.assertEqual([(int(row.get('base_drop_rate')), int(row.get('rare_drop_rate'))) for row in after],
                          [(5, 0), (15, 1), (25, 5), (40, 15), (65, 30), (95, 65)])
 
+    def test_quest_odds_and_encounter_modifiers_match_frontend_bindings(self):
+        def ui_key(name):
+            key = 0
+            for byte in name.lower().encode('ascii'):
+                key = ((key << 8 | key >> 24) & 0xffffffff) ^ byte
+            return key | 0x80000000
+
+        selected, _ = self.select()
+        expected = [(10, 2), (20, 6), (30, 10), (45, 20), (70, 35), (100, 70)]
+        displayed = [
+            {ui_key(name): value for name, value in row.attrib.items()}
+            for row in selected.findall('difficulties/difficulty')
+        ]
+        self.assertEqual([(row.get(0xe0762d38), row.get(0xe1763d38)) for row in displayed],
+                         [(str(rare), str(epic)) for rare, epic in expected])
+
+        encounter = self.open_opponent()
+        preview = encounter.findall('challenge/forfeit_preview/difficulty')
+        self.assertEqual([(int(row.get('base_drop_rate')), int(row.get('rare_drop_rate'))) for row in preview],
+                         [(5, 0), (15, 1), (25, 5), (40, 15), (65, 30), (95, 65)])
+        self.assertEqual(self.board().get('drop_rate_delta'), '0')
+        mods = {ui_key(name): value for name, value in encounter.find('challenge/drop_rate_mods').attrib.items()}
+        self.assertEqual((mods.get(0xdf1a060a), mods.get(0xdf6b7734)), ('3', '5'))
+        self.assertEqual(mods.get(ui_key('quit_mod')), '5')
+
     def test_opponent_moment_win_adjusts_odds_once(self):
         self.open_opponent()
         mission = self.call('singles_mission.view_missions_by_ids', moment_ids=str(dd_quest.MOMENT_ID))
@@ -454,9 +479,14 @@ class DiamondQuestTest(unittest.TestCase):
         perk = board.find('perk_inventory/perk')
         self.assertEqual((perk.get('name'), perk.get('description')),
                          ('Pulse Pounder', 'Increased Pitch Velocity while losing'))
-        self.assertEqual(board.find('possible_perks/perk').get('id'), perk.get('id'))
+        self.assertEqual((perk.get('type_id'), perk.get('texture_name')), ('8', 'perks_icon_dq_pulsepounder'))
+        possible_perk = board.find('possible_perks/perk')
+        self.assertEqual(possible_perk.get('id'), perk.get('id'))
+        for effect in (perk, possible_perk):
+            self.assertEqual((effect.get('quantity_tab_index'), effect.get('no_sell')), ('-1', '-1'))
         bronze = board.find('challenge/opponents/rewards/reward')
         self.assertEqual((bronze.get('name'), bronze.get('drop_rate')), ('Bronze Pack', '100'))
+        self.assertEqual(bronze.find('item').get('texture_name'), 'PACK_TOPPERS_BRONZE')
         won_board = self.path.read_bytes()
         self.quest('grant_perk', perk_id=perk.get('id'))
         self.quest('grant_treasure', treasure_id=bronze.get('id'), gameplay_type=1)
@@ -538,6 +568,7 @@ class DiamondQuestTest(unittest.TestCase):
         self.assertEqual(rows[2].get('num_stadiums'), '3')
         self.assertEqual(rows[2].find('rewards/base_card').get('quantity'), '3')
         self.assertEqual(rows[3].find('rewards/rare_card').get('quantity'), '2')
+        self.assertEqual(rows[3].find('rewards/rare_card/item').get('texture_name'), 'CPACK_PIPELINE_CHOOSE3')
         self.assertEqual([item.get('no_sell') for item in rows[0].findall('rewards/rare_card')], ['1', '1'])
         tables = (
             [(85, 80), (90, 85), (95, 90), (100, 95), (100, 100), (100, 100)],

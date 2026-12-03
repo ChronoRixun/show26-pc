@@ -6,6 +6,8 @@ This project runs your own decrypted PS5 copy of *MLB The Show 26* (`PPSA30630`,
 
 **Status: 0.1.5, an early release.** Exhibition, Road to the Show, Franchise and Diamond Dynasty's single-player modes work, with programs, Team Affinity, Conquest, Showdown, Mini Seasons, Moments and Diamond Quest content. Copies extracted from a PKG are supported, and your progress carries over when you update. Head-to-head is not in yet, and Diamond Quest is not fully tested. See [Known limitations](#known-limitations).
 
+**Beta: 0.1.6** is on the beta channel with fixed custom uniforms, faster updates that keep your cards, and Diamond Dynasty screens closer to retail. See [Releases](https://github.com/ChronoRixun/show26-pc/releases).
+
 **Community:** join [The Show PC Community on Discord](https://discord.gg/uJ729Q9TYJ) for help and news.
 
 ## Download

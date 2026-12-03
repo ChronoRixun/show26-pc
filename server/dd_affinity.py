@@ -69,6 +69,15 @@ ART_CLUB = {'ARI': 'AZ', 'OAK': 'ATH', 'WAS': 'WSH'}
 CLUB_IDS = {club.abbreviation: index for index, club in enumerate(CLUBS)}
 CLUB_IDS.update({alias: CLUB_IDS[club] for club, alias in ART_CLUB.items()})
 CLUB_IDS['FA'] = 511
+# Stock wide panels pair with the colors of the club grid.
+CLUB_TILE_COLORS = {
+    'BAL': 'ORANGE', 'BOS': 'RED', 'NYY': 'NAVY', 'TB': 'BLUE', 'TOR': 'BLUE',
+    'CWS': 'BLACK', 'CLE': 'RED', 'DET': 'NAVY', 'KC': 'BLUE', 'MIN': 'NAVY',
+    'HOU': 'NAVY', 'LAA': 'RED', 'OAK': 'GREEN', 'SEA': 'TEAL', 'TEX': 'BLUE',
+    'ATL': 'NAVY', 'MIA': 'TEAL', 'NYM': 'BLUE', 'PHI': 'RED', 'WAS': 'RED',
+    'CHC': 'BLUE', 'CIN': 'RED', 'MIL': 'NAVY', 'PIT': 'BLACK', 'STL': 'RED',
+    'ARI': 'BLACK', 'COL': 'PURPLE', 'LAD': 'BLUE', 'SD': 'BROWN', 'SF': 'BLACK',
+}
 CITY_CONNECT_26 = {'ATL', 'BAL', 'CIN', 'KC', 'MIL', 'PIT', 'SD', 'TEX'}
 NO_CITY_CONNECT = {'ATH', 'NYY'}
 CLUB_BATS = {
@@ -105,10 +114,15 @@ def city_connect_art(club):
 
 TRACK_THRESHOLDS = (2500, *range(5000, 95000, 5000), 100000)
 BRAVES_UNIFORMS = (
-    'Alternate', 'Home 1937', 'Home 1946', 'Home 1953', 'Home 1972', 'Home 1983',
-    'Alternate Road', 'Alternate Road 2008', 'Road 1937', 'Road 1946', 'Road 1953',
-    'Road 1972', 'Road 1983',
+    ('Alternate', 'ALTR', 560), ('Home 1937', 'TB3H', 463), ('Home 1946', 'TB4H', 440),
+    ('Home 1953', 'TB2H', 656), ('Home 1972', 'TB0H', 144), ('Home 1983', 'TB1H', 143),
+    ('Alternate Road', 'ALTA', 147), ('Alternate Road 2008', 'TB3ALTA1', 738),
+    ('Road 1937', 'TB3A', 464), ('Road 1946', 'TB4A', 441), ('Road 1953', 'TB2A', 657),
+    ('Road 1972', 'TB0A', 149), ('Road 1983', 'TB1A', 148),
 )
+# Standard club kit IDs from MLBUNIS, in the club order above. Road IDs are home + 5.
+HOME_KITS = (1, 11, 21, 31, 41, 51, 61, 71, 81, 91, 211, 101, 111, 121, 131,
+             141, 151, 171, 181, 161, 191, 201, 221, 231, 241, 251, 261, 271, 281, 291)
 TRACK_MISSIONS = (
     ('REPEATABLE: (PXP)', 'pxp', 2026, 15000, 'Tally 2,026 Parallel XP with {name} players.'),
     ('Hits', 'hits', 15, 5000, 'Tally 15 hits with {name} players.'),
@@ -162,15 +176,19 @@ def track(index):
     live = programs.product(f'Live Series {name} Pack', 'Contains 4 Live Series players.',
                             f'PACK_TA_LIVE_{abbreviation}', club=index, series='Live', count=4, band=(0, 99))
     uniform_art = f'CPACK_UNIFORMS_{abbreviation}'
-    local_uniforms = (item(f'{name} Home Uniform', 5), item(f'{name} Road Uniform', 5))
+    uniform_club = 'ATHLETICS' if abbreviation == 'ATH' else abbreviation
     if atlanta:
-        options = tuple(item(f'Atlanta Braves {uniform}', 5) for uniform in BRAVES_UNIFORMS)
+        options = tuple(programs.uniform(f'Atlanta Braves {label}', f'UNI_ATL-{stem}', index, kit)
+                        for label, stem, kit in BRAVES_UNIFORMS)
         three_uniforms = programs.product(
             'Atlanta Braves Uniforms Choice (3)',
             'Choose 3 Diamond Atlanta Braves Throwback or Alternate Uniform items.',
             uniform_art, rounds=((3, options),))
     else:
-        options = local_uniforms
+        options = (
+            programs.uniform(f'{name} Home Uniform', f'UNI_{uniform_club}-HOME', index, HOME_KITS[index]),
+            programs.uniform(f'{name} Road Uniform', f'UNI_{uniform_club}-AWAY', index, HOME_KITS[index] + 5),
+        )
     uniforms = programs.product(f'{name} Uniforms Choice', 'Choose 1 uniform item (local pick count).',
                                 uniform_art, rounds=((1, options),))
     featured_hitter = card(club.hitter, 'Jolt', 99, club.abbreviation)
@@ -374,8 +392,9 @@ def reply(dd, node, response, route, params):
                     division=DIVISIONS[index // 5], program_group_id=CLUB_GROUP + index,
                     texture_name=f'TEAM_LOGO_{club.abbreviation}', provenance=TRACKS[index].provenance)
         children = node(team, 'programs')
+        background = f'ANN_WIDEHALF_{CLUB_TILE_COLORS[club.abbreviation]}'
         for program in (TRACKS[index], FANS[index]):
-            programs.emit_program(dd, node, rows, program)
-            programs.emit_program(dd, node, children, program)
+            programs.emit_program(dd, node, rows, program, background=background)
+            programs.emit_program(dd, node, children, program, background=background)
     node(response, 'active_program', id=TRACKS[selected[0]].id, name_short=TRACKS[selected[0]].name)
     return True

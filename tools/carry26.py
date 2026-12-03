@@ -81,7 +81,7 @@ def absolute(path):
 
 @contextmanager
 def disk_handle(path, *, directory=False, access=GENERIC_READ, share=SHARE_READ,
-                disposition=OPEN_EXISTING, flags=0):
+                disposition=OPEN_EXISTING, flags=0, allow_hardlinks=False):
     import _winapi
 
     # Extended paths preserve literal names and support paths over MAX_PATH.
@@ -101,7 +101,7 @@ def disk_handle(path, *, directory=False, access=GENERIC_READ, share=SHARE_READ,
         if ((directory is not None and is_directory != directory)
                 or _winapi.GetFileType(handle) != _winapi.FILE_TYPE_DISK):
             raise Refused(f'unexpected file type in carry-over path: {path}')
-        if not is_directory and info.links != 1:
+        if not is_directory and info.links != 1 and not allow_hardlinks:
             raise Refused(f'multiply linked file in carry-over path: {path}')
         yield handle, info
     finally:
@@ -211,6 +211,7 @@ def source_version(source, *, title, title_version, eboot):
             title, title_version, eboot):
         raise Refused('source run does not match the supported title, version and eboot')
     stamped = stamp.get('package_version')
+    package = None
     for parent in source.parents:
         try:
             manifest = read_record(parent / 'show26-package.json')
@@ -224,15 +225,16 @@ def source_version(source, *, title, title_version, eboot):
             raise Refused('source package and run versions disagree')
         if stamped is None and installed != '0.1.4':
             raise Refused('source run has no package version stamp')
+        package = parent
         break
     if stamped is not None:
         version_key(stamped)
-        return stamped
+        return stamped, package
     build = {key: stamp.get(key) for key in ('relinker_sha256', 'runtime')}
     payload = json.dumps(build, sort_keys=True, separators=(',', ':')).encode()
     if hashlib.sha256(payload).hexdigest() != LEGACY_BUILD:
         raise Refused('unmarked source does not match the verified 0.1.4 build')
-    return '0.1.4'
+    return '0.1.4', package
 
 
 def validate_native(file, path, size, sizes):
@@ -332,6 +334,8 @@ class Transfer:
     unknown: list = field(default_factory=list)
     transient_lock: bool = False
     original: dict = field(default_factory=dict)
+    source_package: Path | None = None
+    card_cache: dict | None = None
 
     def inventory(self):
         entries = {}
@@ -419,12 +423,15 @@ class Transfer:
             raise Refused('player data changed during carry-over')
 
     def receipt(self, reason=None):
-        return {
+        result = {
             'schema': 1, 'from_run': str(self.source), 'from_package_version': self.from_version,
             'to_package_version': self.to_version, 'files': self.files, 'unclassified_download0': self.unknown,
             'total_bytes': sum(entry['size'] for entry in self.files), 'reason': reason,
             'transient_source_lock': self.transient_lock, 'result': 'refused' if reason else 'ok',
         }
+        if self.card_cache is not None:
+            result['card_cache'] = self.card_cache
+        return result
 
     def receipt_payload(self):
         payload = (json.dumps(self.receipt(), separators=(',', ':')) + '\n').encode()

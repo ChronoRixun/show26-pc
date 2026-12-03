@@ -40,6 +40,10 @@ class CollectionAndExchangeTest(unittest.TestCase):
     def test_group_list_live_series_tree_and_recorded_braves_thresholds(self):
         groups = self.call('collection.view_groups').findall('collection_groups/collection_group')
         self.assertEqual(len(groups), 19)  # Includes the existing local Starter Infield group.
+        by_id = {group.get('id'): group for group in groups}
+        self.assertEqual(by_id['27011'].get('texture_name'), 'COLLECT_SERIES_CABRERA_BKG')
+        self.assertEqual(by_id['27003'].find('featured_items/featured_item').get('texture_name_lg'),
+                         'ICON_GOAT_DIAMOND_LG')
         live = self.call('collection.view_live_series')
         self.assertEqual(len(live.findall('live_series/league/division/team')), 30)
         tiles = self.call('collection.view_collections', collection_group_id=exchange.LIVE_GROUP)
@@ -48,6 +52,23 @@ class CollectionAndExchangeTest(unittest.TestCase):
         self.assertEqual(len(braves.findall('items/item')), 40)
         self.assertEqual([int(row.get('qty_required')) for row in braves.findall('rewards/reward')],
                          [40, 30, 20, 10])
+
+    def test_arena_enter_primes_collection_groups_and_their_native_counts(self):
+        before = self.path.read_bytes()
+        enter = self.call('arena.enter')
+        groups = enter.find('collection_groups')
+        self.assertIsNotNone(groups)
+        refresh = self.call('collection.view_groups').find('collection_groups')
+        self.assertEqual(ET.tostring(groups), ET.tostring(refresh))
+        starter = groups.find('collection_group')
+        self.assertEqual((starter.get('num_complete_collections'), starter.get('total_collections')),
+                         ('0', '1'))
+        self.assertEqual((starter.get('progress_current'), starter.get('progress_max')), ('0', '3'))
+        live = groups.find(f'collection_group[@id="{exchange.LIVE_GROUP}"]')
+        self.assertEqual((live.get('num_complete_collections'), live.get('total_collections')),
+                         ('0', '39'))
+        self.assertEqual((live.get('texture_name'), live.get('progress_max')), ('COLLECT_LIVESERIES', '1200'))
+        self.assertEqual(self.path.read_bytes(), before)
 
     def test_bulk_collection_pays_every_crossed_tier_once(self):
         definition = exchange.COLLECTIONS[27215]

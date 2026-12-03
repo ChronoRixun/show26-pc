@@ -12,24 +12,25 @@ import hashlib
 import io
 import itertools
 import json
+import os
 import re
 import ssl
 import struct
 import time
 import zipfile
 from pathlib import Path
+from xml.etree import ElementTree as ET
 
 from challenge import ChallengeBoard
 from card_art_runtime import ArtBundle, PACKAGES, ROUTE as CARD_ART_ROUTE
 from dd import DDRequestError, DiamondDynasty, LOCAL_ACCOUNT_ID, load_card_records, load_catalogue, load_clubs, load_players
 from dd_showdown_local import cover_textures
+from local_ports import BIND, HTTPS_PORT, PORT, bind_conflict_message, is_port_conflict
+from player_name import LOCAL_NAME_ENV, validated_player_name
 
 TITLE = 'PPSA30630'
 ROOT = Path(__file__).resolve().parent
 CERTS = ROOT / 'certs'
-BIND = '127.0.0.1'
-PORT = 10026
-HTTPS_PORT = 10443
 ACCOUNT_ID = LOCAL_ACCOUNT_ID
 USER_NAME = 'ScoutLocal'
 AUTH_CODE = 'show26-loopback-only'
@@ -418,16 +419,18 @@ def roster_reply(kind, data, https_port=HTTPS_PORT):
     )
 
 
-def service_reply(name, params='', roster_metadata=None, dd=None, report=None, *, art=None):
+def service_reply(name, params='', roster_metadata=None, dd=None, report=None, *, art=None,
+                  identity=(ACCOUNT_ID, USER_NAME)):
     if name.startswith('storylines.'):
         # The client expects a group list on success. The local service has no episode catalogue.
         return envelope(status=1, message='Storylines is not available on the local server.')
     if name == 'content_update.latest' and roster_metadata:
         return roster_metadata.get(content_kind(params), EMPTY_XML)
     if name == 'mlb_login.post_update':
+        account_id, user_name = identity
         return envelope(
             f'<response is_gdpr="false" gdpr_response="0" login_time_epoch="{int(time.time())}">'
-            f'<player_profile player_id="{ACCOUNT_ID}" player_name="{USER_NAME}" elo="0" bonus_xp_modes=""/>'
+            f'<player_profile player_id="{account_id}" player_name="{user_name}" elo="0" bonus_xp_modes=""/>'
             f'{art.textures if art is not None else ""}'
             '</response>'
         )
@@ -451,11 +454,12 @@ def service_reply(name, params='', roster_metadata=None, dd=None, report=None, *
 
 
 async def handle_binary(reader, writer, log, cid, port, auth_code, roster_metadata, dd, challenge=None,
-                        *, cpu_reports=CPU_REPORTS, art=None):
+                        *, cpu_reports=CPU_REPORTS, art=None, identities=IDENTITIES):
     log(f'[ol {cid}] TLS {writer.get_extra_info("ssl_object").version()} from loopback')
     plain = bytearray()
     ping_task = None
-    identity = (ACCOUNT_ID, USER_NAME)
+    primary_identity = identities[AUTH_CODE]
+    identity = primary_identity
 
     async def send(data):
         writer.write(chunk(data))
@@ -536,12 +540,13 @@ async def handle_binary(reader, writer, log, cid, port, auth_code, roster_metada
                         if operation == 'raids.update_progress':
                             result_report = decoded
                         elif dd is not None:
-                            receipt = dd.record_cpu_report(decoded, digest, ACCOUNT_ID, USER_NAME, int(time.time()))
+                            receipt = dd.record_cpu_report(decoded, digest, *primary_identity, int(time.time()))
                             log(f'[cpu] receipt {receipt} for {decoded["game_uuid"]}')
                     except (ValueError, struct.error) as exc:
                         log(f'[cpu] report parser rejected payload: {exc}')
                         result_report = False
-                reply = service_reply(operation, req['params'], roster_metadata, dd, report=result_report, art=art)
+                reply = service_reply(operation, req['params'], roster_metadata, dd, report=result_report, art=art,
+                                      identity=primary_identity)
                 await send(build_service_response(req['id'], operation, reply))
                 continue
 
@@ -550,10 +555,10 @@ async def handle_binary(reader, writer, log, cid, port, auth_code, roster_metada
                 continue
             if name in ('olAuthLoginPS5', 'olAuthLoginPS5V2'):
                 code = Reader(body).string(check_length=True)
-                if code != auth_code and (auth_code != AUTH_CODE or code not in IDENTITIES):
+                if code != auth_code and (auth_code != AUTH_CODE or code not in identities):
                     log(f'[ol {cid}] invalid local authorization code')
                     return
-                identity = IDENTITIES.get(code, identity)
+                identity = identities.get(code, identity)
                 await send(build_auth_result())
             elif name in ('olAccountLoginRequest', 'olAccountLoginWithFlagsRequest'):
                 await send(build_account_response(identity))
@@ -588,11 +593,13 @@ def server_context(certs=CERTS):
 async def start_binary(log, port=PORT, auth_code=AUTH_CODE, roster_metadata=None, dd=None, challenge=None,
                        *, certs=CERTS, cpu_reports=CPU_REPORTS, art=None):
     connections = itertools.count(1)
+    display_name = validated_player_name(os.environ.get(LOCAL_NAME_ENV, '')) or USER_NAME
+    identities = {**IDENTITIES, AUTH_CODE: (ACCOUNT_ID, display_name)}
 
     async def accept(reader, writer):
         listening_port = writer.get_extra_info('sockname')[1]
         await handle_binary(reader, writer, log, next(connections), listening_port, auth_code, roster_metadata, dd,
-                            challenge, cpu_reports=cpu_reports, art=art)
+                            challenge, cpu_reports=cpu_reports, art=art, identities=identities)
 
     return await asyncio.start_server(accept, BIND, port, ssl=server_context(certs), ssl_handshake_timeout=5)
 
@@ -627,8 +634,17 @@ async def handle_https(reader, writer, log, roster_downloads=None):
         await asyncio.gather(writer.wait_closed(), return_exceptions=True)
 
 
+async def bind_listener(start, port):
+    try:
+        return await start
+    except OSError as error:
+        if not is_port_conflict(error):
+            raise
+        raise SystemExit(bind_conflict_message(port)) from None
+
+
 async def run(dd_save=DD_SAVE, *, roster_source=ROSTER_SOURCE, certs=CERTS, cpu_reports=CPU_REPORTS, art_dir=PACKAGES,
-              unlock_setting=None, unlock_all_cards=None):
+              unlock_setting=None, unlock_all_cards=None, download_cache=None):
     def log(message):
         print(f'{datetime.datetime.now().isoformat(timespec="milliseconds")} {message}', flush=True)
 
@@ -662,12 +678,25 @@ async def run(dd_save=DD_SAVE, *, roster_source=ROSTER_SOURCE, certs=CERTS, cpu_
     log(f'prepared {card_downloads} card-art texture ZIPs, {len(art.bindings) - card_downloads} imported native '
         f'bindings, {len(art.roster_bindings)} stock Live bindings and {len(art.extra_names)} local Showdown covers')
     challenge = ChallengeBoard(log, frame, (BIND, PORT), expiry)
-    binary = await start_binary(log, roster_metadata=metadata, dd=dd, challenge=challenge,
-                                certs=certs, cpu_reports=cpu_reports, art=art)
+    binary = await bind_listener(
+        start_binary(log, roster_metadata=metadata, dd=dd, challenge=challenge,
+                     certs=certs, cpu_reports=cpu_reports, art=art), PORT,
+    )
     async with binary:
-        web = await asyncio.start_server(lambda r, w: handle_https(r, w, log, downloads),
-                                         BIND, HTTPS_PORT, ssl=server_context(certs), ssl_handshake_timeout=5)
+        web = await bind_listener(
+            asyncio.start_server(lambda r, w: handle_https(r, w, log, downloads),
+                                 BIND, HTTPS_PORT, ssl=server_context(certs), ssl_handshake_timeout=5), HTTPS_PORT,
+        )
         async with web:
+            if download_cache is not None and art.downloads:
+                log(f'preparing local texture cache ({len(art.downloads)} ZIPs)')
+                started = time.monotonic()
+                try:
+                    written = art.seed_cache(download_cache)
+                    log(f'local texture cache: seeded {written}/{len(art.downloads)} ZIPs '
+                        f'in {time.monotonic() - started:.2f}s')
+                except (OSError, ValueError, ET.ParseError) as error:
+                    log(f'local texture cache unavailable ({error}). The game will download the textures.')
             log(f'{TITLE} listening on {BIND}:{PORT} (ol/TLS), {BIND}:{HTTPS_PORT} (HTTPS)')
             await asyncio.gather(binary.serve_forever(), web.serve_forever())
 
@@ -685,6 +714,7 @@ if __name__ == '__main__':
                         roster_source=directory / 'app0' / 'FRONTEND' / 'STATS',
                         certs=directory / 'certs', cpu_reports=directory / 'cpu-reports',
                         art_dir=override if override.is_dir() else PACKAGES,
+                        download_cache=directory / 'download0',
                         unlock_setting=directory / 'unlock-all-cards.json', unlock_all_cards=args.unlock_all_cards))
     else:
         save = args.dd_save or DD_SAVE

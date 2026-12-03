@@ -34,6 +34,8 @@ SHOW_ODDS = ((85, 40), (80, 10), (75, 3))
 SHOW_CHASE_DENOMINATOR, SHOW_WITT_DENOMINATOR, CHASE_RANDY_DENOMINATOR = 100, 20, 9
 SHOW_DESCRIPTION = ('Four player cards and one assorted item. Local bonus draws can yield Chase Pack 32 '
                     'or the Topps Update Bobby Witt Jr. card.')
+# FRONTEND.LANG_EN prints this item field (hash 0xf1697e59) on the selected reward button.
+ITEM_LABEL_FIELD = 'item_label_aaadeb49z9__'
 
 
 class DDRequestError(ValueError):
@@ -83,12 +85,12 @@ PACKS = {
     NOW_LATER: Pack('Now & Later The Show Pack', 'PACK_THESHOW_25_LATER', SHOW_ODDS),
     BALLIN: Pack("Ballin' Is A Habit Pack", 'PACK_BALLINHABIT', ((80, 1),)),
     HEADLINERS: Pack('Headliners', 'PACK_HEADLINERS_ANY', ((80, 1),)),
-    LIVE88: Pack('Live Series 88+', 'PACK_THESHOW', ((88, 1),)),
-    LIVE90: Pack('Live Series 90+', 'PACK_THESHOW', ((90, 1),)),
+    LIVE88: Pack('Live Series 88+', 'PACK_LIVE_DIAMOND_88', ((88, 1),)),
+    LIVE90: Pack('Live Series 90+', 'PACK_LIVE_DIAMOND_90', ((90, 1),)),
     CHASE_ANY: Pack('Chase Any', 'CPACK_CHASE_ANY', ((85, 1),)),
     REWIND: Pack('Rewind Choice', 'CPACK_HEADLINERS_PLAYER_ANY', choice_sizes=(20, 18)),
-    FINEST: Pack('2026 Finest Choice (Packs 1-3)', 'PACK_THESHOW', choice_sizes=(3,)),
-    ULTRA_FINEST: Pack('Ultra-or-Finest Choice', 'PACK_THESHOW', choice_sizes=(2,)),
+    FINEST: Pack('2026 Finest Choice (Packs 1-3)', 'CPACK_DIAMOND_PLAYER', choice_sizes=(3,)),
+    ULTRA_FINEST: Pack('Ultra-or-Finest Choice', 'CPACK_RANDOM_ULTRA', choice_sizes=(2,)),
     BELTRAN_OFFER: Pack('All-Star Carlos Beltran', 'PACK_NOWLATER_CARLOS_BELTRAN',
                         reward_uuid='c7cebbe61badeb22540175ae682d8110'),
     LOMBARD_OFFER: Pack('Pipeline George Lombard Jr.', 'PACK_REDEEM_LOMBARDJR',
@@ -133,23 +135,37 @@ SHOP = {
 # IDs and any presentation fields absent from the recorded entitlement are local.
 # Type 2 is equipment, 3 sponsorship, and 7 unlockable.
 ITEMS = {
-    541001: ('DSP Bat Grip', 2, 2, 'BATGRIP_DSP', 25, 'RTTS'),
-    541002: ('KB17 Pro-Fit Maple Bat', 2, 2, 'BAT_KB17', 25, 'RTTS'),
+    541001: ('DSP Bat Grip', 2, 2, 'COLLECT_EQUIPMENT_BATS', 25, 'RTTS'),
+    541002: ('KB17 Pro-Fit Maple Bat', 2, 2, 'BAT3_LS_PATRIOT', 25, 'RTTS'),
     541003: ('Varo Arc Weight', 2, 2, 'RITUAL_VAROARCWEIGHT', 100, 'RTTS'),
     541004: ('Victus Sponsorship', 3, 2, 'BATSKIN_VICTUSPENCIL', 0, 'Franchise'),
     541006: ('Victus Pencil Bat Skin', 2, 4, 'BATSKIN_VICTUSPENCIL', 0, 'DD'),
     541007: ('Victus Warhawk Bat Skin', 2, 4, 'BATSKIN_VICTUSWARHAWK', 0, 'DD'),
-    541008: ('Local Audio Unlockable 1', 7, 3, 'CPACK_AUDIO_UNLOCKABLES', 0, 'DD'),
-    541009: ('Local Audio Unlockable 2', 7, 3, 'CPACK_AUDIO_UNLOCKABLES', 0, 'DD'),
-    541010: ('Local Audio Unlockable 3', 7, 4, 'CPACK_AUDIO_UNLOCKABLES', 0, 'DD'),
+    541008: ('Local Audio Unlockable 1', 7, 3, 'UNLOCKABLE_HOMERUN', 0, 'DD'),
+    541009: ('Local Audio Unlockable 2', 7, 3, 'UNLOCKABLE_NODOUBT', 0, 'DD'),
+    541010: ('Local Audio Unlockable 3', 7, 4, 'UNLOCKABLE_HOMERUN', 0, 'DD'),
     541011: ('The Lot Banner', 7, 0, '', 0, 'DD'),
-    541012: ('Starter Icon', 7, 0, '', 0, 'DD'),
+    541012: ('Happy Baseball Icon', 7, 0, '', 0, 'DD'),
     541013: ('Topps Bat Skin', 2, 4, 'BATSKIN_TOPPS', 0, 'DD'),
-    541014: ('Starter Unlockable', 7, 0, '', 0, 'DD'),
-    541015: ('Starter Program Icon', 7, 0, '', 0, 'DD'),
+    541014: ('Clock Ticking', 7, 0, 'UNLOCKABLE_STADIUMSOUNDS', 0, 'DD'),
+    541015: ('Coach Celebrates Icon', 7, 0, '', 0, 'DD'),
     **local_shop.ITEMS,
 }
-ITEM_PRESENTATION = {**local_shop.PRESENTATION, 541006: {'slot_type_id': 0}, 541007: {'slot_type_id': 0}}
+ITEM_PRESENTATION = {
+    **local_shop.PRESENTATION,
+    541001: {'slot_type_id': 11, 'slot_type_name': 'Bat Grips'},
+    541002: {'slot_type_id': 0, 'slot_type_name': 'Bat'},
+    541003: {'slot_type_id': 13, 'slot_type_name': 'Ritual'},
+    541006: {'slot_type_id': 0, 'slot_type_name': 'Bat'},
+    541007: {'slot_type_id': 0, 'slot_type_name': 'Bat'},
+    541008: {'sub_category_id': 10002},
+    541009: {'sub_category_id': 10003},
+    541010: {'sub_category_id': 10002},
+    541011: {'sub_category_id': 10006, 'texture_name_sm': 'PROFILEBANNER_SANDLOT_SM'},
+    541012: {'sub_category_id': 10005, 'texture_name_lg': 'ICON_BASEBALLEMOJI_HAPPY_LG'},
+    541014: {'sub_category_id': 10001},
+    541015: {'sub_category_id': 10005, 'texture_name_lg': 'ICON_COACH_CELEBRATORY_LG'},
+}
 WELCOME_ITEMS = (541001, 541002, 541003, 541004)
 REWARD_CARDS = {
     68869: ('Hyun-Jin Ryu', 'WBC', 99, 'AS_WBC_FA_RYU_HYUNJIN'),
@@ -230,6 +246,10 @@ def item_fields(dd, item):
                       type_id=0, actionshot_handle='ACTIONGENERIC', actionshot_id=item, border_style=0,
                       texture_name=texture,
                       quick_sell_value=0)
+        if texture.startswith('AS_'):
+            handle, _, art_id = texture.removeprefix('AS_').rpartition('_')
+            if art_id.isdecimal():
+                fields.update(actionshot_handle=handle, actionshot_id=int(art_id), border_style=4)
         fields.update(dd.reward_card_fields(item))
         return fields
     name, kind, grade, texture, value, mode = ITEMS[item]
@@ -251,7 +271,8 @@ def pack_row(node, parent, identifier, definition, count=1):
     row = node(parent, 'item', id=identifier, item_id=identifier, type_id=6 if pack.is_choice else 4,
                item_draft_pack_id=identifier if pack.is_choice else 0, quantity=count, rarity_id=4,
                name=pack.name, texture_name=pack.texture, description=description,
-               no_sell=int(definition['no_sell']), anim_index=0, odds_valid=0)
+               no_sell=int(definition['no_sell']), anim_index=0, odds_valid=0,
+               **{ITEM_LABEL_FIELD: pack.name})
     node(row, 'item_exclusives')
     return row
 
@@ -305,7 +326,15 @@ def list_packs(dd, node, response, state, params):
     rtts = params.get('view_mode') == 'RTTS'
     for group in grouped_packs(state, rtts):
         identifier, pack = group[0]
-        pack_row(node, items, identifier, pack, len(group))
+        row = pack_row(node, items, identifier, pack, len(group))
+        definition = PACKS[pack['product']]
+        preview = (*definition.choices, *definition.contents,
+                   *(item for options in definition.choice_rounds for item in options))
+        if pack.get('card_item') in dd.cards:
+            preview = (pack['card_item'], *preview)
+        for item in preview:
+            node(row.find('item_exclusives'), 'item_exclusive', **item_fields(dd, item),
+                 no_sell=int(pack['no_sell']))
     if not rtts and has_legacy_pack(dd, state):
         legacy = node(items, 'item', id=LEGACY_STARTER, item_id=LEGACY_STARTER, type_id=4, quantity=1,
                       rarity_id=4, name='Starter Pack', texture_name='PACK_THESHOW', no_sell=1,
@@ -507,6 +536,10 @@ def open_pack(dd, node, response, params):
             raise DDRequestError('This pack is unavailable.')
         product = pack['product']
         definition = PACKS[product]
+        if definition.is_choice:
+            # The native Open Packs screen reads this on <items> before issuing draft_pack_open.
+            items.set('item_draft_pack_id', identifier)
+            return
         locked = pack['no_sell'] or product == DD_STARTER
         receipt = []
         draws = list(definition.contents)

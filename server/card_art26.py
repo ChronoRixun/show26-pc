@@ -107,46 +107,58 @@ def collect(output, urls, fetch, report=print):
     previous = json.loads(manifest_path.read_bytes())['files'] if manifest_path.exists() else {}
     files, failures = {}, {}
     manifest = dict(image_field=IMAGE_FIELD, files=files, failures=failures)
-    downloaded = reused = consecutive_failures = total_bytes = 0
+    downloaded = reused = consecutive_failures = reused_bytes = downloaded_bytes = 0
     stop_reason = None
 
     def checkpoint():
         manifest['totals'] = dict(requested=len(urls), saved=len(files), failed=len(failures),
-                                  pending=len(urls) - len(files) - len(failures), bytes=total_bytes,
+                                  pending=len(urls) - len(files) - len(failures),
+                                  bytes=reused_bytes + downloaded_bytes,
                                   downloaded_this_run=downloaded, reused_this_run=reused,
                                   http_requests_this_run=getattr(fetch, 'requests', None))
         manifest['stop_reason'] = stop_reason
         write_atomic(manifest_path, encode(manifest))
 
     try:
-        for index, (uuid, url) in enumerate(urls.items(), 1):
+        missing = []
+        for uuid, url in urls.items():
             path = output / f'{uuid}.webp'
             data = path.read_bytes() if path.is_file() and path.stat().st_size <= MAX_IMAGE else b''
             old = previous.get(path.name)
-            if is_webp(data) and (old is None or (old['url'] == url and old['sha256'] == digest(data))):
-                reused += 1
-            else:
-                try:
-                    data = fetch(url)
-                    if not is_webp(data):
-                        raise ValueError('invalid WebP container')
-                except (HTTPError, URLError, TimeoutError, ConnectionError, HTTPException, ValueError) as error:
-                    failures[path.name] = dict(url=url, error=str(error))
-                    report(f'{path.name}: {error}')
-                    consecutive_failures += 1
-                    if (isinstance(error, HTTPError) and error.code in (401, 403, 407, 429)
-                            or consecutive_failures >= 3):
-                        stop_reason = 'publisher access or rate-limit error, or three consecutive failures'
-                        break
-                    continue
-                write_atomic(path, data)
-                consecutive_failures = 0
-                downloaded += 1
+            checksum = digest(data) if is_webp(data) else None
+            if checksum is None or (old is not None and (old['url'] != url or old['sha256'] != checksum)):
+                missing.append((path, url))
+                continue
+            reused += 1
+            files[path.name] = dict(url=url, size=len(data), sha256=checksum)
+            reused_bytes += len(data)
+
+        total = len(missing)
+        if reused:
+            report(f'import: reused {reused} pictures')
+        report(f'import: pictures 0/{total} 0 bytes')
+        for index, (path, url) in enumerate(missing, 1):
+            try:
+                data = fetch(url)
+                if not is_webp(data):
+                    raise ValueError('invalid WebP container')
+            except (HTTPError, URLError, TimeoutError, ConnectionError, HTTPException, ValueError) as error:
+                failures[path.name] = dict(url=url, error=str(error))
+                print(f'{path.name}: {error}', file=sys.stderr, flush=True)
+                consecutive_failures += 1
+                if (isinstance(error, HTTPError) and error.code in (401, 403, 407, 429)
+                        or consecutive_failures >= 3):
+                    stop_reason = 'publisher access or rate-limit error, or three consecutive failures'
+                    break
+                continue
+            write_atomic(path, data)
+            consecutive_failures = 0
+            downloaded += 1
+            downloaded_bytes += len(data)
             files[path.name] = dict(url=url, size=len(data), sha256=digest(data))
-            total_bytes += len(data)
+            report(f'import: pictures {downloaded}/{total} {downloaded_bytes} bytes')
             if index % 100 == 0:
                 checkpoint()
-                report(f'{index}/{len(urls)} checked, {downloaded} downloaded, {reused} reused, {len(failures)} failed')
     finally:
         checkpoint()
     return manifest

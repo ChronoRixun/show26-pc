@@ -526,6 +526,10 @@ def prepare(dump, requested, build, runtime_bin, openssl, h2h, *, render_1080p=F
     try:
         if transfer is not None:
             stage_id = file_signature(pin_directory(stage_handle, stage))[:3]
+            if transfer.source_package is not None:
+                from carry_cards26 import carry_cache
+
+                transfer.card_cache = carry_cache(transfer.source_package, ROOT, stage)
             if fetch_art is not None:
                 fetch_cards(dump, stage, fetch_art)
             transfer.collect(stage)
@@ -604,31 +608,33 @@ def fetch_cards(dump, output, art):
             from PIL import Image  # noqa: F401
         except ImportError:
             raise ValueError('Pillow is required for --fetch-card-art; check the installation') from None
+    def progress(message):
+        print(message, flush=True)
+
     try:
-        catalogue = import_catalogue(report=lambda message: print(message, flush=True))
-        print(f'Validated {catalogue["item_count"]} cards from {catalogue["page_count"]} pages.')
+        catalogue = import_catalogue(CARD_ROOT, report=progress)
         mapping = write_mapping_report(CARD_ROOT, dump.resolve() / 'FRONTEND' / 'STATS')
-        print(f'Mapped {mapping["mapped"]} cards to the roster in your dump.')
-        if not art:
-            return
-        if shutil.disk_usage(ROOT).free < MIN_FREE:
-            raise ValueError('card art setup requires at least 2 GiB free')
-        urls = catalogue_urls(CARD_ROOT)
-        selected = {row['uuid']: urls[row['uuid']] for row in mapping['rows'] if 'roster_player_id' in row}
-        if not selected:
-            return
-        result = collect(ART_ROOT, selected, FetchImage())
-        totals = result['totals']
-        if totals['failed'] or totals['pending']:
-            raise ValueError(f'card art fetch stopped with {totals["failed"]} failed and '
-                             f'{totals["pending"]} pending; rerun to resume')
-        uuids = list(selected)
-        for start in range(0, len(uuids), 200):
-            subprocess.run(
-                [sys.executable, '-E', '-B', SERVER / 'card_art_runtime.py',
-                 output / 'card-art', *uuids[start:start + 200]],
-                cwd=ROOT, check=True, creationflags=subprocess.CREATE_NO_WINDOW,
-            )
+        if art:
+            if shutil.disk_usage(ROOT).free < MIN_FREE:
+                raise ValueError('card art setup requires at least 2 GiB free')
+            urls = catalogue_urls(CARD_ROOT)
+            selected = {row['uuid']: urls[row['uuid']] for row in mapping['rows'] if 'roster_player_id' in row}
+            if selected:
+                result = collect(ART_ROOT, selected, FetchImage(), report=progress)
+                totals = result['totals']
+                if totals['failed'] or totals['pending']:
+                    raise ValueError(f'card art fetch stopped with {totals["failed"]} failed and '
+                                     f'{totals["pending"]} pending; rerun to resume')
+                uuids = list(selected)
+                for start in range(0, len(uuids), 200):
+                    subprocess.run(
+                        [sys.executable, '-E', '-B', SERVER / 'card_art_runtime.py',
+                         output / 'card-art', *uuids[start:start + 200]],
+                        cwd=ROOT, check=True, creationflags=subprocess.CREATE_NO_WINDOW, stdout=subprocess.DEVNULL,
+                    )
+            else:
+                progress('import: pictures 0/0 0 bytes')
+        progress(f'import: done {catalogue["item_count"]} cards')
     except (HTTPException, BadZipFile, KeyError, subprocess.CalledProcessError) as error:
         raise ValueError(f'optional card setup failed: {error}') from None
 
@@ -690,7 +696,9 @@ def carry_run(args):
             transfer.source = absolute(source.resolve(strict=True))
             if transfer.source.is_relative_to(dump) or dump.is_relative_to(transfer.source):
                 raise Refused('choose a source run outside the dump and its parents')
-            transfer.from_version = source_version(transfer.source, title=TITLE, title_version=VERSION, eboot=EBOOT_SHA256)
+            transfer.from_version, transfer.source_package = source_version(
+                transfer.source, title=TITLE, title_version=VERSION, eboot=EBOOT_SHA256,
+            )
             if version_key(transfer.from_version) > version_key(transfer.to_version):
                 raise Refused('source package version is newer than the target')
             transfer.transient_lock = handles.enter_context(source_lock(transfer.source, check=args.carry_check))

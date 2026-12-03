@@ -113,7 +113,7 @@ class ProgramProtocolTest(unittest.TestCase):
         view = self.call('program.list', program_group_id=10002)
         names = [row.get('name') for row in view.findall('programs/program')]
         self.assertEqual(names, [
-            'Forever Moonshot Event', 'Captain Blizzard Drop 1', '99 OVR World Baseball Classic',
+            'Forever Moonshot Event', 'Captain Blizzard', '99 OVR World Baseball Classic',
             'All-Time Teams', '2026 Finest 2', 'Spooky', 'Retro World Series',
             '2026 Topps Update Series Baseball - Black Gold', 'MLB at Field of Dreams',
             '2026 MLB All-Star Game', '2026 Home Run Derby', 'Pack Palooza',
@@ -138,7 +138,27 @@ class ProgramProtocolTest(unittest.TestCase):
         self.assertEqual([row.get('name') for row in options[:2]], ['Byron Buxton', 'Bryce Harper'])
         self.assertEqual(view.find('.//goal/where_to_play/mode').get('name'), '1 vs 1 Ranked')
         retro = self.call('program.view', program_id=programs.RETRO).find('program')
-        self.assertEqual(retro.find('rewards/reward/extras/extra').get('type_index'), '1')
+        self.assertEqual(retro.find('rewards/reward/extras/extra').get('type_index'), '0')
+
+    def test_program_progress_currency_and_bonus_preview(self):
+        from dd_progression import STARTER, XP_PATH
+
+        affinity = self.call('program.list', program_group_id=10015, team_id=4)
+        team_program = int(affinity.find('programs/program').get('id'))
+        field = 'progress_currency_paap5ap5_j1_'
+        for program_id, currency, ui_type in ((XP_PATH, '0', '0'), (STARTER, '2', '1'),
+                                              (programs.WBC, '2', '1'), (programs.FOREVER, '2', '2'),
+                                              (team_program, '1', '2')):
+            with self.subTest(program_id=program_id):
+                row = self.call('program.view', program_id=program_id).find('program')
+                self.assertEqual(row.get(field), currency)
+                self.assertEqual(row.get('ui_type'), ui_type)
+                if program_id == programs.FOREVER:
+                    rewards = row.findall('unlimited_rewards/unlimited_reward')
+                    self.assertEqual(len(rewards), 5)
+                    self.assertTrue(all(reward.get('texture_name') for reward in rewards))
+                else:
+                    self.assertIsNone(row.find('unlimited_rewards'))
 
     def test_six_tracks_pay_every_stop_once(self):
         expected = {'wbc99': 10, 'all-time': 16, 'field-of-dreams': 11,
@@ -173,9 +193,9 @@ class ProgramProtocolTest(unittest.TestCase):
                 with self.subTest(program=track.name, stop=stop):
                     payout = [(extra.get('label'), extra.get('type_index'), int(extra.get('amount')))
                               for extra in tier.findall('extras/extra') if int(extra.get('amount'))]
-                    expected = [('XP', '1', expected_xp[stop])] if stop in expected_xp else []
+                    expected = [('XP', '0', expected_xp[stop])] if stop in expected_xp else []
                     if track.key.startswith('affinity-') and stop == 18:
-                        expected = [('Stubs', '0', 500 if track.club == affinity.BLUE_JAYS else 1500)]
+                        expected = [('Stubs', '1', 500 if track.club == affinity.BLUE_JAYS else 1500)]
                     self.assertEqual(payout, expected)
                     if len(rewards) == 1 and rewards[0].kind in ('xp', 'stubs'):
                         self.assertEqual((tier.get('display_index'), tier.get('label_index')), ('2', '2'))
@@ -190,6 +210,30 @@ class ProgramProtocolTest(unittest.TestCase):
                             self.assertIsNotNone(face.get('team_id'))
                             if face.get('team_id') == '0':
                                 self.assertEqual(face.get('team_short_name'), 'BAL')
+
+    def test_moonshot_grid_uses_a_background_separate_from_the_pack(self):
+        row = self.call('program.list', program_group_id=10002).find("programs/program[@id='26101']")
+        self.assertEqual(row.get('texture_name'), 'ANN_WIDEHALF_PURPLE')
+        self.assertEqual(row.find('featured_items/featured_item').get('texture_name'), 'CPACK_EVENTS_REWIND')
+
+    def test_moonshot_pack_rewards_use_named_choice_faces(self):
+        reply = self.call('program.view', program_id=programs.MOONSHOT)
+        for level, name, texture, quantity in (
+            (2, 'Events Rewind Choice Pack', 'CPACK_EVENTS_REWIND', '1'),
+            (5, '2026 Finest Pack 1 Choice', 'CPACK_DIAMOND_PLAYER', '1'),
+            (10, '2026 Finest Pack 2 Choice', 'CPACK_DIAMOND_PLAYER', '1'),
+            (15, '2026 Finest Pack 3 Choice', 'CPACK_DIAMOND_PLAYER', '1'),
+            (17, 'Events Rewind Choice Pack', 'CPACK_EVENTS_REWIND', '2'),
+            (20, 'Events Rewind Choice Pack', 'CPACK_EVENTS_REWIND', '2'),
+        ):
+            with self.subTest(level=level):
+                tier = reply.find(f".//reward[@level='{level}']")
+                item = tier.find('item')
+                self.assertEqual((item.get('name'), item.get('texture_name'), item.get('quantity')),
+                                 (name, texture, quantity))
+                self.assertEqual(item.get('item_label_aaadeb49z9__'), name)
+                self.assertEqual((tier.get('name'), tier.get('texture_name')), (name, texture))
+                self.assertTrue(item.findall('item_exclusives/item_exclusive'))
 
     def test_wbc99_reward_faces_and_card_details(self):
         view = self.call('program.view', program_id=programs.WBC99)
@@ -466,6 +510,9 @@ class ProgramProtocolTest(unittest.TestCase):
         deluxe_id = economy.give_packs(state, programs.DELUXE, no_sell=True)
         uniform_id = economy.give_packs(state, programs.WBC_UNIFORMS, no_sell=True)
         self.dd.save(state)
+        for identifier in (deluxe_id, uniform_id):
+            handoff = self.call('arena_tutorial.inventory.open_pack', item_id=identifier).find('items')
+            self.assertEqual(handoff.get('item_draft_pack_id'), identifier)
         card_id = self.call('inventory.draft_pack_open', item_id=deluxe_id).find('draft/picks_current/item').get('id')
         args = dict(item_draft_pack_id=deluxe_id, current_round=0, item_pick_ids=card_id)
         result = self.call('inventory.draft_pack_submit_picks', **args)
@@ -486,6 +533,9 @@ class ProgramProtocolTest(unittest.TestCase):
         for index in range(2):
             options = next_round.findall('picks_current/item')
             self.assertEqual((len(options), next_round.get('picks_total')), (20, '2'))
+            self.assertTrue(all(item.get('type_id') == '7' and item.get('sub_category_id') == '10007'
+                                for item in options))
+            self.assertEqual(options[0].get('texture_name'), ('UNI_WBC_AUS_HOME', 'UNI_WBC_AUS_AWAY')[index])
             args = dict(item_draft_pack_id=uniform_id, current_round=index,
                         item_pick_ids=','.join(option.get('id') for option in options[:2]))
             next_round = self.call('inventory.draft_pack_submit_picks', **args).find('draft')

@@ -154,13 +154,16 @@ class LocalShopTest(unittest.TestCase):
 
                 result = self.call('inventory.open_pack', item_id=pack).findall('items/item')
                 self.assertCountEqual([row.get('type_id') for row in result],
-                                      ['0' if product_id == 510032 else '5', '2', '7', '7'])
+                                      ['0', '2', '7', '7'] if product_id == 510032 else ['2', '7', '7', '7'])
                 if product_id == 510032:
                     card = next(row for row in result if row.get('type_id') == '0')
                     self.assertEqual((card.get('name'), card.get('uuid'), card.get('rank')),
                                      ('Trea Turner', '605f2fb785790ebee42abf95949dcca3', '99'))
                 else:
                     self.assertTrue(all(row.get('no_sell') == '1' for row in result))
+                    uniform = next(row for row in result if row.get('sub_category_id') == '10007')
+                    self.assertEqual(uniform.get('texture_name'),
+                                     'UNI_PIT-CC2H' if product_id == 510034 else 'UNI_TEX-CC2H')
                 saved = self.profile.read_bytes()
                 self.restart()
                 replay = self.call('inventory.open_pack', item_id=pack).findall('items/item')
@@ -172,12 +175,16 @@ class LocalShopTest(unittest.TestCase):
         pack, _ = self.buy_pack(510036)
         draft = self.call('inventory.draft_pack_open', item_id=pack).find('draft')
         picks = []
-        for index, kind in enumerate(('5', '2', '7', '7')):
+        for index, kind in enumerate(('7', '2', '7', '7')):
             self.assertEqual((draft.get('round_current'), draft.get('round_total'), draft.get('picks_total')),
                              (str(index + 1), '4', '1'))
             options = draft.findall('picks_current/item')
             self.assertEqual(len({item.get('id') for item in options}), 6)
             self.assertTrue(all(item.get('type_id') == kind and item.get('no_sell') == '1' for item in options))
+            if index == 0:
+                self.assertEqual({item.get('sub_category_id') for item in options}, {'10007'})
+                self.assertEqual({item.get('texture_name') for item in options},
+                                 {f'UNI_{club}-CC2H' for club in ('BAL', 'KC', 'SD', 'ATL', 'CIN', 'MIL')})
             pick = options[index].get('id')
             draft = self.pick(pack, index, pick)
             picks.append(pick)
@@ -209,6 +216,52 @@ class LocalShopTest(unittest.TestCase):
                                 ('2', '4', no_sell) for row in options))
             complete = self.pick(pack, 0, options[-1].get('id'))
             self.assertEqual(len(complete.findall('picks_previous/item')), 1)
+
+    def test_pack_open_hands_owned_choices_to_the_draft_screen(self):
+        self.dd.save(dict(self.dd.state, starting_stubs=10000))
+        self.call('show_shop_product.redeem_all')
+        equipment = next(identifier for identifier, pack in self.dd.state['packs'].items()
+                         if pack['product'] == economy.EQUIPMENT)
+        cases = [(equipment, 3, 3)]
+        for product, options, previews in ((economy.TOPPS_BATS, 3, 3), (economy.BATSKIN, 6, 6),
+                                          (economy.AUDIO, 3, 5), (economy.CITY_CHOICE, 6, 24)):
+            identifier, _ = self.buy_pack(product)
+            cases.append((identifier, options, previews))
+
+        for identifier, count, preview_count in cases:
+            with self.subTest(pack=identifier):
+                saved = self.profile.read_bytes()
+                params = {'view_mode': 'RTTS'} if identifier == equipment else {}
+                listing = self.call('arena_tutorial.inventory.view_packs', **params)
+                row = listing.find(f"items/item[@id='{identifier}']")
+                self.assertEqual(len(row.findall('item_exclusives/item_exclusive')), preview_count)
+                for route in ('arena_tutorial.inventory.open_pack', 'inventory.open_pack'):
+                    items = self.call(route, item_id=identifier).find('items')
+                    self.assertEqual(items.get('item_draft_pack_id'), identifier)
+                    self.assertEqual(list(items), [])
+                self.assertEqual(self.profile.read_bytes(), saved)
+                self.restart()
+                with patch('dd_economy.randbelow', return_value=0):
+                    draft = self.call('inventory.draft_pack_open', item_id=identifier).find('draft')
+                self.assertEqual(len(draft.findall('picks_current/item')), count)
+
+    def test_mets_uniform_art_survives_pack_receipt_and_inventory(self):
+        pack = self.call('arena_tutorial.inventory.view_packs').find('items/item')
+        assortment = economy.local_shop.SHOW_ASSORTMENT
+        with patch('dd_economy.randbelow', return_value=99), patch(
+                'dd_economy.local_shop.SHOW_ASSORTMENT', assortment[:1]):
+            opened = self.call('arena_tutorial.inventory.open_pack', item_id=pack.get('id'))
+
+        self.restart()
+        replay = self.call('inventory.open_pack', item_id=pack.get('id'))
+        inventory = self.call('inventory.view')
+        for response in (opened, replay, inventory):
+            item = response.find("items/item[@id='541072']")
+            expected = {'type_id': '7', 'rarity_id': '2', 'sub_category_id': '10007',
+                        'texture_name': 'UNI_NYM-ALTH', 'sub_texture_name': 'UNI_NYM-ALTH',
+                        'unlock_id': '17', 'unlock_id2': '172'}
+            self.assertEqual({field: item.get(field) for field in expected}, expected)
+            self.assertTrue(item.get('description'))
 
     def test_audio_rolls_diamond_once_and_uses_a_second_sound_round(self):
         self.dd.save(dict(self.dd.state, starting_stubs=10000))

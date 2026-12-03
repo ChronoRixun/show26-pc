@@ -9,11 +9,18 @@ from secrets import choice, randbelow, SystemRandom
 import unicodedata
 
 import dd_economy as economy
+from dd_progression import CURRENCY_AFFINITY, CURRENCY_STARS, TRACK_CURRENCY
 
 
 THEMED, PLAYER, SPOTLIGHT, LEGACY, MULTIPLAYER = 10002, 10005, 10019, 10020, 10006
 MOONSHOT, CAPTAINS, FINEST2, SPOOKY, RETRO, TOPPS, WBC, FOREVER = range(26101, 26109)
 WBC99, ALL_TIME, FIELD_DREAMS, PACK_PALOOZA, ALL_STAR_GAME, HOME_RUN_DERBY = range(26109, 26115)
+# The grid's background and the tilted featured reward use different texture slots.
+TILE_BACKGROUNDS = {
+    MOONSHOT: 'PURPLE', CAPTAINS: 'RED', TOPPS: 'YELLOW', WBC99: 'RED', ALL_TIME: 'NAVY',
+    FINEST2: 'BLUE', SPOOKY: 'NAVY', RETRO: 'RED', FIELD_DREAMS: 'GREEN',
+    ALL_STAR_GAME: 'RED', HOME_RUN_DERBY: 'NAVY', PACK_PALOOZA: 'PURPLE', WBC: 'GREEN',
+}
 MP_MODES = ('1 vs 1 Ranked', 'Ranked Co-op', 'Battle Royale', 'Events', 'Weekend Classic')
 SOLO_MODES = ('Play vs CPU', 'Mini Seasons', 'Conquest', 'Diamond Quest')
 ANY_MODE = MP_MODES + SOLO_MODES
@@ -44,7 +51,7 @@ NATIVE_REWARD_ART = {
     'didigregorius': ('WBC_FA_GREGORIUS_DIDI', 68896, 0),
     'troytulowitzki': ('MS_COL_TULOWITZKI_TROY', 66211, 0),
 }
-TRACK_EXTRA_TYPES = {'stubs': 0, 'xp': 1}
+TRACK_EXTRA_TYPES = {'stubs': 1, 'xp': 0}
 REWARD_SERIES_IDS = {
     'Rookie': 10001, 'Breakout': 10002, 'All-Star': 10004, 'Awards': 10005, 'Postseason': 10006,
     'Signature': 10009, 'Milestone': 10022, 'World Baseball Classic': 10028,
@@ -197,6 +204,10 @@ def item(name, kind=7, texture='', *, legacy_name='', **presentation):
     return Reward('item', identifier)
 
 
+def uniform(name, art, club, kit):
+    return item(name, texture=art, **economy.local_shop.uniform_fields(art, club, kit))
+
+
 def pack(product):
     return Reward('pack', product)
 
@@ -247,25 +258,40 @@ DELUXE_NAMES = ('Moonshot', 'Pipeline', 'Trade Deadline', 'All-Star Game', 'Summ
                 'World Baseball Classic')
 DELUXE_SERIES = ('Moonshot', 'Pipeline', 'New Threads', '2026 All-Star', 'Summer', 'Vintage',
                  'Mural', 'Cityscapes', 'Cityscapes', 'Spooky', 'New Threads', 'World Baseball Classic')
-DELUXE_OPTIONS = tuple(pack(product(f'{name} Deluxe Pack', 'Contains 1 Player', series=series, band=(0, 99)))
-                       for name, series in zip(DELUXE_NAMES, DELUXE_SERIES))
-DELUXE = product('Deluxe Choice Pack', 'Choose 1 Deluxe Pack.', rounds=((1, DELUXE_OPTIONS),))
-RANDOM_DELUXE = product('Deluxe Pack', 'Contains a random Deluxe Pack.', draws=DELUXE_OPTIONS)
-PREMIER_OPTIONS = tuple(pack(product(f'{name} Premier Pack', 'Contains 3 Players', count=3, band=(0, 99),
+DELUXE_STEMS = ('MOONSHOT', 'PIPELINE', 'DEADLINE', 'ASG2026', 'SUMMER', 'VINTAGE',
+                'MURAL', 'CITYSCAPES', 'JRD', 'BASKET', 'NEWTHREADS', 'WBC')
+DELUXE_OPTIONS = tuple(pack(product(f'{name} Deluxe Pack', 'Contains 1 Player', f'PACK_{stem}_DELUXE',
+                                    series=series, band=(0, 99)))
+                       for name, series, stem in zip(DELUXE_NAMES, DELUXE_SERIES, DELUXE_STEMS, strict=True))
+DELUXE = product('Deluxe Choice Pack', 'Choose 1 Deluxe Pack.', 'CPACK_RANDOM_DELUXE', rounds=((1, DELUXE_OPTIONS),))
+RANDOM_DELUXE = product('Deluxe Pack', 'Contains a random Deluxe Pack.', 'PACK_RANDOM_DELUXE', draws=DELUXE_OPTIONS)
+PREMIER_ART = {name: f'PACK_{stem}_PREMIER' for name, stem in zip(DELUXE_NAMES, DELUXE_STEMS, strict=True)}
+PREMIER_ART.update({'Chocolate Bunny': 'CPACK_CHOCOLATE_BUNNY', 'Chocolate Eggs': 'CPACK_CHOCOLATE_EGGS'})
+PREMIER_OPTIONS = tuple(pack(product(f'{name} Premier Pack', 'Contains 3 Players', PREMIER_ART[name],
+                                     count=3, band=(0, 99),
                                      series=dict(zip(DELUXE_NAMES, DELUXE_SERIES)).get(name, 'Egg Hunt')))
                         for name in (*DELUXE_NAMES[:9], 'Chocolate Bunny', 'Chocolate Eggs', *DELUXE_NAMES[10:]))
-PREMIER = product('Premier Choice Pack', 'Choose 1 Premier Pack.', rounds=((1, PREMIER_OPTIONS),))
-PREMIER_RANDOM = product('Premier Pack', 'Contains 3 players', count=3, band=(75, 99))
+PREMIER = product('Premier Choice Pack', 'Choose 1 Premier Pack.', 'CPACK_RANDOM_PREMIER', rounds=((1, PREMIER_OPTIONS),))
+PREMIER_RANDOM = product('Premier Pack', 'Contains 3 Players', 'PACK_RANDOM_PREMIER', count=3, band=(75, 99))
 WBC_PACK = product('World Baseball Classic Pack', 'Local World Baseball Classic player draw.',
-                   'PACK_WBC', series='World Baseball Classic', band=(0, 99))
+                   'PACK_WBC_DELUXE', series='World Baseball Classic', band=(0, 99))
 TOPPS_INSERT = product('Special Insert Pack', 'Local Topps Update Special Insert draw.',
                        series='2026 Topps Update Series Baseball', band=(0, 99))
-WBC_NATIONS = ('Australia', 'Brasil', 'Canada', 'Chinese Taipei', 'Colombia', 'Cuba', 'Czechia',
-               'Dominican Republic', 'Great Britain', 'Israel', 'Italy', 'Japan', 'Korea', 'Mexico',
-               'Netherlands', 'Nicaragua', 'Panama', 'Puerto Rico', 'USA', 'Venezuela')
+WBC_UNIFORM_KITS = (
+    ('Australia', 'AUS', 205, 1054), ('Brasil', 'BRZ', 206, 1056), ('Canada', 'CAN', 210, 1064),
+    ('Chinese Taipei', 'TAI', 204, 1040), ('Colombia', 'CMB', 211, 1066), ('Cuba', 'CUB', 200, 1042),
+    ('Czechia', 'CZR', 207, 1048), ('Dominican Republic', 'DR', 215, 1074),
+    ('Great Britain', 'GBR', 212, 1058), ('Israel', 'ISR', 216, 1076), ('Italy', 'ITA', 201, 1046),
+    ('Japan', 'JPN', 208, 1050), ('Korea', 'KOR', 209, 1052), ('Mexico', 'MEX', 213, 1062),
+    ('Netherlands', 'NED', 202, 1044), ('Nicaragua', 'NIC', 217, 1078), ('Panama', 'PAN', 203, 1068),
+    ('Puerto Rico', 'PR', 218, 1070), ('USA', 'USA', 214, 1060), ('Venezuela', 'VNZ', 219, 1072),
+)
 WBC_UNIFORMS = product('WBC Uniforms Choice', 'Choose 2 of 20 Home and 2 of 20 Road WBC Uniforms. Items cannot be sold.',
-                       rounds=tuple((2, tuple(item(f'{nation} WBC {side} Uniform', 5) for nation in WBC_NATIONS))
-                                    for side in ('Home', 'Road')))
+                       'CPACK_WBC_UNIFORMS',
+                       rounds=tuple((2, tuple(uniform(f'{nation} WBC {side} Uniform',
+                                                      f'UNI_WBC_{stem}_{suffix}', club, home_kit + away)
+                                              for nation, stem, club, home_kit in WBC_UNIFORM_KITS))
+                                    for away, (side, suffix) in enumerate((('Home', 'HOME'), ('Road', 'AWAY')))))
 
 FINEST_POOLS = (
     (('Fernando Tatis Jr.', 'Jhoan Duran', 'Shohei Ohtani'),
@@ -280,6 +306,7 @@ FINEST_PACKS = tuple(
             'Choose 1 Red Diamond player item from one of two tiers: Rare (1:5): Pages, Sanchez, Miller | '
             'Base (1:1): Smith, Wacha, Fried, Latz, Dingler.' if index == 2 else
             'Choose 1 Red Diamond player. Rare 1:5. Base 1:1.',
+            'CPACK_DIAMOND_PLAYER',
             rounds=((1, players('2026 Finest', (*rare, *base))),),
             rare_rounds=((1, players('2026 Finest', rare)),))
     for index, (rare, base) in enumerate(FINEST_POOLS, 1)
@@ -296,7 +323,7 @@ WS_REWIND_PLAYERS = (
     ('Geraldo Perdomo', 'World Baseball Classic', 90), ('Clayton Kershaw', 'World Baseball Classic', 90),
 )
 WS_REWIND = product('World Series Reward Rewind', 'Choose 1 of 6 Diamond or 1 of 12 Red Diamond player items.',
-                    rounds=((1, tuple(card(*row) for row in WS_REWIND_PLAYERS)),))
+                    'CPACK_RANKED_WS_REWIND', rounds=((1, tuple(card(*row) for row in WS_REWIND_PLAYERS)),))
 EVENT_REWIND_PLAYERS = (
     ('Iván Rodríguez', 'Awards', 99), ('Andy Pettitte', 'Awards', 99), ('Bobby Grich', 'Moonshot', 99),
     ('Curtis Granderson', 'Moonshot', 99), ('Harmon Killebrew', 'Field of Dreams', 99),
@@ -309,7 +336,7 @@ EVENT_REWIND_PLAYERS = (
     ('Leo De Vries', 'Spring Breakout', 89), ('Brice Turang', 'World Baseball Classic', 88),
 )
 EVENT_REWIND = product('Events Rewind Choice Pack', 'Choose 1 of 20 Diamond or Red Diamond player items.',
-                       rounds=((1, tuple(card(*row) for row in EVENT_REWIND_PLAYERS)),))
+                       'CPACK_EVENTS_REWIND', rounds=((1, tuple(card(*row) for row in EVENT_REWIND_PLAYERS)),))
 DRAFT_NAMES = ('Roch Cholowsky', 'Vahn Lackey', 'Jackson Flora', 'Derek Curiel', 'Zion Rose',
                'Drew Burress', 'AJ Gracia', 'Tyler Bell', 'Jared Grindlinger', 'Trevor Condon',
                'Jacob Lombard', 'Justin Lebron', 'Liam Peterson', 'Cameron Flukey', 'Cade Townsend',
@@ -317,6 +344,7 @@ DRAFT_NAMES = ('Roch Cholowsky', 'Vahn Lackey', 'Jackson Flora', 'Derek Curiel',
                'Aiden Ruiz', 'Caden Sorrell', 'Strohnider', 'Brody Bumila')
 DRAFT = product('2026 MLB Draft Choice Pack',
                 'Choose 1 Red Diamond 2026 MLB Draft player item. Base, Mid, Rare or Variant.',
+                'CPACK_MLBDRAFT_CHOOSE1',
                 rounds=((1, (*players('2026 Draft', DRAFT_NAMES),
                              card('Roch Cholowsky', '2026 Draft', 99, variant=True))),))
 VAULT_NAMES = (
@@ -333,7 +361,7 @@ VAULT_NAMES = (
     ('Carlos Santana', 'Spooky'), ('Ken Griffey Jr.', 'Finest', 99), ('Shohei Ohtani', '2026 Finest'),
 )
 VAULT = product('Vault Choice Pack', 'Choose 1 of 2 Diamond player items.',
-                rounds=((1, tuple(card(*row) for row in VAULT_NAMES)),), random_offer=2)
+                'CPACK_VAULT_CHOOSE1', rounds=((1, tuple(card(*row) for row in VAULT_NAMES)),), random_offer=2)
 HEADLINER_NAMES = (
     ('Corey Kluber', 'Milestone'), ('Cool Papa Bell', 'The Negro Leagues', 99),
     ('Hank Thompson', 'The Negro Leagues'), ('Ted Radcliffe', 'The Negro Leagues'),
@@ -351,9 +379,10 @@ HEADLINER_CHOICE = product('Headliners Choice Pack', 'Choose 1 Diamond or better
                            rounds=((1, tuple(card(*row) for row in HEADLINER_NAMES)),))
 
 # These existing XP Path products use the same nested pack selections.
-ULTRA_OPTIONS = tuple(pack(product(f'{name} Ultra Pack', 'Contains 5 Players', count=5, band=(0, 99),
-                                  series=series))
-                      for name, series in zip(DELUXE_NAMES, DELUXE_SERIES) if name != 'Candy Basket')
+ULTRA_OPTIONS = tuple(pack(product(f'{name} Ultra Pack', 'Contains 5 Players', f'PACK_{stem}_ULTRA',
+                                  count=5, band=(0, 99), series=series))
+                      for name, series, stem in zip(DELUXE_NAMES, DELUXE_SERIES, DELUXE_STEMS, strict=True)
+                      if name != 'Candy Basket')
 for identifier, options, description in (
     (economy.FINEST, tuple(map(pack, FINEST_PACKS)), 'Choose 1 2026 Finest Choice Pack.'),
     (economy.ULTRA_FINEST, (*map(pack, FINEST_PACKS), *ULTRA_OPTIONS), 'Choose 1 Ultra Pack or Finest Choice Pack.'),
@@ -437,11 +466,18 @@ WBC_SERIES = 'World Baseball Classic'
 WBC_NAMES = ('Duque Hebbert', 'Druw Jones', 'Spencer Horwitz', 'Ezequiel Tovar', 'Sandy Alcántara',
              'Juan Soto', 'Harrison Bader', 'Mark Vientos', 'Jackson Chourio', 'Didi Gregorius')
 WBC_CARDS = tuple(card(name, WBC_SERIES, rank) for rank, name in enumerate(WBC_NAMES, 80))
+
+
+def wbc_bat(country):
+    texture = 'BATSKIN_WBC_' + country.replace(' ', '').upper()
+    return item(f'WBC {country} Bat', 2, texture, slot_type_id=0)
+
+
 WBC_LEVELS = evenly(5, (
-    (pack(WBC_UNIFORMS), pack(WBC_UNIFORMS)), (WBC_CARDS[0],), (item('WBC Nicaragua Bat', 2),),
-    with_xp(WBC_CARDS[1], 4000), (item('WBC Netherlands Bat', 2),), (WBC_CARDS[2],),
-    (item('WBC Israel Bat', 2),), with_xp(WBC_CARDS[3], 4000), (item('WBC Venezuela Bat', 2),),
-    (WBC_CARDS[4],), (pack(WBC_PACK),), with_xp(WBC_CARDS[5], 4000), (item('WBC Dominican Republic Bat', 2),),
+    (pack(WBC_UNIFORMS), pack(WBC_UNIFORMS)), (WBC_CARDS[0],), (wbc_bat('Nicaragua'),),
+    with_xp(WBC_CARDS[1], 4000), (wbc_bat('Netherlands'),), (WBC_CARDS[2],),
+    (wbc_bat('Israel'),), with_xp(WBC_CARDS[3], 4000), (wbc_bat('Venezuela'),),
+    (WBC_CARDS[4],), (pack(WBC_PACK),), with_xp(WBC_CARDS[5], 4000), (wbc_bat('Dominican Republic'),),
     (WBC_CARDS[6],), (SHOW,), with_xp(WBC_CARDS[7], 4000), (SHOW, SHOW), (WBC_CARDS[8],), (SHOW, SHOW),
     with_xp(WBC_CARDS[9], 4000),
 ))
@@ -557,12 +593,17 @@ SPOOKY_NAMES = ('Randy Johnson', 'Jorge Polanco', 'Carlos Santana', 'Sammy Sosa'
                 'Kerry Wood', 'Clay Buchholz', 'Gary Sheffield', 'Mark McGwire', 'J.R. Richard', 'Andrew Miller',
                 'Brian Roberts')
 SPOOKY_TRACK = evenly(5, (
-    (item('Spider Web Banner'),), (pack(RANDOM_DELUXE),), (item('Mummy Icon'),),
-    with_xp(card('J.R. Richard', 'Spooky', 99), 4000), (item('Werewolf Icon'),), (pack(RANDOM_DELUXE),),
-    (pack(DRAFT),), with_xp(card('Mark McGwire', 'Spooky', 99), 4000), (item('Werewolf Howl'),),
+    (item('Spider Web Banner', texture_name_sm='PROFILEBANNER_SPIDER_SM', sub_category_id=10006),),
+    (pack(RANDOM_DELUXE),), (item('Mummy Icon', texture_name_lg='ICON_MUMMY_LG', sub_category_id=10005),),
+    with_xp(card('J.R. Richard', 'Spooky', 99), 4000),
+    (item('Werewolf Icon', texture_name_lg='ICON_WEREWOLF_LG', sub_category_id=10005),), (pack(RANDOM_DELUXE),),
+    (pack(DRAFT),), with_xp(card('Mark McGwire', 'Spooky', 99), 4000),
+    (item('Werewolf Howl', texture='UNLOCKABLE_STADIUMSOUNDS', sub_category_id=10001),),
     (pack(RANDOM_DELUXE),), (pack(PREMIER),), with_xp(card('Sammy Sosa', 'Spooky', 99), 4000),
-    (item('Goat Scream'),), (pack(RANDOM_DELUXE),), (pack(VAULT),),
-    with_xp(card('Andrew Miller', 'Spooky', 99), 4000), (item('Happy Halloween Bat', 2),),
+    (item('Goat Scream', texture='UNLOCKABLE_STADIUMSOUNDS', sub_category_id=10001),),
+    (pack(RANDOM_DELUXE),), (pack(VAULT),),
+    with_xp(card('Andrew Miller', 'Spooky', 99), 4000),
+    (item('Happy Halloween Bat', 2, 'BATSKIN_HAPPYHALLOWEEN', slot_type_id=0),),
     (pack(DELUXE),), (pack(HEADLINER_CHOICE),),
     with_xp(card('Jorge Polanco', 'Spooky', 99, recorded_club='MIN'), 4000),
 ))
@@ -738,6 +779,7 @@ def reward_face(dd, node, parent, reward, *, tag='item', quantity=1, preview=Fal
                           no_sell=reward.no_sell, preview=preview)
     identifier = resolve(dd, reward.value) if reward.kind == 'card' else reward.value
     face = economy.profile_item(node, parent, economy.item_fields(dd, identifier), quantity, reward.no_sell)
+    face.set(economy.ITEM_LABEL_FIELD, face.get('name'))
     face.tag = tag
     node(face, 'item_exclusives')
     return face
@@ -757,6 +799,8 @@ def tier_row(dd, node, parent, level, threshold, rewards, points, claimed):
         face = reward_face(dd, node, visible, primary, quantity=items.count(primary), preview=True)
         for field in ('id', 'type_id', 'name'):
             visible.set(field, face.get(field))
+        if primary.kind == 'pack':
+            visible.set('texture_name', face.get('texture_name'))
         if not primary.no_sell:
             # The native card widget treats zero as a populated No Sell marker.
             visible.set('no_sell', '-1')
@@ -824,7 +868,7 @@ def task_row(dd, node, parent, program, task, units, *, tag='goal'):
         node(where, 'mode', name=mode)
 
 
-def emit_program(dd, node, parent, program, *, detail=False):
+def emit_program(dd, node, parent, program, *, detail=False, background=''):
     saved = saved_program(dd.state or {}, program)
     value = saved.get('points', 0)
     maximum = program.levels[-1][0]
@@ -833,13 +877,14 @@ def emit_program(dd, node, parent, program, *, detail=False):
     upcoming = min(reached, len(program.levels) - 1)
     final = next((reward for reward in program.levels[-1][1] if reward.kind in ('card', 'pack', 'item')), None)
     fields = economy.item_fields(dd, resolve(dd, final.value)) if final and final.kind == 'card' else {}
-    if final and final.kind == 'pack':
-        fields = {'texture_name': economy.PACKS[final.value].texture}
+    color = TILE_BACKGROUNDS.get(program.id)
+    tile = background or (f'ANN_WIDEHALF_{color}' if color else '')
     points_display = program.club is not None or program.group == MULTIPLAYER
-    row = node(parent, 'program', id=program.id, name=program.name, name_short=program.name,
+    short_name = 'Captain Blizzard' if program.id == CAPTAINS else program.name
+    row = node(parent, 'program', id=program.id, name=program.name if detail else short_name, name_short=short_name,
                program_group_id=program.group, subtitle=program.subtitle, description=program.subtitle,
                team_id=program.club if program.club is not None else -1,
-               featured_label_rtay_8i_=program.subtitle, texture_name=fields.get('texture_name', ''),
+               featured_label_rtay_8i_=program.subtitle, texture_name=tile,
                actionshot_id=fields.get('actionshot_id', 0), tickets_earned=visible, ticket_earned=visible,
                max_program_tickets=maximum, total_program_tickets=maximum, max_tickets=maximum,
                total_tickets=maximum, xp_earned=value, xp_earned_apao34n_=visible,
@@ -847,8 +892,9 @@ def emit_program(dd, node, parent, program, *, detail=False):
                next_level=upcoming + 1, xp_to_next_level=program.levels[upcoming][0] - visible,
                percent_complete=100 * visible // maximum, is_complete=int(visible == maximum), current_stage=0,
                has_unlimited_reward='False', max_bonus_tickets=30000 if program.bonus else 0,
-               program_type='POINTS' if points_display else 'STARS', ui_type=2 if points_display else 0,
-               provenance=program.provenance)
+               program_type='POINTS' if points_display else 'STARS', ui_type=2 if points_display else 1,
+               provenance=program.provenance,
+               **{TRACK_CURRENCY: CURRENCY_AFFINITY if program.club is not None else CURRENCY_STARS})
     featured = node(row, 'featured_items')
     if final:
         reward_face(dd, node, featured, final, tag='featured_item')
@@ -874,14 +920,13 @@ def emit_program(dd, node, parent, program, *, detail=False):
             if 'provenance' not in tier.attrib:
                 tier.set('provenance', 'local (unread in recording)' if index in program.local_levels
                          else program.provenance)
-        unlimited = node(row, 'unlimited_rewards')
-        for reward in program.bonus:
-            name = economy.PACKS[reward.value].name if reward.kind == 'pack' else 'Stubs'
-            texture = economy.PACKS[reward.value].texture if reward.kind == 'pack' else ''
-            node(unlimited, 'unlimited_reward', name=name, texture_name=texture,
-                 amount=reward.value if reward.kind == 'stubs' else 0,
-                 type_id=4 if reward.kind == 'pack' else -1)
         if program.bonus:
+            unlimited = node(row, 'unlimited_rewards')
+            for reward in program.bonus:
+                item = economy.PACKS[reward.value] if reward.kind == 'pack' else None
+                node(unlimited, 'unlimited_reward', name=item.name if item else 'Stubs',
+                     texture_name=item.texture if item else 'icon_stub_256x256',
+                     amount=0 if item else reward.value, type_id=4 if item else -1)
             node(row, 'bonus_loop', interval=30000, start_xp=maximum,
                  progress_current=max(0, value - maximum) % 30000, claimed=saved.get('bonus', 0))
     return row
@@ -1163,7 +1208,10 @@ def pack_route(dd, node, response, route, params):
     receipt = receipts.get(identifier)
     if route in economy.PACK_OPEN:
         if rule.rounds:
-            raise economy.DDRequestError('Open this reward as a choice pack.')
+            if owned:
+                node(response, 'items', item_draft_pack_id=identifier)
+                return True
+            raise economy.DDRequestError('This pack is unavailable.')
         if receipt is None:
             no_sell = owned['no_sell']
             output = []

@@ -20,6 +20,11 @@ GAME_OPTIONS_TYPE = 'ARENACOACHS'
 SUB_MODE = 8
 ROOKIE_SKILL = 4
 DIFFICULTIES = ('Rookie', 'Veteran', 'All-Star', 'Hall of Fame', 'Legend', 'G.O.A.T.')
+# The frontend hashes XML keys before resolving localized text parameters.
+# These aliases supply the IDs in FRONTEND.LANG_EN, whose field names are stripped.
+SELECTOR_RARE_RATE = 'base_drop_rate_display_apadb7y_'  # 0xe0762d38
+SELECTOR_EPIC_RATE = 'rare_drop_rate_display_aaaec6i_'  # 0xe1763d38
+ENCOUNTER_BONUS_MOD = 'win_bonus_mod_ui_aaaagaea_s_i'    # 0xdf6b7734
 # T 0:05–1:33, in Rookie through G.O.A.T. order.
 ODDS_TABLES = (
     ((85, 80), (90, 85), (95, 90), (100, 95), (100, 100), (100, 100)),
@@ -58,11 +63,11 @@ PIPELINE_CHOICES = dd_programs.players('Pipeline', (
     ('Charlie Condon', 98, 'COL'), ('Jacob Reimer', 98, 'NYM'), ('Jhonny Level', 98, 'SF'),
 ))
 PIPELINE_PACK = dd_programs.pack(dd_programs.product(
-    'Pipeline Choice Pack', 'Choose 3 players.', rounds=((3, PIPELINE_CHOICES),)))
+    'Pipeline Choice Pack', 'Choose 3 players.', 'CPACK_PIPELINE_CHOOSE3', rounds=((3, PIPELINE_CHOICES),)))
 BRONZE_PACK = dd_programs.pack(dd_programs.product(
-    'Bronze Pack', 'Contains 1 Player', band=(65, 74)))
+    'Bronze Pack', 'Contains 1 Player', 'PACK_TOPPERS_BRONZE', band=(65, 74)))
 SILVER_PACK = dd_programs.pack(dd_programs.product(
-    'Silver Pack', 'Contains 1 Player', band=(75, 79)))
+    'Silver Pack', 'Contains 1 Player', 'PACK_TOPPERS_SILVER', band=(75, 79)))
 QUESTS = {quest.id: quest for quest in (
     Quest(26602, 'Spooky Quest', 0, dd_programs.players('Spooky', (
         ('Kerry Wood', 99, 'CHC'), ('Bo Bichette', 99, 'NYM'))), no_sell=True),
@@ -81,7 +86,7 @@ QUESTS = {quest.id: quest for quest in (
     Quest(26609, 'Young / Parker [local name]', 2, dd_programs.players('Cityscapes', (
         ('Michael Young', 91, 'TEX'), ('Dave Parker', 91, 'PIT')))),
     Quest(26610, 'Egg Vouchers [local name]', 0, tuple(
-        dd_programs.item(f'{color} Egg')
+        dd_programs.item(f'{color} Egg', texture=f'VOUCHER_EGG_{color.upper()}')
         for color in ('Pink', 'Purple'))),
     Quest(26618, 'Anderson / Broxton [local name]', 4, (
         dd_programs.card('Garret Anderson', 'Rookie', 86, 'LAA'),
@@ -164,6 +169,17 @@ PERKS = {
     26635: ('Base Commander', 'Increased Speed while stealing when there are 0 outs'),
     26636: ('Bunt Cheese', 'Slight Drag Bunt boost with no one on base'),
     CART_PERK_ID: ('Local Scout', 'A local quest perk.'),
+}
+PERK_ICONS = {
+    PERK_ID: 'oppotaco',
+    PULSE_ID: 'pulsepounder',
+    LIFE_LINE_ID: 'lifeline',
+    DOWN_BUT_NOT_OUT_ID: 'downnotout',
+    26632: 'insiderinfo',
+    26633: 'eagleeye',
+    26634: 'rallytime',
+    26635: 'basecommander',
+    26636: 'buntcheese',
 }
 YIP_ID = 26613
 TREASURE_ID = 26614
@@ -295,6 +311,7 @@ def add_perk(run, perk_id):
 
 def perk_or_yip(node, parent, tag, item_id=PERK_ID):
     fields = {}
+    texture = ''
     if tag == 'yip':
         if item_id == NERVE_ID:
             name, effect = 'Losing Your Nerve', 'Ludicrously DECREASED Pitch Accuracy'
@@ -304,8 +321,12 @@ def perk_or_yip(node, parent, tag, item_id=PERK_ID):
             name, effect = 'Local Nerves', 'A local quest effect.'
     else:
         name, effect = PERKS[item_id]
-    return node(parent, tag, id=item_id, type_id=0, series_id=0, rarity_id=0,
-                quick_sell_value=0, is_discovered=1, name=name, description=effect, texture_name='',
+        # Native perk cards suppress both badges with -1 rather than ownership counts.
+        fields.update(quantity_tab_index=-1, no_sell=-1)
+        if icon := PERK_ICONS.get(item_id):
+            texture = f'perks_icon_dq_{icon}'
+    return node(parent, tag, id=item_id, type_id=8 if tag == 'perk' else 0, series_id=0, rarity_id=0,
+                quick_sell_value=0, is_discovered=1, name=name, description=effect, texture_name=texture,
                 behavior=0, behavior2=0, strength=0, strength2=0, active_counts=0,
                 active_runner_situation=0, active_score=0, active_score_parameter=0,
                 active_outs=0, active_game_type=0, active_situation=0,
@@ -336,7 +357,7 @@ def quest_definition(dd, node, parent, quest, run, *, active_effects=False, rewa
         for reward, count in Counter(tier).items():
             spec = reward_spec(dd, reward, tag == 'rare_card' and quest.no_sell)
             render_reward(dd, node, rewards, tag, spec, count=count)
-    stadium_odds(node, challenge, quest, run)
+    stadium_odds(node, challenge, 'difficulties', odds(quest, run), selector=True)
     teams = node(node(challenge, 'stadiums'), 'teams')
     for (space, (club, stadium_id, name, location)), rare, epic in zip(
             clubs.items(), quest.rare_rewards, quest.epic, strict=True):
@@ -565,12 +586,14 @@ def adjust_odds(run, modifier):
     run['drop_rate_delta'] += modifier
 
 
-def stadium_odds(node, challenge, quest, run):
-    levels = node(challenge, 'difficulties')
-    for skill, (name, (rare, epic)) in enumerate(zip(DIFFICULTIES, odds(quest, run), strict=True), ROOKIE_SKILL):
+def stadium_odds(node, challenge, tag, rates, *, selector=False):
+    levels = node(challenge, tag)
+    for skill, (name, (rare, epic)) in enumerate(zip(DIFFICULTIES, rates, strict=True), ROOKIE_SKILL):
         # The native base/rare slots are labeled Rare/Epic in the frontend.
-        node(levels, 'difficulty', id=skill, skill_level=skill, name=name, base_drop_rate=rare,
-             rare_drop_rate=epic)
+        row = node(levels, 'difficulty', id=skill, skill_level=skill, name=name, base_drop_rate=rare,
+                   rare_drop_rate=epic)
+        if selector:
+            row.attrib.update({SELECTOR_RARE_RATE: str(rare), SELECTOR_EPIC_RATE: str(epic)})
 
 
 def stadium_awards(dd, game_uuid, run):
@@ -646,7 +669,10 @@ def difficulties(dd, node, response, run, params):
     node(challenge, 'team', id=club, stadium_id=stadium, name=title)
     if enemy == 3:
         challenge.attrib.update(innings=str(SWEEPER_INNINGS), forfeit_allowed='0')
-    node(challenge, 'drop_rate_mods', quit_mod=FORFEIT_MOD, win_mod=WIN_MOD, win_bonus_mod=BONUS_WIN_MOD)
+    node(challenge, 'drop_rate_mods', quit_mod=abs(FORFEIT_MOD), win_mod=WIN_MOD, win_bonus_mod=BONUS_WIN_MOD,
+         **{ENCOUNTER_BONUS_MOD: BONUS_WIN_MOD})
+    if enemy in (1, 2):
+        stadium_odds(node, challenge, 'forfeit_preview', shift_rates(odds(quest, run), FORFEIT_MOD))
     treasure = node(challenge, 'rewards_earned')
     for spec in banked_rewards(run):
         render_reward(dd, node, treasure, 'reward', spec, amount=1)
