@@ -13,6 +13,7 @@ PARAM_MAX_BYTES = 1024 * 1024
 PLAYGO_MAX_BYTES = 1024 * 1024
 PLAYGO_COUNT_OFFSET = 0x0A
 PLAYGO_CHUNK_COUNT = 2
+PLAYGO_MIN_PACKAGE_CHUNKS_ENV = 'APS5_PLAYGO_MIN_PACKAGE_CHUNKS'
 PLAYGO_SIZE = 0x1D0
 METADATA_LIMITS = {PARAM: PARAM_MAX_BYTES, PLAYGO: PLAYGO_MAX_BYTES}
 UNREAD_METADATA = {AMPR_INDEX: 'not read by this runtime'}
@@ -171,15 +172,24 @@ def check_param_json(data):
     return f'differs only in {difference}'
 
 
+def playgo_chunk_count(data):
+    return struct.unpack_from('<H', data, PLAYGO_COUNT_OFFSET)[0]
+
+
 def check_playgo(data):
     header_size = PLAYGO_COUNT_OFFSET + 2
     if len(data) < header_size:
         raise ValueError(f'truncated PlayGo header (expected at least {header_size} bytes, found {len(data)})')
     if data[:4] not in (b'plgx', b'plgo'):
         raise ValueError('magic at 0x00 must be plgx or plgo')
-    count, = struct.unpack_from('<H', data, PLAYGO_COUNT_OFFSET)
+    count = playgo_chunk_count(data)
+    if count == 0:
+        raise ValueError(f'chunk count at {PLAYGO_COUNT_OFFSET:#04x}: expected at least 1, found 0')
+    if count < PLAYGO_CHUNK_COUNT:
+        return (f'differs; chunk count {count} (reference is {PLAYGO_CHUNK_COUNT}); '
+                f'enumerating {PLAYGO_CHUNK_COUNT} local chunks')
     if count != PLAYGO_CHUNK_COUNT:
-        raise ValueError(f'chunk count at {PLAYGO_COUNT_OFFSET:#04x}: expected {PLAYGO_CHUNK_COUNT}, found {count}')
+        return f'differs; chunk count {count} (reference is {PLAYGO_CHUNK_COUNT})'
 
     difference = playgo_layout_difference(data)
     if difference:

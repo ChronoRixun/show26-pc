@@ -46,10 +46,10 @@ class PkgMetadataTest(unittest.TestCase):
     def install_variant(self):
         self.param['packageInstall'] = {'source': 'synthetic PKG'}
         self.write_param()
-        (self.dump / PLAYGO).write_bytes(self.playgo[:400])
+        self.edit_playgo(0x0A, 1, size=400)
 
-    def edit_playgo(self, offset, value):
-        data = bytearray(self.playgo)
+    def edit_playgo(self, offset, value, *, size=None):
+        data = bytearray(self.playgo[:size])
         struct.pack_into('<H', data, offset, value)
         (self.dump / PLAYGO).write_bytes(data)
 
@@ -112,6 +112,25 @@ class PkgMetadataTest(unittest.TestCase):
                           f'(table length is 400 bytes, reference is 464) (found {observed[:12]})',
         })
 
+    def test_playgo_accepts_one_chunk_and_reports_count_in_copy_details(self):
+        self.edit_playgo(0x0A, 1, size=400)
+        observed = prepare26.sha256(self.dump / PLAYGO)
+        record = prepare26.verify_dump(self.dump)[PLAYGO]
+        self.assertEqual(record['sha256'], observed)
+        self.assertIn('chunk count 1', record['acceptance'])
+        self.assertIn('reference is 2', record['acceptance'])
+        self.assertIn('enumerating 2 local chunks', record['acceptance'])
+        self.assertEqual(record['min_package_chunks'], 2)
+        self.assertIn(f'(found {observed[:12]})', record['acceptance'])
+
+    def test_playgo_accepts_larger_nonzero_counts(self):
+        for count in (3, 65535):
+            with self.subTest(count=count):
+                self.edit_playgo(0x0A, count)
+                record = prepare26.verify_dump(self.dump)[PLAYGO]
+                self.assertIn(f'chunk count {count}', record['acceptance'])
+                self.assertNotIn('min_package_chunks', record)
+
     def test_playgo_accepts_both_magics_at_inclusive_size_limits(self):
         for magic in (b'plgx', b'plgo'):
             for size in (12, 1024 * 1024):
@@ -137,10 +156,10 @@ class PkgMetadataTest(unittest.TestCase):
                 line = prepare26.verify_dump(self.dump)[PLAYGO]['acceptance']
                 self.assertIn(f'layout differs beyond the runtime-read header ({problem}', line)
 
-    def test_playgo_refuses_bad_magic_changed_count_and_short_header(self):
+    def test_playgo_refuses_bad_magic_zero_count_and_short_header(self):
         for value, problem in (
             (b'junk' + self.playgo[4:], 'magic at 0x00 must be plgx or plgo'),
-            (self.playgo[:10] + b'\x03\0' + self.playgo[12:], 'chunk count at 0x0a: expected 2, found 3'),
+            (self.playgo[:10] + b'\0\0' + self.playgo[12:], 'chunk count at 0x0a: expected at least 1, found 0'),
             (self.playgo[:11], 'truncated PlayGo header (expected at least 12 bytes, found 11)'),
         ):
             with self.subTest(problem=problem, size=len(value)):
@@ -198,10 +217,16 @@ class PkgMetadataTest(unittest.TestCase):
             self.install_variant()
             self.libc.write_bytes(b'fixture PKG libc')
             first = get_inputs()
+            self.edit_playgo(0x0A, 2, size=400)
+            two_chunks = get_inputs()
+            self.edit_playgo(0x0A, 1, size=400)
             (self.dump / PARAM).write_bytes((self.dump / PARAM).read_bytes() + b'\n')
             second = get_inputs()
         self.assertNotIn('dump_metadata', reference)
         self.assertTrue(first['libc_free'])
+        self.assertEqual(first['dump_metadata'][PLAYGO]['min_package_chunks'], 2)
+        self.assertNotIn('min_package_chunks', two_chunks['dump_metadata'][PLAYGO])
+        self.assertNotEqual(install26.fingerprint(first), install26.fingerprint(two_chunks))
         self.assertNotEqual(install26.fingerprint(first), install26.fingerprint(second))
         prepare26.record_metadata_acceptances(self.root, second)
         log = (self.root / 'prepare.log').read_text(encoding='utf-8')

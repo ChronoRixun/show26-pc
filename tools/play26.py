@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 
+from pkg_metadata26 import PLAYGO, PLAYGO_CHUNK_COUNT, PLAYGO_MIN_PACKAGE_CHUNKS_ENV
 from prepare26 import (
     BASE_IMAGES, DEFAULT_RUN, H2H_IMAGES, HOSTS, PACKAGED, ROOT, RUNTIME, SERVER, STAMP, TITLE, VERSION,
     box_score_supported, check_existing, render_1080p_name,
@@ -60,13 +61,15 @@ def join_address(value):
     return str(address)
 
 
-def game_environment(root, *, local, guarded):
+def game_environment(root, *, local, guarded, playgo_min_package_chunks=None):
     env = {
         key: value for key, value in os.environ.items()
         if not key.upper().startswith(('APS5_NET_', 'APS5_LOCAL_NP', 'APS5_SHOW26_', 'LAUNCH_', 'APS5_PAD_'))
-        and key.upper() not in (SDL_MODE_FLAGS | {'APS5_NO_PAD_INPUT', SHADER_SELECTION})
+        and key.upper() not in (SDL_MODE_FLAGS | {'APS5_NO_PAD_INPUT', SHADER_SELECTION, PLAYGO_MIN_PACKAGE_CHUNKS_ENV})
     }
     env.update(APS5_NET_LOOPBACK_ONLY='1', APS5_LOG_TIMESTAMPS='1')
+    if playgo_min_package_chunks == PLAYGO_CHUNK_COUNT:
+        env[PLAYGO_MIN_PACKAGE_CHUNKS_ENV] = str(PLAYGO_CHUNK_COUNT)
     if local:
         env.update(
             APS5_LOCAL_NP='1', APS5_NET_LOOPBACK_HOSTS=','.join(HOSTS),
@@ -611,9 +614,11 @@ def play_selected(root, mode, guarded, seconds, address, dry, render_1080p, unlo
                 # An older prepared runtime: leave its caches alone and skip the switch.
                 print('Custom uniform read-back is not in this runtime; prepare again to get it.', flush=True)
                 os.environ[READBACK_SWITCH] = '0'
+        playgo = setup.get('dump_metadata', {}).get(PLAYGO, {})
         launch_session(root, sides, mode, image, local, guarded, seconds, address,
                        unlock_all_cards=unlock_all_cards, show_box_names=show_box_names,
-                       import_cache=import_cache, art_key=art_key, receipt=receipt)
+                       import_cache=import_cache, art_key=art_key, receipt=receipt,
+                       playgo_min_package_chunks=playgo.get('min_package_chunks'))
 
 
 def readback_supported(folder):
@@ -624,8 +629,9 @@ def readback_supported(folder):
 
 
 def launch_session(root, sides, mode, image, local, guarded, seconds, address, *,
-                   unlock_all_cards=None, show_box_names=False, import_cache=None, art_key=None, receipt=None):
-    env = game_environment(root, local=local, guarded=guarded)
+                   unlock_all_cards=None, show_box_names=False, import_cache=None, art_key=None, receipt=None,
+                   playgo_min_package_chunks=None):
+    env = game_environment(root, local=local, guarded=guarded, playgo_min_package_chunks=playgo_min_package_chunks)
     if mode in ('online', 'offline'):
         chosen = os.environ.get('BB_USER_NAME', '').strip()
         env[LOCAL_NAME_ENV] = validated_player_name(chosen) or 'Player'

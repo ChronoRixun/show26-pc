@@ -19,7 +19,9 @@ if __name__ == '__main__':
     sys.dont_write_bytecode = True
     sys.modules['prepare26'] = sys.modules[__name__]
 
-from pkg_metadata26 import AMPR_INDEX, METADATA_LIMITS, PARAM, UNREAD_METADATA, VALIDATORS
+from pkg_metadata26 import (
+    AMPR_INDEX, METADATA_LIMITS, PARAM, PLAYGO, PLAYGO_CHUNK_COUNT, UNREAD_METADATA, VALIDATORS, playgo_chunk_count,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGED = (ROOT / 'show26-package.json').is_file()
@@ -224,6 +226,8 @@ def verify_dump(dump, *, libc_free=False):
                 'sha256': observed,
                 'acceptance': f'accepted: {name} {acceptance} (found {observed[:12]})',
             }
+            if name == PLAYGO and playgo_chunk_count(data) < PLAYGO_CHUNK_COUNT:
+                accepted[name]['min_package_chunks'] = PLAYGO_CHUNK_COUNT
 
     known = {name.casefold() for name in DUMP_SHA256}
     frontend = (path for path in (dump / 'FRONTEND').iterdir()

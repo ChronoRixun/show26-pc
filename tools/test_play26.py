@@ -335,6 +335,30 @@ class ServerStartupTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'local server did not start'):
             self.start_slow_server(lines=10 ** 6, step=5)
 
+class PlayGoEnvironmentTest(unittest.TestCase):
+    def test_only_the_prepared_playgo_setting_reaches_the_game(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        variable = 'APS5_PLAYGO_MIN_PACKAGE_CHUNKS'
+        game = Mock(**{'poll.return_value': 0})
+        for metadata, expected in (
+            ({}, None),
+            ({'sce_sys/playgo-chunk.dat': {'acceptance': 'layout differs'}}, None),
+            ({'sce_sys/playgo-chunk.dat': {'min_package_chunks': 2}}, '2'),
+        ):
+            with (
+                self.subTest(metadata=metadata),
+                patch.dict(os.environ, {variable: '1000'}),
+                patch.object(play26, 'read_setup', return_value={'dump_metadata': metadata}),
+                patch.object(play26, 'check_lane'),
+                patch.object(play26, 'lock_lane', return_value=nullcontext()),
+                patch.object(play26, 'bind_play_lifetime'),
+                patch.object(play26, 'readback_requested', return_value=False),
+                patch.object(play26, 'start_game', return_value=game) as start,
+            ):
+                play26.play_selected(root, 'offline', False, None, None, False, False, None, None, None, None)
+                self.assertEqual(start.call_args.args[4].get(variable), expected)
+
+
 class PlayerNameTest(unittest.TestCase):
     def session_environment(self, mode, value):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
