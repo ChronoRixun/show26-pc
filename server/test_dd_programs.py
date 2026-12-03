@@ -1,14 +1,45 @@
 import unittest
 from copy import deepcopy
+from collections import Counter
+from dataclasses import replace
 
 import dd_programs as programs
+
+
+def assert_tier_pays_once(test, dd, program, stop):
+    threshold, rewards = program.levels[stop - 1]
+    task = programs.mission('settlement', 'Settlement', 1, threshold, 'Test', 'hits')
+    test_program = replace(program, tasks=(task,))
+    state = {'dd_programs': {str(program.id): {'tiers': [p for p, _ in program.levels[:stop - 1]]}}}
+    test.assertTrue(programs.credit(dd, state, test_program, 'verified-1', {task.key: 1}))
+    test.assertEqual(programs.saved_program(state, test_program)['tiers'][-1], threshold)
+    for reward, count in Counter(rewards).items():
+        if reward.kind == 'pack':
+            actual = sum(pack['product'] == reward.value and pack['no_sell'] == reward.no_sell
+                         for pack in state.get('packs', {}).values())
+            test.assertEqual(actual, count)
+        elif reward.kind in ('item', 'card'):
+            item = programs.resolve(dd, reward.value) if reward.kind == 'card' else reward.value
+            test.assertEqual(state['owned_items'][str(item)], count)
+            test.assertEqual(state.get('no_sell_items', {}).get(str(item), 0), count if reward.no_sell else 0)
+        elif reward.kind == 'xp':
+            test.assertEqual(state['progression']['xp'], reward.value * count)
+        elif reward.kind == 'stubs':
+            test.assertEqual(state['program_stubs'], reward.value * count)
+    snapshot = deepcopy(state)
+    test.assertFalse(programs.credit(dd, state, test_program, 'verified-1', {task.key: 1}))
+    programs.credit(dd, state, test_program, 'verified-2', {task.key: 1})
+    test.assertEqual({key: value for key, value in state.items() if key != 'dd_programs'},
+                     {key: value for key, value in snapshot.items() if key != 'dd_programs'})
 
 
 class ProgramContentTest(unittest.TestCase):
     def test_recorded_track_sizes_and_rotations(self):
         expected = {'wbc': (20, 100), 'finest2': (12, 100), 'topps': (8, 40),
                     'retro': (5, 50), 'spooky': (20, 100), 'captains': (5, 25),
-                    'moonshot': (20, 200), 'multiplayer': (71, 350000)}
+                    'moonshot': (20, 200), 'multiplayer': (71, 350000),
+                    'wbc99': (10, 100), 'all-time': (16, 160), 'field-of-dreams': (11, 100),
+                    'pack-palooza': (7, 70), 'all-star-game': (10, 100), 'home-run-derby': (6, 50)}
         self.assertEqual({p.key: (len(p.levels), p.levels[-1][0])
                           for p in programs.PROGRAMS.values()}, expected)
         self.assertEqual(len(programs.PACK_RULES[programs.WS_REWIND].rounds[0][1]), 18)
@@ -53,6 +84,7 @@ from pathlib import Path
 import dd_affinity as affinity
 import dd_economy as economy
 import olserver as ol
+from card_art_runtime import ArtBundle
 from dd import TEAM_ID, DiamondDynasty, load_catalogue, load_clubs, load_players
 from test_game_report import fixture
 
@@ -80,12 +112,18 @@ class ProgramProtocolTest(unittest.TestCase):
     def test_program_tabs_and_recorded_rewards(self):
         view = self.call('program.list', program_group_id=10002)
         names = [row.get('name') for row in view.findall('programs/program')]
-        self.assertEqual(len(names), 8)
+        self.assertEqual(names, [
+            'Forever Moonshot Event', 'Captain Blizzard Drop 1', '99 OVR World Baseball Classic',
+            'All-Time Teams', '2026 Finest 2', 'Spooky', 'Retro World Series',
+            '2026 Topps Update Series Baseball - Black Gold', 'MLB at Field of Dreams',
+            '2026 MLB All-Star Game', '2026 Home Run Derby', 'Pack Palooza',
+            'World Baseball Classic Pool D', 'Starter',
+        ])
         self.assertEqual(names[0], 'Forever Moonshot Event')
         self.assertEqual(names[-1], 'Starter')
         affinity_rows = self.call('program.list', program_group_id=10015, team_id=4)
         self.assertEqual([row.get('name') for row in affinity_rows.findall('programs/program')],
-                         ['Toronto Blue Jays', 'Blue Jays #1 Fan'])
+                         ['Toronto Blue Jays', 'Toronto Blue Jays #1 Fan'])
         for tab in (programs.PLAYER, programs.SPOTLIGHT, programs.LEGACY):
             rows = self.call('program.list_filtered', program_group_id=tab).findall('programs/program')
             self.assertFalse(rows)
@@ -100,7 +138,328 @@ class ProgramProtocolTest(unittest.TestCase):
         self.assertEqual([row.get('name') for row in options[:2]], ['Byron Buxton', 'Bryce Harper'])
         self.assertEqual(view.find('.//goal/where_to_play/mode').get('name'), '1 vs 1 Ranked')
         retro = self.call('program.view', program_id=programs.RETRO).find('program')
-        self.assertEqual(retro.find('rewards/reward/extras/extra').get('type_index'), '2')
+        self.assertEqual(retro.find('rewards/reward/extras/extra').get('type_index'), '1')
+
+    def test_six_tracks_pay_every_stop_once(self):
+        expected = {'wbc99': 10, 'all-time': 16, 'field-of-dreams': 11,
+                    'pack-palooza': 7, 'all-star-game': 10, 'home-run-derby': 6}
+        tracks = {entry.key: entry for entry in programs.PROGRAMS.values()}
+        for key, count in expected.items():
+            with self.subTest(program=key):
+                program = tracks.get(key)
+                self.assertIsNotNone(program)
+                for stop in range(1, count + 1):
+                    with self.subTest(stop=stop):
+                        assert_tier_pays_once(self, self.dd, program, stop)
+
+    def test_recorded_program_reward_labels_and_currencies(self):
+        # Dec 2 recordings X, Y, Z, AA, AB, AC and V/W. The Affinity
+        # templates share the recorded XP slot, and Fan has no currency.
+        xp_stops = {
+            programs.WBC99: {1: 1000, 2: 1000, 4: 1000, 5: 1000, 7: 1000, 8: 1000, 10: 2026},
+            programs.ALL_TIME: dict.fromkeys((3, 6, 9, 12, 14), 10000),
+            programs.FIELD_DREAMS: dict.fromkeys((2, 4, 6, 8, 10, 11), 1000),
+            programs.PACK_PALOOZA: {7: 5000},
+            programs.ALL_STAR_GAME: {**dict.fromkeys((2, 4, 6, 8, 9), 1000), 5: 5000},
+            programs.HOME_RUN_DERBY: {3: 5000, 5: 5000},
+        }
+        tracks = [programs.PROGRAMS[identifier] for identifier in xp_stops] + list(affinity.PROGRAMS)
+        for track in tracks:
+            view = self.call('program.view', program_id=track.id)
+            tiers = view.findall('program/rewards/reward')
+            self.assertEqual(len(tiers), len(track.levels))
+            expected_xp = xp_stops.get(track.id, {11: 4500} if track.key.startswith('affinity-') else {})
+            for stop, (tier, (_, rewards)) in enumerate(zip(tiers, track.levels, strict=True), 1):
+                with self.subTest(program=track.name, stop=stop):
+                    payout = [(extra.get('label'), extra.get('type_index'), int(extra.get('amount')))
+                              for extra in tier.findall('extras/extra') if int(extra.get('amount'))]
+                    expected = [('XP', '1', expected_xp[stop])] if stop in expected_xp else []
+                    if track.key.startswith('affinity-') and stop == 18:
+                        expected = [('Stubs', '0', 500 if track.club == affinity.BLUE_JAYS else 1500)]
+                    self.assertEqual(payout, expected)
+                    if len(rewards) == 1 and rewards[0].kind in ('xp', 'stubs'):
+                        self.assertEqual((tier.get('display_index'), tier.get('label_index')), ('2', '2'))
+                        item = tier.find('item')
+                        self.assertIsNotNone(item)
+                        self.assertEqual(item.get('name'), expected[0][0])
+                    if rewards[0].kind == 'card':
+                        self.assertEqual((tier.get('label_index'), tier.get('type_id')), ('1', '0'))
+                    for face in tier.iter():
+                        if 'item_mlb_player_id' in face.attrib:
+                            self.assertEqual(face.get('type_id'), '0')
+                            self.assertIsNotNone(face.get('team_id'))
+                            if face.get('team_id') == '0':
+                                self.assertEqual(face.get('team_short_name'), 'BAL')
+
+    def test_wbc99_reward_faces_and_card_details(self):
+        view = self.call('program.view', program_id=programs.WBC99)
+        expected = (
+            (1, 'Ondrej Satoria', 'SP'), (2, 'Raidel Martínez', 'CP'), (4, 'Johan Camargo', '1B'),
+            (5, 'Vance Worley', 'SP'), (7, 'Kensuke Kondoh', 'RF'), (8, 'Eddie Rosario', 'LF'),
+            (10, 'Teruaki Sato', '3B'),
+        )
+        for stop, name, position in expected:
+            with self.subTest(player=name):
+                face = view.find(f".//reward[@level='{stop}']/item")
+                detail = self.call('inventory.view_item', item_id=face.get('id')).find('player')
+                for row in (face, detail):
+                    self.assertIsNotNone(row)
+                    self.assertEqual((row.get('name'), row.get('rank'), row.get('display_position'),
+                                      row.get('series_id')), (name, '99', position, '10028'))
+                    self.assertNotEqual(row.get('team_id'), '0')
+
+    def test_packaged_program_and_quest_rewards_use_mounted_player_art(self):
+        source = ol.ROSTER_SOURCE
+        empty = self.path.parent
+        players = load_players(source)
+        self.dd = DiamondDynasty(empty / 'packaged.json', load_catalogue(source, players=players, records=[]))
+        art = ArtBundle.load(empty, app0=source.parents[1], coverage=empty / 'unused.csv',
+                             active=set(), roster=self.dd.local_cards.values())
+        self.dd.bind_reward_metadata([], load_players(source, include_non_mlb=True).values(),
+                                     art.roster_bindings, art.display_bindings, mounted_art=art.mounted_rewards)
+        self.call('arena_team.create', name='Local')
+
+        faces = []
+        for program in (programs.WBC99, programs.ALL_TIME, programs.FIELD_DREAMS, programs.ALL_STAR_GAME):
+            view = self.call('program.view', program_id=program)
+            faces.extend(face for face in view.findall('program/rewards/reward/item') if face.get('type_id') == '0')
+        quest = self.call('coachs_run.view_challenges')
+        for tags in ('base_card', 'rare_card'):
+            faces.extend(row.find('item') for row in quest.findall(f'challenges/challenge/rewards/{tags}')
+                         if row.get('type_id') == '0')
+        self.assertEqual(len(faces), 42)
+        for face in faces:
+            with self.subTest(player=face.get('name')):
+                self.assertNotIn(face.get('actionshot_handle'), ('ACTIONGENERIC', None, ''))
+                self.assertTrue(face.get('display_position'))
+                self.assertTrue(face.get('first_name') and face.get('last_name'))
+                if face.get('team_id') == '0':
+                    self.assertEqual(face.get('team_short_name'), 'BAL')
+
+    def test_wbc_credits_accepted_game_before_view(self):
+        state = self.dd.state
+        programs.record_game(self.dd, state, {
+            'uuid': 'earlier-game', 'totals': {'home': {'hits': 18, 'runs': 1}, 'away': {'runs': 0}},
+            'progress_stats': {'home': {'pitching_outs': 30}, 'away': {'batter_strikeouts': 24}},
+        }, 'home', 'Play vs CPU')
+        program = next(p for p in programs.PROGRAMS.values() if p.key == 'wbc99')
+        view = self.call('program.view', program_id=program.id)
+        for name, progress in (('26 Hits w/ any players', '18'), ('26 IP w/ any players', '10'),
+                               ('26 Ks w/ any players', '24')):
+            self.assertEqual(view.find(f".//goal[@name='{name}']").get('progress_current'), progress)
+
+    def test_old_save_backfills_verified_totals_once(self):
+        state = deepcopy(self.dd.state)
+        state['progression'] = dict(xp=500, stats=dict(hits=26, pitching_outs=30, strikeouts=24))
+        self.dd.save(state)
+        before = self.path.read_bytes()
+        self.restart()
+        self.assertEqual(self.path.read_bytes(), before)
+        wbc = self.call('program.view', program_id=programs.WBC99).find('program')
+        self.assertEqual(wbc.get('tickets_earned'), '10')
+        self.assertEqual(wbc.find(".//goal[@name='26 IP w/ any players']").get('progress_current'), '10')
+        self.assertEqual(self.dd.state['progression']['xp'], 1500)
+        original = self.path.read_bytes()
+        self.restart()
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_new_pack_claims_and_replays_consume_each_instance_once(self):
+        products = {
+            'Premier': 13, 'Ultra or Finest': 14, 'Any Headliners': 33,
+            'Weekend Classic Leaderboard Rewind': 4, 'Legend': 3, 'World Baseball Classic Players': 8,
+            "St. Patrick's Day": 7, 'Chocolate Bunny': 6, 'Chocolate Eggs': 6, 'Pack Palooza Choice Pack': 33,
+            'April Spotlight Pack': 18, 'All-Star Game / Home Run Derby / Draft 26': 11,
+            'Home Run Derby 2026': 8, 'Deluxe All-Star Game Pack': 15,
+        }
+        definitions = {row.name: identifier for identifier, row in economy.PACKS.items() if row.name in products}
+        self.assertEqual(set(definitions), set(products))
+        for name, options in products.items():
+            with self.subTest(product=name):
+                product = definitions[name]
+                state = deepcopy(self.dd.state)
+                identifier = economy.give_packs(state, product)
+                self.dd.save(state)
+                rule = programs.PACK_RULES[product]
+                if rule.rounds:
+                    offer = self.call('inventory.draft_pack_open', item_draft_pack_id=identifier)
+                    offered = offer.findall('draft/picks_current/item')
+                    self.assertEqual(len(offered), options)
+                    arguments = dict(item_draft_pack_id=identifier, current_round=0, item_pick_ids=offered[0].get('id'))
+                    route = 'inventory.draft_pack_submit_picks'
+                    result = self.call(route, **arguments)
+                    self.assertEqual(len(result.findall('draft/picks_previous/item')), 1)
+                else:
+                    self.assertEqual(len(rule.draws), options)
+                    arguments = dict(item_id=identifier)
+                    route = 'inventory.open_pack'
+                    result = self.call(route, **arguments)
+                    self.assertEqual(len(result.findall('items/item')), 1)
+                self.assertNotIn(identifier, self.dd.state['packs'])
+                target = self.path.read_bytes()
+                self.restart()
+                self.call(route, **arguments)
+                self.assertEqual(self.path.read_bytes(), target)
+
+    def test_field_map_and_derby_are_native_selections(self):
+        from dd_programs_015 import DERBY_RAID, FIELD_MAP
+        field = self.call('arena_quests.view_challenges', challenge_id=FIELD_MAP)
+        challenge = field.find(f".//challenge[@id='{FIELD_MAP}']")
+        self.assertIsNotNone(challenge)
+        self.assertEqual([int(row.get('progress_max')) for row in challenge.findall('goals/goal')],
+                         [75, 70, 2, 4, 6, 8, 10, 13, 186])
+        self.call('arena_quests.update_active', challenge_id=FIELD_MAP)
+        board = self.call('arena_quests.view').find('quests/quest')
+        self.assertEqual((board.get('cap_tally'), board.get('fan_tally')), ('1', '20'))
+        words = list(map(int, board.get('bits').split(',')))
+        self.assertEqual(sum(bool(word & (1 << 21)) for word in words), 186)
+        self.assertEqual(sum(bool(word & (1 << 20)) for word in words), 13)
+        derby = self.call('raids.enter', raid_id=DERBY_RAID).find(f".//Raid[@Id='{DERBY_RAID}']")
+        self.assertIsNotNone(derby)
+        self.assertEqual(derby.get('EntryPrice'), '100')
+        self.assertEqual([row.get('type') for row in derby.findall('Node')], ['3', '4'])
+        self.assertEqual([row.get('stubs') for row in derby.findall('Node/Rewards')], ['100', '200'])
+        self.assertIn('Ramone Russell', derby.get('Description'))
+
+    def test_all_time_moment_uses_a_three_inning_squad_game(self):
+        view = self.call('program.view', program_id=programs.ALL_TIME)
+        goal = view.find(".//goal[@name='All-Time Orioles']")
+        self.assertEqual(goal.get('difficulty'), 'Veteran')
+        self.assertEqual(goal.get('is_available'), '1')
+        mission_id = goal.get('moment_id')
+        mission = self.call('singles_mission.view_missions_by_ids', moment_ids=mission_id).find('.//SinglesMission')
+        options = json.loads(mission.get('PerGameOptions'))['OptionsList'][0]
+        self.assertEqual(options['GameplaySetupData']['NumInnings'], 3)
+        user_id = options['UsersTeamData']['TeamId']
+        self.assertEqual(len(self.call('singles_mission.view_teams', team_ids=user_id).findall('.//arena_player')), 26)
+
+    def test_field_native_empty_attack_and_connected_layout(self):
+        from dd_conquest_field import START, TILES, adjacent
+        from dd_programs_015 import FIELD_MAP
+        reached, frontier = {START}, [START]
+        while frontier:
+            current = frontier.pop()
+            for tile in set(TILES) - reached:
+                if adjacent(current, tile):
+                    reached.add(tile)
+                    frontier.append(tile)
+        self.assertEqual(reached, set(TILES))
+        self.call('arena_quests.update_active', challenge_id=FIELD_MAP)
+        args = dict(hex_id_from=START, hex_id_to=START + 1)
+        self.call('arena_quests.attack_empty', **args)
+        board = self.call('arena_quests.view').find('quests/quest')
+        self.assertEqual((board.get('cap_tally'), board.get('fan_tally')), ('2', '20'))
+        original = self.path.read_bytes()
+        self.restart()
+        self.call('arena_quests.attack_empty', **args)
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_field_map_pays_nine_goals_and_program_once(self):
+        from dd_conquest_field import CLUBS, GOALS, MINE, STRONGHOLDS, TILES, save
+        self.assertEqual(len(set(CLUBS)), 12)
+        self.assertEqual(set(STRONGHOLDS) - set(TILES), set())
+        from dd_conquest_field import fresh
+        run = fresh()
+        for tile in run['cells']:
+            run['cells'][tile] = [MINE, 1]
+        save(self.dd, run)
+        self.assertEqual(run['goals'], list(range(9)))
+        self.assertEqual(sum(len(entries) for _, _, _, entries in GOALS), 18)
+        self.assertEqual(programs.saved_program(self.dd.state, programs.PROGRAMS[programs.FIELD_DREAMS])['points'], 100)
+        self.assertEqual(self.dd.state['progression']['xp'], 11000)
+        original = self.path.read_bytes()
+        self.restart()
+        save(self.dd, deepcopy(self.dd.state['conquest_field']))
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_derby_entry_and_both_bosses_settle_once(self):
+        from dd import LOCAL_ACCOUNT_ID
+        from dd_programs_015 import DERBY_RAID
+        initial = economy.wallet(self.dd.state)
+        team = self.call('raids.create_team', raid_id=DERBY_RAID).findtext('TeamId')
+        self.call('raids.pay_entry_fees', team_id=team, raid_id=DERBY_RAID)
+        self.call('raids.pay_entry_fees', team_id=team, raid_id=DERBY_RAID)
+        self.assertEqual(economy.wallet(self.dd.state), initial - 100)
+        preview = self.call('raids.get_picks', raid_team_id=team)
+        pick = preview.find('arena_cards/arena_card').get('item_id')
+        self.call('raids.pick_card', raid_team_id=team, item_mlb_player_id=pick)
+        with self.assertRaisesRegex(ValueError, 'next drafted'):
+            self.call('raids.start_node', team_id=team, node_index=1)
+        for index, expected_balance in ((0, initial), (1, initial + 200)):
+            self.call('raids.start_node', team_id=team, node_index=index)
+            if index == 1:
+                cpu = self.call('arena_team.view_by_team', team_id=2)
+                self.assertEqual(cpu.find(".//arena_player[@name='Ramone Russell']").get('pitching_position'), '0')
+            args = dict(raid_id=DERBY_RAID, team_id=team, player_id=LOCAL_ACCOUNT_ID, node_index=index, raid_success=True)
+            self.call('raids.update_progress', **args)
+            self.assertEqual(economy.wallet(self.dd.state), expected_balance)
+            original = self.path.read_bytes()
+            self.restart()
+            self.call('raids.update_progress', **args)
+            self.assertEqual(self.path.read_bytes(), original)
+        program = programs.saved_program(self.dd.state, programs.PROGRAMS[programs.HOME_RUN_DERBY])
+        self.assertEqual((program['points'], program['tiers']), (10, [5, 10]))
+
+    def test_all_star_collection_binds_one_edition_and_pays_once(self):
+        from dd_exchanges import COLLECTIONS, collection_members
+        definition = COLLECTIONS[27456]
+        identifier, = collection_members(self.dd, definition)
+        state = deepcopy(self.dd.state)
+        economy.give_item(state, identifier)
+        self.dd.save(state)
+        args = dict(collection_id=definition.id, item_ids=str(identifier))
+        self.call('collection.advance', **args)
+        program = programs.saved_program(self.dd.state, programs.PROGRAMS[programs.ALL_STAR_GAME])
+        self.assertEqual((program['points'], program['tiers']), (10, [10]))
+        original = self.path.read_bytes()
+        self.restart()
+        self.call('collection.advance', **args)
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_quick_check_rewards_and_affordances(self):
+        for identifier, stop, name, series, rank, club, no_sell in (
+                (programs.FINEST2, 1, 'Shane Baz', '2026 Finest', 99, 'BAL', True),
+                (programs.FINEST2, 2, 'Trevor Megill', '2026 Finest', 99, 'MIL', True),
+                (programs.SPOOKY, 20, 'Jorge Polanco', 'Spooky', 99, 'MIN', True),
+                (programs.FOREVER, 12, 'Craig Kimbrel', 'All-Star', 90, 'CHC', False),
+                (programs.FOREVER, 23, 'Bryce Harper', '2nd Half Heroes', 94, 'PHI', False),
+                (programs.FOREVER, 30, 'Nolan Ryan', 'Standout', 96, 'TEX', False)):
+            with self.subTest(program=identifier, stop=stop):
+                view = self.call('program.view', program_id=identifier)
+                tier = view.find(f".//reward[@level='{stop}']")
+                face = tier.find('item')
+                card = self.dd.cards[int(face.get('id'))]
+                self.assertEqual((card.imported['name'], card.imported['series'], card.rank,
+                                  card.imported['team_short_name']), (name, series, rank, club))
+                self.assertEqual((tier.get('no_sell'), face.get('no_sell')), ('1' if no_sell else '-1',) * 2)
+                assert_tier_pays_once(self, self.dd, programs.PROGRAMS[identifier], stop)
+        finest = self.call('program.view', program_id=programs.FINEST2)
+        choice = finest.find(".//reward[@level='11']/item")
+        self.assertEqual([self.dd.cards[int(face.get('id'))].imported['name']
+                          for face in choice.findall('item_exclusives/item_exclusive')],
+                         ['Andy Pages', 'Cristopher Sánchez', 'Mason Miller', 'Cade Smith',
+                          'Michael Wacha', 'Max Fried', 'Jacob Latz', 'Dillon Dingler'])
+        assert_tier_pays_once(self, self.dd, programs.PROGRAMS[programs.FINEST2], 11)
+        wbc = self.call('program.view', program_id=programs.WBC)
+        for stop in (17, 19):
+            self.assertEqual(wbc.find(f".//reward[@level='{stop}']/item").get('quantity'), '2')
+            assert_tier_pays_once(self, self.dd, programs.PROGRAMS[programs.WBC], stop)
+        forever = self.call('program.view', program_id=programs.FOREVER)
+        for stop in programs.FOREVER_CARDS:
+            self.assertEqual(forever.find(f".//reward[@level='{stop}']/item").get('no_sell'), '-1')
+            assert_tier_pays_once(self, self.dd, programs.PROGRAMS[programs.FOREVER], stop)
+        for stop in (24, 31):
+            self.assertEqual(forever.find(f".//reward[@level='{stop}']/item").get('no_sell'), '1')
+            assert_tier_pays_once(self, self.dd, programs.PROGRAMS[programs.FOREVER], stop)
+
+    def test_december_cards_keep_their_clubs_as_standins(self):
+        finest = programs.PACK_RULES[programs.FINEST_PACKS[1]].rounds[0][1]
+        forever = tuple(programs.FOREVER_TRACK[stop - 1][1][0] for stop in (12, 23, 30))
+        spooky = programs.SPOOKY_TRACK[19][1][0]
+        for reward, club in zip((*programs.FINEST_CARDS[:2], *finest, *forever, spooky),
+                                ('BAL', 'MIL', 'LAD', 'PHI', 'SD', 'CLE', 'KC', 'NYY', 'TEX', 'DET',
+                                 'CHC', 'PHI', 'TEX', 'MIN'), strict=True):
+            with self.subTest(card=reward.value.name):
+                self.assertEqual(economy.item_fields(self.dd, reward.value.standin)['team_short_name'], club)
 
     def test_nested_deluxe_and_multiround_choice_replay(self):
         state = deepcopy(self.dd.state)

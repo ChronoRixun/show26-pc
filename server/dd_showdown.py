@@ -4,6 +4,10 @@ import json
 import uuid
 from copy import deepcopy
 
+from dd_showdown_derby import DERBY_RAID
+import dd_showdown_derby as derby
+import dd_showdown_local as local
+
 from dd_moments import OPPONENT, criteria, options
 
 
@@ -45,6 +49,13 @@ def scoped(route, params, run):
                 or active and 'situation_ids' not in params)
     return route == 'singles_mission.view_teams' and (
         'raid_team_id' in params or bool(run and run['pending']))
+
+
+def handles(route, params, state, run):
+    return (derby.scope(route, params, state) or scoped(route, params, run)
+            or local.select_raid(state, route, params) is not None
+            or (route == 'singles_mission.view_missions_by_ids'
+                and bool(requested_missions(params) & local.BY_MOMENT.keys())))
 
 
 def progress(node, parent, run, account_id):
@@ -95,7 +106,8 @@ def definition(node, response, team_id, requested):
 
 
 def save(dd, state, earned=0):
-    dd.save(dict(dd.state, showdown=state, solo_stubs=dd.state.get('solo_stubs', 0) + earned))
+    dd.save(dict(dd.state, showdown=state, showdown_active=RAID_ID,
+                 solo_stubs=dd.state.get('solo_stubs', 0) + earned))
 
 
 def create(dd):
@@ -115,6 +127,19 @@ def create(dd):
         raise ValueError('The local roster lacks four draft starters.')
     return dict(id=str(uuid.uuid4()), squad=squad, offers=offers, paid=False,
                 pick=None, pending=False, result=None)
+
+
+def draft_offers(dd, node, response, offers):
+    node(response, 'draft_state', round=1, max_round=1, is_first_draft=int(bool(offers)))
+    rows = node(response, 'arena_cards', count=len(offers), total=len(offers))
+    rewards = node(response, 'rewards')
+    cards = cards_for(dd)
+    for item in offers:
+        card = cards[item]
+        face = dict(card.fields(), new_position=0, pick0=0, pick1=0, captained=0,
+                    marketplace_best_buy=0, quick_sell_value=0, **card.lineup_text(0))
+        node(rows, 'arena_card', **face)
+        node(rewards, 'card', **face)
 
 
 def settle(dd, state, run, params, report, account_id):
@@ -147,6 +172,25 @@ def settle(dd, state, run, params, report, account_id):
 
 
 def reply(dd, response, route, params, node, team_id, account_id, report=None):
+    if route == 'singles_mission.view_missions_by_ids':
+        requested = requested_missions(params)
+        if requested & local.BY_MOMENT.keys():
+            if requested & {str(MOMENT_ID), str(FINAL_PANEL_ID)}:
+                definition(node, response, team_id, requested)
+            if requested & set(map(str, derby.MOMENTS)):
+                derby.definition(node, response, team_id, params)
+            sections = response.findall('SinglesMissionSet')
+            parent = sections[0] if sections else node(response, 'SinglesMissionSet')
+            for extra in sections[1:]:
+                parent.extend(extra)
+                response.remove(extra)
+            local.definitions(node, parent, team_id, requested)
+            return True
+    local_raid = local.select_raid(dd.state, route, params)
+    if local_raid is not None:
+        return local.reply(dd, response, route, params, node, account_id, report, local_raid)
+    if route != 'raids.enter' and derby.scope(route, params, dd.state):
+        return derby.reply(dd, response, route, params, node, team_id, account_id, report)
     state = deepcopy(dd.state.get('showdown', {}))
     run = state.get('run')
     if route == 'singles_mission.view_missions_by_ids':
@@ -165,6 +209,9 @@ def reply(dd, response, route, params, node, team_id, account_id, report=None):
         return True
     if route == 'raids.enter':
         contents(node, response, run, account_id)
+        derby.cover(node, response, dd.state.get('showdown_derby', {}), account_id,
+                    first=str(params.get('raid_id')) == str(DERBY_RAID))
+        local.covers(dd, node, response, dd.state, account_id, dd.showdown_cover_names)
     elif route == 'raids.create_team':
         if int(params.get('raid_id', -1)) != RAID_ID:
             raise ValueError('Unknown local Showdown.')
@@ -200,16 +247,7 @@ def reply(dd, response, route, params, node, team_id, account_id, report=None):
             node(response, 'StateId').text = '1'
         elif route == 'raids.get_picks':
             offers = run['offers'] if run['paid'] and not ready(run) else ()
-            node(response, 'draft_state', round=1, max_round=1, is_first_draft=int(bool(offers)))
-            rows = node(response, 'arena_cards', count=len(offers), total=len(offers))
-            rewards = node(response, 'rewards')
-            cards = cards_for(dd)
-            for item in offers:
-                card = cards[item]
-                face = dict(card.fields(), new_position=0, pick0=0, pick1=0, captained=0,
-                            marketplace_best_buy=0, quick_sell_value=0, **card.lineup_text(0))
-                node(rows, 'arena_card', **face)
-                node(rewards, 'card', **face)
+            draft_offers(dd, node, response, offers)
         elif route == 'raids.pick_card':
             item = int(params.get('item_mlb_player_id', 0))
             accepted = run['paid'] and item in run['offers'] and run['pick'] in (None, item)

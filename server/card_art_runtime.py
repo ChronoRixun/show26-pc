@@ -25,6 +25,14 @@ COVERAGE = ART_ROOT / 'disc-coverage.csv'
 WEBP_PATH = re.compile(r'CROSS/LIVE/AS_([A-Za-z0-9_]+)_([0-9]+)\.WEBP')
 TEX_PATH = re.compile(r'PS5/UI/ART/ACTIONSHOTS/([A-Za-z0-9_]+)\.TEX')
 TEX_DIRECTORY = 'PS5/UI/ART/ACTIONSHOTS'
+REWARD_ART_PREFIXES = {
+    '2026 All-Star': 'AS26', '2026 Home Run Derby': 'HRD', 'All-Star': 'AS', 'Awards': 'AW', 'Breakout': 'B',
+    'Cityscapes': 'CITY', 'Field of Dreams': 'FOD', 'Jolt': 'JOLT',
+    'Milestone': 'MS', 'Mural': 'MURL', 'Spotlight': 'SPOT',
+    'Summer': 'SUMR', 'Vintage': 'VINT', 'World Baseball Classic': 'WBC',
+}
+REWARD_ART_STEM_ALIASES = {'AARON_HANK': 'AARON_HANKL', 'GRICH_BOBBY': 'GRICH_BOBBYL'}
+REWARD_ART_CLUB_ALIASES = {'OAK': 'ATH', 'WAS': 'WSH', 'ARI': 'AZ'}
 
 # Reviewed LE90 aliases. The second Heyward roster row is his 2010 edition.
 LIVE_TEX_ALIASES = {
@@ -80,16 +88,21 @@ def texture_hash(name):
     return value | 0x80000000
 
 
-def package_card(root, uuid, webp, *, live_portrait=False):
-    binding = web_binding(uuid, live_portrait=live_portrait)
+def texture_archive(name, webp):
     if not is_webp(webp):
-        raise ValueError(f'invalid WebP for card {uuid}')
+        raise ValueError(f'invalid WebP for {name}')
     memory = io.BytesIO()
     with ZipFile(memory, 'w', ZIP_STORED, allowZip64=False) as archive:
-        archive.writestr(ZipInfo(binding.name + '.webp'), webp)
+        archive.writestr(ZipInfo(name + '.webp'), webp)
     data = memory.getvalue()
     if len(data) > MAX_ZIP:
-        raise ValueError(f'texture ZIP exceeds {MAX_ZIP} bytes for card {uuid}')
+        raise ValueError(f'texture ZIP exceeds {MAX_ZIP} bytes for {name}')
+    return data
+
+
+def package_card(root, uuid, webp, *, live_portrait=False):
+    binding = web_binding(uuid, live_portrait=live_portrait)
+    data = texture_archive(binding.name, webp)
     root.mkdir(parents=True, exist_ok=True)
     suffix = '-live' if live_portrait else ''
     write_atomic(root / f'{uuid}{suffix}.zip', data)
@@ -133,6 +146,57 @@ class MountedPortraits:
         return self.checked[stem]
 
 
+class MountedRewardArt:
+    """Find same-player artwork in the mounted assets without the optional catalogue."""
+
+    def __init__(self, portraits, webps):
+        self.portraits = portraits
+        self.faces = defaultdict(list)
+        self.checked = {}
+        for file in webps:
+            if match := WEBP_PATH.fullmatch(f'CROSS/LIVE/{file.name}'):
+                handle, identifier = match.groups()
+                self.add(file, Binding(handle, int(identifier), 4))
+        for file in portraits.folder.glob('*.TEX'):
+            self.add(file, Binding(file.stem, None, 0))
+
+    def add(self, file, binding):
+        parts = binding.handle.upper().rsplit('_', 2)
+        if len(parts) > 1:
+            self.faces['_'.join(parts[-2:])].append((file, binding))
+
+    def binding(self, name, series, club):
+        key = name, series, club
+        if key not in self.checked:
+            first, _, last = name.partition(' ')
+            stem = re.sub(r'[^A-Z0-9_]', '', unicodedata.normalize('NFKD', f'{last}_{first}'.upper()))
+            prefix = REWARD_ART_PREFIXES.get(series, '')
+            club_tokens = {club, REWARD_ART_CLUB_ALIASES.get(club, club)}
+
+            def order(entry):
+                binding = entry[1]
+                tokens = binding.handle.upper().split('_')[:-2]
+                return (not prefix or prefix not in tokens[:1], club_tokens.isdisjoint(tokens),
+                        len(tokens) != 0, binding.id is None, binding.handle, binding.id or 0)
+
+            self.checked[key] = None
+            options = self.faces[stem] + self.faces.get(REWARD_ART_STEM_ALIASES.get(stem), [])
+            for file, binding in sorted(options, key=order):
+                if binding.id is None:
+                    if self.portraits.binding(binding.handle) is None:
+                        continue
+                else:
+                    try:
+                        with file.open('rb') as stream:
+                            if not 0 < binding.id <= 0x7fffffff or not is_webp(stream.read(MAX_ZIP + 1)):
+                                continue
+                    except OSError:
+                        continue
+                self.checked[key] = binding
+                break
+        return self.checked[key]
+
+
 def fallback_uuids(path=COVERAGE, *, app0=None):
     rows = read_coverage(path)
     native = native_bindings(app0, rows, None, MountedPortraits(app0)) if app0 is not None else None
@@ -148,11 +212,12 @@ def fallback_uuids(path=COVERAGE, *, app0=None):
     return selected
 
 
-def native_bindings(app0, rows, active, portraits):
+def native_bindings(app0, rows, active, portraits, *, require_roster=True):
     bindings = {}
     for row in rows:
         uuid = row.get('uuid') or ''
-        if not row.get('roster_player_id') or not UUID.fullmatch(uuid) or (active is not None and uuid not in active):
+        if ((require_roster and not row.get('roster_player_id')) or not UUID.fullmatch(uuid)
+                or (active is not None and uuid not in active)):
             continue
         source = row.get('disc_path') or ''
         kind = row.get('art_source')
@@ -238,16 +303,23 @@ class ArtBundle:
     downloads: dict
     textures: str = ''
     roster_bindings: dict = field(default_factory=dict)
+    display_bindings: dict = field(default_factory=dict)
+    extra_names: set = field(default_factory=set)
+    mounted_rewards: MountedRewardArt | None = None
 
     @classmethod
-    def load(cls, root, *, app0=None, coverage=COVERAGE, active=None, roster=(), identities=(),
-             port=10443, log=print):
+    def load(cls, root, *, app0=None, coverage=COVERAGE, active=None, roster=(), identities=(), display_only=(),
+             port=10443, log=print, extra_textures=()):
         portraits = MountedPortraits(app0) if app0 is not None else None
         rows = read_coverage(coverage)
         bindings = native_bindings(app0, rows, active, portraits) if portraits is not None else {}
         bundle = cls(bindings, {})
+        if portraits is not None and display_only:
+            bundle.display_bindings = native_bindings(app0, rows, display_only, portraits, require_roster=False)
         textures = ET.Element('textures')
         webps = list((app0 / 'CROSS' / 'LIVE').glob('*.WEBP')) if app0 is not None else []
+        if portraits is not None:
+            bundle.mounted_rewards = MountedRewardArt(portraits, webps)
         hashes = {texture_hash(path.stem) for path in webps if path.stem.isascii()}
         if portraits is not None and identities:
             bindings.update(placeholder_bindings(rows, active, identities, portraits, webps))
@@ -279,6 +351,19 @@ class ArtBundle:
                           md5=checksum, content_url=f'https://localhost:{port}{route}')
             hashes.add(key)
             bundle.bindings[uuid] = binding
+            bundle.downloads[route] = data
+        for name, identifier, webp in extra_textures:
+            key = texture_hash(name)
+            if key in hashes:
+                log(f'local texture skipped {name}: duplicate texture hash')
+                continue
+            data = texture_archive(name, webp)
+            checksum = hashlib.md5(data, usedforsecurity=False).hexdigest()
+            route = f'{ROUTE}{name}-{checksum}.zip'
+            ET.SubElement(textures, 'texture', name=name, id=str(identifier), md5=checksum,
+                          content_url=f'https://localhost:{port}{route}')
+            hashes.add(key)
+            bundle.extra_names.add(name)
             bundle.downloads[route] = data
         if bundle.downloads:
             bundle.textures = ET.tostring(textures, encoding='unicode')

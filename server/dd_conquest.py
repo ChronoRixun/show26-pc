@@ -4,6 +4,8 @@ import uuid
 from copy import deepcopy
 
 import dd_progression
+import dd_conquest_field as field
+import dd_conquest_local as local
 
 
 MAP_ID = 26301
@@ -43,7 +45,8 @@ def board(node, response, run, team_id):
             owned.append(fans)
     root = node(response, 'quests')
     node(root, 'quest', chal_id=MAP_ID, turn=run['turn'], phase=run['phase'], start_hex=START,
-         cap_tally=len(owned), fan_tally=sum(owned), skip=0, get_story=0, reinforce=run['pool'],
+         cap_tally=len(owned), fan_tally=sum(owned), goals_complete=int(run['claimed']), num_goals=1,
+         skip=0, get_story=0, reinforce=run['pool'],
          reinforcements=run['pool'], team_lookup=','.join(map(str, range(31))),
          bits=','.join(map(str, words)))
     node(node(root, 'container', empty=1), 'hash', terr_id_them=TARGET, terr_id_me=START,
@@ -61,7 +64,7 @@ def save(dd, run, stubs=0, result=None):
     if result is not None:
         from dd import ids
         dd_progression.record_game(state, result, 'away', mode='Conquest', dd=dd,
-                                   card_ids=ids(state['squad']))
+                                   card_ids=ids(dd.active_squad()))
     dd.save(state)
 
 
@@ -102,10 +105,21 @@ def settle(dd, run):
 
 
 def record_result(dd, report, digest, account_id, account_name, created_at, team_id):
+    active = dd.state.get('conquest_active', MAP_ID)
+    field_run = dd.state.get('conquest_field') or {}
     run = deepcopy(dd.state.get('conquest'))
+    game_uuid = report['game_uuid']
+    original = local.receipt_map(dd.state, game_uuid)
+    if (original is None and active in local.BOARDS and game_uuid not in field_run.get('receipts', {})
+            and game_uuid not in (run or {}).get('receipts', {})):
+        original = active
+    if original is not None:
+        return local.record_result(dd, original, report, digest, account_id, account_name, created_at, team_id)
+    if (game_uuid in field_run.get('receipts', {})
+            or active == field.FIELD_MAP and game_uuid not in (run or {}).get('receipts', {})):
+        return field.record_result(dd, report, digest, account_id, account_name, created_at, team_id)
     if run is None:
         raise ValueError('No local Conquest map is active.')
-    game_uuid = report['game_uuid']
     if str(uuid.UUID(game_uuid)) != game_uuid:
         raise ValueError('Invalid Conquest UUID.')
     if game_uuid in run['receipts']:
@@ -136,6 +150,33 @@ def record_result(dd, report, digest, account_id, account_name, created_at, team
 
 def reply(dd, response, route, params, node, team_id):
     method = route.rsplit('.', 1)[-1]
+    active = dd.state.get('conquest_active', MAP_ID)
+    selected = int(params.get('challenge_id', 0))
+    if selected and selected not in (MAP_ID, field.FIELD_MAP) and selected not in local.BOARDS:
+        raise ValueError('Unknown local Conquest map.')
+    if method == 'update_active' or (method == 'view' and selected):
+        destination = selected or active
+        if active != destination:
+            previous = (local.get_run(dd.state, active) if active in local.BOARDS
+                        else dd.state.get('conquest_field' if active == field.FIELD_MAP else 'conquest')) or {}
+            pending = previous.get('pending')
+            if pending and (pending.get('options') or pending.get('uuid')):
+                raise ValueError('Finish the pending Conquest game first.')
+            dd.save(dict(dd.state, conquest_active=destination))
+        if destination in local.BOARDS:
+            return local.reply(dd, response, route, params, node, team_id, destination)
+        if destination == field.FIELD_MAP:
+            run = dd.state.get('conquest_field') or field.fresh()
+            if 'conquest_field' not in dd.state:
+                field.save(dd, run)
+            if method == 'view':
+                return field.reply(dd, response, route, params, node, team_id)
+            ack(node, response, run)
+            return True
+    elif method != 'view_challenges' and active in local.BOARDS:
+        return local.reply(dd, response, route, params, node, team_id, active)
+    elif method != 'view_challenges' and active == field.FIELD_MAP:
+        return field.reply(dd, response, route, params, node, team_id)
     source = dd.state.get('conquest')
     run = deepcopy(source) if source else fresh()
     if route == 'game_option.view':
@@ -149,12 +190,15 @@ def reply(dd, response, route, params, node, team_id):
              umpire_accuracy='Perfect', umpire_close_plays='Perfect', ejections='Off', injuries='Off',
              presentation_mode='Fast Play', extra_innings_runner='On')
     elif method == 'view_challenges':
-        if int(params.get('challenge_id', 0)) not in (0, MAP_ID):
-            raise ValueError('Unknown local Conquest map.')
-        challenges = node(response, 'challenges', auto_load=-1)
+        auto_load = selected if selected == field.FIELD_MAP or selected in local.BOARDS else -1
+        challenges = node(response, 'challenges', auto_load=auto_load)
         row = node(challenges, 'challenge', id=MAP_ID, name=NAME, preview_texture='CONQUEST_BATTERUPONE',
                    description='Play one local game on a small map.', requires_szn=0, timed=0, time_text='')
         goal(node, node(row, 'goals', num_complete=int(run['claimed'])), run['claimed'])
+        field.challenge(dd, node, challenges, dd.state.get('conquest_field') or field.fresh())
+        local.challenges(dd, node, challenges, selected, 'challenge_id' in params)
+        if selected == field.FIELD_MAP and (field_run := dd.state.get('conquest_field')) and field_run['notices']:
+            field.save(dd, dict(field_run, notices=[]))
         if run.get('reward_notice') and 'challenge_id' in params:
             run['reward_notice'] = False
             save(dd, run)

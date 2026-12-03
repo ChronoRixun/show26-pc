@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from hashlib import blake2s
 from secrets import choice, randbelow, SystemRandom
@@ -13,6 +13,7 @@ import dd_economy as economy
 
 THEMED, PLAYER, SPOTLIGHT, LEGACY, MULTIPLAYER = 10002, 10005, 10019, 10020, 10006
 MOONSHOT, CAPTAINS, FINEST2, SPOOKY, RETRO, TOPPS, WBC, FOREVER = range(26101, 26109)
+WBC99, ALL_TIME, FIELD_DREAMS, PACK_PALOOZA, ALL_STAR_GAME, HOME_RUN_DERBY = range(26109, 26115)
 MP_MODES = ('1 vs 1 Ranked', 'Ranked Co-op', 'Battle Royale', 'Events', 'Weekend Classic')
 SOLO_MODES = ('Play vs CPU', 'Mini Seasons', 'Conquest', 'Diamond Quest')
 ANY_MODE = MP_MODES + SOLO_MODES
@@ -24,6 +25,34 @@ STAT_LABELS = {'hits': 'Hits', 'runs': 'Runs', 'home_runs': 'HR', 'innings': 'IP
                'stolen_bases': 'SB', 'on_base': 'Times On Base', 'owned': 'Cards', 'moment': 'Moments',
                'Collections': 'Collected', 'Showdown': 'Games', 'Conquest': 'Goals'}
 
+STANDIN_CARDS = {}
+NAME_ALIASES = {'kuehns': 'tegankuhns', 'strohnider': 'sawyerstrosnider'}
+KNOWN_REWARD_CLUBS = {
+    ('troytulowitzki', 'All-Star'): 'COL',
+    ('troytulowitzki', 'Standout'): 'COL',
+    ('jorgepolanco', 'Spooky'): 'MIN',
+    ('andypages', '2026 Finest'): 'LAD',
+    ('cristophersanchez', '2026 Finest'): 'PHI',
+    ('masonmiller', '2026 Finest'): 'SD',
+    ('cadesmith', '2026 Finest'): 'CLE',
+    ('michaelwacha', '2026 Finest'): 'KC',
+    ('maxfried', '2026 Finest'): 'NYY',
+    ('jacoblatz', '2026 Finest'): 'TEX',
+    ('dillondingler', '2026 Finest'): 'DET',
+}
+NATIVE_REWARD_ART = {
+    'didigregorius': ('WBC_FA_GREGORIUS_DIDI', 68896, 0),
+    'troytulowitzki': ('MS_COL_TULOWITZKI_TROY', 66211, 0),
+}
+TRACK_EXTRA_TYPES = {'stubs': 0, 'xp': 1}
+REWARD_SERIES_IDS = {
+    'Rookie': 10001, 'Breakout': 10002, 'All-Star': 10004, 'Awards': 10005, 'Postseason': 10006,
+    'Signature': 10009, 'Milestone': 10022, 'World Baseball Classic': 10028,
+    'Contributor': 10044, 'Jolt': 10046, 'Spotlight': 10047,
+    'Summer': 10054, '2026 All-Star': 10056, 'The Show Classics': 10061,
+    'Mural': 10064, 'Cityscapes': 10065, 'Vintage': 10066, 'Field of Dreams': 10070, 'Spooky': 10071,
+}
+
 
 @dataclass(frozen=True)
 class CardSpec:
@@ -32,12 +61,18 @@ class CardSpec:
     rank: int = 0
     team: str = ''
     variant: bool = False
+    recorded_club: str = field(default='', repr=False)
+    legacy_name: str = field(default='', repr=False)
+    catalogue_uuid: str = field(default='', repr=False)
+    position: str = field(default='', repr=False)
 
     @cached_property
     def standin(self):
-        identifier = local_id('card', repr(self))
+        saved_spec = replace(self, name=self.legacy_name) if self.legacy_name else self
+        identifier = local_id('card', repr(saved_spec))
         economy.REWARD_CARDS[identifier] = (
             f'{self.name} [local stand-in]', self.series, self.rank or 99, '')
+        STANDIN_CARDS[identifier] = self
         return identifier
 
 
@@ -45,6 +80,7 @@ class CardSpec:
 class Reward:
     kind: str
     value: int | CardSpec
+    no_sell: bool = True
 
 
 def local_id(namespace, label):
@@ -72,25 +108,92 @@ def resolve(dd, spec):
     candidates = [card for card in card_index(dd).get(normalized(spec.name), ())
                   if normalized(card.imported['series']) == normalized(spec.series)
                   and (not spec.rank or card.rank == spec.rank)
-                  and (not spec.team or card.imported['team_short_name'] == spec.team)]
+                  and (not spec.team or card.imported['team_short_name'] == spec.team)
+                  and (not spec.catalogue_uuid or card.imported['uuid'] == spec.catalogue_uuid)]
     if spec.series == 'Spooky':
         candidates = [card for card in candidates
                       if ('COLLECTION' in card.imported.get('locations', ())) == spec.variant]
-    elif spec.variant:
+    elif spec.variant and not spec.catalogue_uuid:
         candidates = [card for card in candidates if 'COLLECTION' in card.imported.get('locations', ())]
     return candidates[0].item if len(candidates) == 1 else spec.standin
 
 
-def card(name, series, rank=0, team='', variant=False):
-    spec = CardSpec(name, series, rank, team, variant)
+def standin_fields(dd, spec):
+    from dd import PITCH_POSITIONS, POSITIONS, RATINGS
+    from dd_affinity import CLUBS, CLUB_IDS
+    key = normalized(spec.name)
+    key = NAME_ALIASES.get(key, key)
+    cards = card_index(dd).get(key, ())
+    roster = dd.reward_roster.get(key, ())
+    records = dd.reward_catalogue.get(key, ())
+    exact = next((row for row in records if row['uuid'] == spec.catalogue_uuid), None)
+    if exact is None:
+        exact = next((row for row in records if row['series'] == spec.series
+                      and (not spec.rank or row['ovr'] == spec.rank)), None)
+    club = spec.team or spec.recorded_club or KNOWN_REWARD_CLUBS.get((key, spec.series))
+    if not club and exact and exact['team_short_name'] != 'FA':
+        club = exact['team_short_name']
+    team = CLUB_IDS.get(club)
+    if team is None:
+        team = next((c.team for c in cards if c.team < 30),
+                    next((CLUB_IDS[row['team_short_name']] for row in records
+                          if CLUB_IDS.get(row['team_short_name'], 511) < 30),
+                         next((c.team for c in roster if c.team < 30), 511)))
+    donors = sorted((*cards, *roster), key=lambda c: (
+        c.team != team, (c.imported or {}).get('series') != spec.series,
+        c.art is None or c.art[2] != 0, abs(c.rank - (spec.rank or 99)), c.item))
+    display = next((dd.reward_art[row['uuid']] for row in ((exact,) if exact else ()) + tuple(records)
+                    if row['uuid'] in dd.reward_art), None)
+    art = (next((c.art for c in donors if c.art is not None), NATIVE_REWARD_ART.get(key))
+           if display is None else (display.handle, display.id or spec.standin, display.border_style))
+    first, _, last = spec.name.partition(' ')
+    club = CLUBS[team].abbreviation if team < 30 else 'FA'
+    fields = dict(first_name=first, last_name=last, team_id=team, team_short_name=club,
+                  original_rank=spec.rank or 99, new_rank=spec.rank or 99)
+    same_series = next((row for row in records if row['series'] == spec.series), None)
+    identity = exact or same_series or next(iter(records), None)
+    if identity:
+        fields.update(name=spec.name, display_position=identity['display_position'],
+                      display_secondary_positions=', '.join(identity.get('secondary_positions', ())))
+    elif donors:
+        fields.update(name=spec.name, display_position=donors[0].fields()['display_position'])
+    if spec.position:
+        fields.update(name=spec.name, display_position=spec.position)
+    if series := exact or same_series:
+        fields.update(series_id=series['series_id'], series_year=series.get('series_year') or 2026,
+                      series_texture_name=series.get('series_texture_name') or '')
+    elif spec.series in REWARD_SERIES_IDS:
+        fields['series_id'] = REWARD_SERIES_IDS[spec.series]
+    if exact:
+        fields.update({name: exact[name] for name in RATINGS if name in exact})
+        if str(exact.get('jersey_number', '')).isdecimal():
+            fields['jersey_number'] = exact['jersey_number']
+        for hand in ('bat_hand', 'throw_hand'):
+            if exact.get(hand) in ('R', 'L', 'S'):
+                fields[hand] = ('R', 'L', 'S').index(exact[hand])
+    if position := fields.get('display_position'):
+        fields.update(position=0 if position in PITCH_POSITIONS else POSITIONS.index(position),
+                      role=PITCH_POSITIONS.index(position) if position in PITCH_POSITIONS else 7)
+    if art is not None:
+        fields.update(zip(('actionshot_handle', 'actionshot_id', 'border_style'), art))
+    if display is None and (art is None or art[2] == 0):
+        fields.update(dd.reward_art_fields(spec.name, spec.series, club, spec.standin))
+    return fields
+
+
+def card(name, series, rank=0, team='', variant=False, *, recorded_club='', legacy_name='', catalogue_uuid='',
+         position=''):
+    spec = CardSpec(name, series, rank, team, variant, recorded_club, legacy_name, catalogue_uuid, position)
     # Saved cosmetic substitutes remain resolvable after a catalogue refresh.
     spec.standin
     return Reward('card', spec)
 
 
-def item(name, kind=7, texture=''):
-    identifier = local_id('item', name)
+def item(name, kind=7, texture='', *, legacy_name='', **presentation):
+    identifier = local_id('item', legacy_name or name)
     economy.ITEMS[identifier] = (name, kind, 4, texture, 0, 'DD')
+    if presentation:
+        economy.ITEM_PRESENTATION[identifier] = presentation
     return Reward('item', identifier)
 
 
@@ -121,6 +224,7 @@ class PackRule:
     count: int = 1
     rare_rounds: tuple = ()
     random_offer: int = 0
+    contents: tuple = ()
 
 
 PACK_RULES = {}
@@ -172,7 +276,10 @@ FINEST_POOLS = (
      ('Chase DeLauter', 'Louis Varland', 'TJ Rumfield', 'Eduardo Rodriguez', 'Drew Rasmussen')),
 )
 FINEST_PACKS = tuple(
-    product(f'2026 Finest Pack {index} Choice', 'Choose 1 Red Diamond player. Rare 1:5. Base 1:1.',
+    product(f'2026 Finest Pack {index} Choice',
+            'Choose 1 Red Diamond player item from one of two tiers: Rare (1:5): Pages, Sanchez, Miller | '
+            'Base (1:1): Smith, Wacha, Fried, Latz, Dingler.' if index == 2 else
+            'Choose 1 Red Diamond player. Rare 1:5. Base 1:1.',
             rounds=((1, players('2026 Finest', (*rare, *base))),),
             rare_rounds=((1, players('2026 Finest', rare)),))
     for index, (rare, base) in enumerate(FINEST_POOLS, 1)
@@ -239,7 +346,7 @@ HEADLINER_NAMES = (
     ('Tommy Edman', 'Awards', 91), ('Brian Roberts', 'Spooky'), ('Mark McGwire', 'Spooky'),
     ('Trevor Hoffman', 'Hall of Fame'),
 )
-HEADLINER_CHOICE = product('Headliners Choice Pack', 'Choose 1 Diamond or better from Headliner Packs 1–33.',
+HEADLINER_CHOICE = product('Headliners Choice Pack', 'Choose 1 Diamond or better from Headliner Packs 1-33.',
                            'CPACK_HEADLINERS_PLAYER_ANY',
                            rounds=((1, tuple(card(*row) for row in HEADLINER_NAMES)),))
 
@@ -270,6 +377,16 @@ class Task:
     link_id: int = 0
     reward: Reward | None = None
     provenance: str = 'recorded'
+    difficulty: str = 'Veteran'
+    goals: tuple = ()
+    limits: tuple = ()
+    actor: str = ''
+    opponent: int | None = None
+    opponent_clubs: tuple = ()
+    innings: int = 0
+    stadium: int | None = None
+    progress_label: str = ''
+    action_label: str = ''
 
     @property
     def scale(self):
@@ -288,6 +405,8 @@ class Program:
     provenance: str = 'recorded'
     bonus: tuple = ()
     club: int | None = None
+    group_descriptions: tuple = ()
+    local_levels: tuple = ()
 
 
 def mission(key, name, target, points, group, stat, *, description='', modes=ANY_MODE,
@@ -323,11 +442,11 @@ WBC_LEVELS = evenly(5, (
     with_xp(WBC_CARDS[1], 4000), (item('WBC Netherlands Bat', 2),), (WBC_CARDS[2],),
     (item('WBC Israel Bat', 2),), with_xp(WBC_CARDS[3], 4000), (item('WBC Venezuela Bat', 2),),
     (WBC_CARDS[4],), (pack(WBC_PACK),), with_xp(WBC_CARDS[5], 4000), (item('WBC Dominican Republic Bat', 2),),
-    (WBC_CARDS[6],), (SHOW,), with_xp(WBC_CARDS[7], 4000), (SHOW,), (WBC_CARDS[8],), (SHOW,),
+    (WBC_CARDS[6],), (SHOW,), with_xp(WBC_CARDS[7], 4000), (SHOW, SHOW), (WBC_CARDS[8],), (SHOW, SHOW),
     with_xp(WBC_CARDS[9], 4000),
 ))
 WBC_TASKS = (
-    *(moment(f'{name} – {nation}', length, goals, 3) for name, (nation, length, goals) in zip(WBC_NAMES, (
+    *(moment(f'{name} - {nation}', length, goals, 3) for name, (nation, length, goals) in zip(WBC_NAMES, (
         ('Nicaragua', '3 outs', 'Pitch 1 Inning. Do Not Give Up 2 Runs.'),
         ('Netherlands', '', ''), ('Israel', '1 game', 'Tally 2 TB.'),
         ('Venezuela', '1 game', 'Tally 3 TB.'),
@@ -359,11 +478,15 @@ WBC_TASKS = (
 )
 
 FINEST = '2026 Finest'
-FINEST_CARDS = players(FINEST, (
-    ('Paz', 99), ('Parker Messick', 99), ('Jake McCarthy', 99), ('Otto Lopez', 99), ('Sean Burke', 99),
-    ('Adrian Morejon', 99), ('Drake Baldwin', 99), ('Jackson Merrill', 99), ('Isaac Paredes', 99),
-    ('Rafael Devers', 99), ('Yoshinobu Yamamoto', 99),
-))
+FINEST_CARDS = (
+    card('Shane Baz', FINEST, 99, recorded_club='BAL', legacy_name='Paz'),
+    card('Trevor Megill', FINEST, 99, recorded_club='MIL'),
+    *players(FINEST, (
+        ('Jake McCarthy', 99), ('Otto Lopez', 99), ('Sean Burke', 99),
+        ('Adrian Morejon', 99), ('Drake Baldwin', 99), ('Jackson Merrill', 99), ('Isaac Paredes', 99),
+        ('Rafael Devers', 99), ('Yoshinobu Yamamoto', 99),
+    )),
+)
 FINEST_LEVELS = (
     *zip((5, 10, 20, 30, 40, 50, 60, 70, 80, 90), (with_xp(reward, 1000) for reward in FINEST_CARDS[:-1])),
     (95, (pack(FINEST_PACKS[1]),)), (100, with_xp(FINEST_CARDS[-1], 1000)),
@@ -398,7 +521,7 @@ TOPPS_TRACK = evenly(5, ((SHOW, SHOW), with_xp(card(TOPPS_PLAYERS[0], TOPPS_SERI
                          with_xp(card(TOPPS_PLAYERS[3], TOPPS_SERIES, 99), 4000)))
 TOPPS_TASKS = tuple(
     mission(f'topps-{index}', f'500 PXP w/ any {name}', 500, 10,
-            '2026 Topps Update Series Baseball – Black Gold', 'pxp',
+            '2026 Topps Update Series Baseball - Black Gold', 'pxp',
             selector=('names', (name,)), reward=pack(TOPPS_INSERT) if index == 4 else None,
             description=f'Tally 500 Parallel XP with any {name}.'
             + (' This mission generates progress for all three 2026 Topps Update Series Baseball programs.'
@@ -440,7 +563,8 @@ SPOOKY_TRACK = evenly(5, (
     (pack(RANDOM_DELUXE),), (pack(PREMIER),), with_xp(card('Sammy Sosa', 'Spooky', 99), 4000),
     (item('Goat Scream'),), (pack(RANDOM_DELUXE),), (pack(VAULT),),
     with_xp(card('Andrew Miller', 'Spooky', 99), 4000), (item('Happy Halloween Bat', 2),),
-    (pack(DELUXE),), (pack(HEADLINER_CHOICE),), with_xp(card('Jorge Polanco', 'Spooky', 99), 4000),
+    (pack(DELUXE),), (pack(HEADLINER_CHOICE),),
+    with_xp(card('Jorge Polanco', 'Spooky', 99, recorded_club='MIN'), 4000),
 ))
 SPOOKY_TASKS = (
     *(moment(label, length, goals, 4, 'Spooky Moments') for label, length, goals in (
@@ -515,14 +639,14 @@ FOREVER_CARDS = {
     4: ('Xander Bogaerts', WBC_SERIES, 87), 5: ('Willi Castro', WBC_SERIES, 88),
     6: ('Kazuma Okamoto', WBC_SERIES, 88), 7: ('Nolan McLean', WBC_SERIES, 89),
     8: ('Ceddanne Rafaela', WBC_SERIES, 89), 9: ('Will Smith', WBC_SERIES, 90),
-    12: ('2021 Cubs All-Star (name unread)', 'All-Star', 90), 13: ('Gerrit Cole', 'All-Star', 90),
+    12: ('Craig Kimbrel', 'All-Star', 90), 13: ('Gerrit Cole', 'All-Star', 90),
     14: ('Eddie Murray', 'All-Star', 91), 15: ('José Altuve', 'Postseason', 91),
     16: ('Anthony Santander', 'Awards', 92), 19: ('Anthony Volpe', 'Awards', 92),
     20: ('Nico Hoerner', 'Awards', 92), 21: ('Max Fried', 'Awards', 93),
-    22: ('Freddie Freeman', 'Standout', 93), 23: ('2021 Phillies 2nd Half (name unread)', '2nd Half Heroes', 94),
+    22: ('Freddie Freeman', 'Standout', 93), 23: ('Bryce Harper', '2nd Half Heroes', 94),
     26: ('Billy Williams', 'Awards', 94), 27: ('Jonathan Broxton', 'Standout', 94),
     28: ('Wally Joyner', 'Standout', 95), 29: ('Jazz Chisholm Jr.', 'Milestone', 95),
-    30: ('1991 Rangers Standout pitcher (name unread)', 'Standout', 96),
+    30: ('Nolan Ryan', 'Standout', 96),
     33: ('Andy Pages', '2026 All-Star', 96), 34: ('Travis Bazzana', '2026 All-Star', 96),
     35: ('Shea Langeliers', '2026 All-Star', 97), 36: ('CJ Abrams', '2026 All-Star', 97),
     37: ('Paul Skenes', '2026 All-Star', 98), 40: ('Ian Kinsler', 'Awards', 98),
@@ -540,6 +664,11 @@ FOREVER_CARDS = {
 FOREVER_BATS = dict(zip((1, *range(10, 67, 7)), ('Comic Powers', 'Crayon', 'Ivy', 'Dragon Fire', 'Kaboom!',
                                                 'Vintage Wood', 'Ice Cream', 'Bear Attack', 'Goose on the Loose',
                                                 'Victus Warhawk')))
+FOREVER_RECORDED_CLUBS = {
+    12: ('CHC', '2021 Cubs All-Star (name unread)'),
+    23: ('PHI', '2021 Phillies 2nd Half (name unread)'),
+    30: ('TEX', '1991 Rangers Standout pitcher (name unread)'),
+}
 
 
 def forever_level(index):
@@ -547,7 +676,8 @@ def forever_level(index):
         return (item(f'{FOREVER_BATS[index]} Bat', 2),)
     if index not in FOREVER_CARDS:
         return (pack(WS_REWIND),) * (2 if index in (67, 70) else 1)
-    reward = card(*FOREVER_CARDS[index])
+    club, old_name = FOREVER_RECORDED_CLUBS.get(index, ('', ''))
+    reward = replace(card(*FOREVER_CARDS[index], recorded_club=club, legacy_name=old_name), no_sell=False)
     return with_xp(reward, 10000) if index + 1 in FOREVER_BATS else (reward,)
 
 
@@ -568,15 +698,20 @@ FOREVER_TASKS = (
     *counting('Stolen Base', 'stolen_bases', 'bases', 'Steal', range(10, 51, 10), (10000,) * 5, MP_WHERE, MP_MODES),
 )
 
+from dd_programs_015 import build_programs
+
+_NEW_PROGRAMS = build_programs()
 PROGRAMS = {program.id: program for program in (
     Program(MOONSHOT, 'moonshot', 'Forever Moonshot Event', MOONSHOT_TRACK, MOONSHOT_TASKS,
             subtitle='Earn Events Rewind Choice Packs!'),
     Program(CAPTAINS, 'captains', 'Captain Blizzard Drop 1', CAPTAIN_TRACK, CAPTAIN_TASKS, subtitle='Drop 1!'),
+    *_NEW_PROGRAMS[:2],
     Program(FINEST2, 'finest2', '2026 Finest 2', FINEST_LEVELS, FINEST_TASKS, subtitle='Earn Yoshinobu Yamamoto!'),
     Program(SPOOKY, 'spooky', 'Spooky', SPOOKY_TRACK, SPOOKY_TASKS, subtitle='Earn Jorge Polanco!'),
     Program(RETRO, 'retro', 'Retro World Series', RETRO_LEVELS, RETRO_TASKS, subtitle='Earn David Ortiz!'),
-    Program(TOPPS, 'topps', '2026 Topps Update Series Baseball – Black Gold', TOPPS_TRACK, TOPPS_TASKS,
+    Program(TOPPS, 'topps', '2026 Topps Update Series Baseball - Black Gold', TOPPS_TRACK, TOPPS_TASKS,
             subtitle='Earn Paul Skenes!'),
+    *_NEW_PROGRAMS[2:],
     Program(WBC, 'wbc', 'World Baseball Classic Pool D', WBC_LEVELS, WBC_TASKS, subtitle='Earn Didi Gregorius!'),
     Program(FOREVER, 'multiplayer', 'Multiplayer Forever', FOREVER_TRACK, FOREVER_TASKS, MULTIPLAYER,
             bonus=(stubs(500), SHOW, pack(PREMIER_RANDOM), pack(economy.LIVE88), pack(VAULT))),
@@ -592,17 +727,17 @@ def blank_pack(dd, node, parent, product_id, *, tag='item', count=1, no_sell=Tru
         row.set('description', rule.description)
         if preview:
             exclusives = row.find('item_exclusives')
-            for _, options in rule.rounds:
-                for option in options:
-                    reward_face(dd, node, exclusives, option, tag='item_exclusive')
+            for option in (*rule.draws, *rule.contents, *(option for _, options in rule.rounds for option in options)):
+                reward_face(dd, node, exclusives, option, tag='item_exclusive', preview=option.kind == 'pack')
     return row
 
 
 def reward_face(dd, node, parent, reward, *, tag='item', quantity=1, preview=False):
     if reward.kind == 'pack':
-        return blank_pack(dd, node, parent, reward.value, tag=tag, count=quantity, preview=preview)
+        return blank_pack(dd, node, parent, reward.value, tag=tag, count=quantity,
+                          no_sell=reward.no_sell, preview=preview)
     identifier = resolve(dd, reward.value) if reward.kind == 'card' else reward.value
-    face = economy.profile_item(node, parent, economy.item_fields(dd, identifier), quantity, True)
+    face = economy.profile_item(node, parent, economy.item_fields(dd, identifier), quantity, reward.no_sell)
     face.tag = tag
     node(face, 'item_exclusives')
     return face
@@ -612,19 +747,27 @@ def tier_row(dd, node, parent, level, threshold, rewards, points, claimed):
     items = [reward for reward in rewards if reward.kind not in ('xp', 'stubs')]
     extras = [reward for reward in rewards if reward.kind in ('xp', 'stubs')]
     primary = items[0] if items else None
-    visible = node(parent, 'reward', level=level, tickets_required=threshold, cur_val=points, no_sell=1,
+    visible = node(parent, 'reward', level=level, tickets_required=threshold, cur_val=points,
+                   no_sell=int(primary.no_sell) if primary else 0,
                    is_claimed=int(claimed), status_index=int(claimed),
                    stage_level_9irt____=level, reward_status_aafaaa9agx_5=threshold,
+                   label_index=1 if primary else 2,
                    display_index=3 if primary and extras else 1 if primary else 2)
     if primary:
         face = reward_face(dd, node, visible, primary, quantity=items.count(primary), preview=True)
         for field in ('id', 'type_id', 'name'):
             visible.set(field, face.get(field))
+        if not primary.no_sell:
+            # The native card widget treats zero as a populated No Sell marker.
+            visible.set('no_sell', '-1')
+            face.set('no_sell', '-1')
     else:
-        visible.attrib.update(id='0', type_id='-1', name=('XP' if not extras or extras[0].kind == 'xp' else 'Stubs'))
+        name = 'XP' if not extras or extras[0].kind == 'xp' else 'Stubs'
+        visible.attrib.update(id='0', type_id='-1', name=name)
+        node(visible, 'item', id=0, item_id=0, type_id=-1, name=name, quantity=0)
     group = node(visible, 'extras')
     for reward in extras:
-        node(group, 'extra', amount=reward.value, type_index=2 if reward.kind == 'xp' else 1,
+        node(group, 'extra', amount=reward.value, type_index=TRACK_EXTRA_TYPES[reward.kind],
              label='XP' if reward.kind == 'xp' else 'Stubs')
     if not extras:
         node(group, 'extra', amount=0, type_index=0, label='XP' if not primary else '')
@@ -634,21 +777,17 @@ def tier_row(dd, node, parent, level, threshold, rewards, points, claimed):
 
 
 def saved_program(state, program):
-    return state.get('dd_programs', {}).get(str(program.id), {})
-
-
-def visible_units(dd, program, saved):
-    units = dict(saved.get('units', {}))
-    for task in program.tasks:
-        if task.stat == 'owned' and units.get(task.key, 0) < task.target:
-            units[task.key] = sum(dd.cards[item].team == program.club for item in dd.owned(dd.state or {}))
-    return units
+    saved = state.get('dd_programs', {}).get(str(program.id), {})
+    if saved and program.club is not None and not saved.get('affinity_v2'):
+        from dd_affinity import upgrade_progress
+        return upgrade_progress(program, saved)
+    return saved
 
 
 def task_row(dd, node, parent, program, task, units, *, tag='goal'):
     total = units.get(task.key, 0) // task.scale
     progress = total % task.target if task.repeatable else min(total, task.target)
-    kind = {'moment': 1, 'Collections': 3, 'Exchange': 4, 'Showdown': 5}.get(task.stat, 2)
+    kind = {'moment': 1, 'Collections': 3, 'Exchange': 4, 'Showdown': 5, 'Conquest': 6}.get(task.stat, 2)
     moments = MOMENTS
     if program.club is not None:
         from dd_affinity import MOMENTS as affinity_moments
@@ -659,13 +798,27 @@ def task_row(dd, node, parent, program, task, units, *, tag='goal'):
                tickets=task.points, mode_name=', '.join(task.modes), progress_current=progress,
                progress_max=task.target, is_complete=int(progress == task.target),
                repeatable=int(task.repeatable), stat=STAT_LABELS.get(task.stat, task.stat),
-               difficulty='Veteran' if kind == 1 else '',
+               difficulty=task.difficulty if kind == 1 else '',
                length=task.length, collection_id=task.link_id if task.stat == 'Collections' else 0,
                mission_criteria_id=0, preview_count=0, provenance=task.provenance)
     node(row, 'items')
+    if task.link_id and task.stat in ('Conquest', 'Showdown'):
+        field = 'challenge_id' if task.stat == 'Conquest' else 'raid_id'
+        row.set(field, str(task.link_id))
+        if task.progress_label:
+            row.set('progress_label', task.progress_label)
+        if task.action_label:
+            row.set('action_label', task.action_label)
+    if task.goals:
+        goals = node(row, 'criteria')
+        mode = goal_mode(task)
+        for key, target in task.goals:
+            node(goals, 'criterion', field=key, target=target, mode=mode)
+        for key, target in task.limits:
+            node(goals, 'criterion', field=key, target=target, mode=mode, negative=1)
     if moment:
         row.set('moment_id', str(moment.id))
-        row.set('is_available', str(int(moment_actor(dd, moment) is not None)))
+        row.set('is_available', str(int(moment_available(dd, moment))))
     where = node(row, 'where_to_play')
     for mode in task.modes:
         node(where, 'mode', name=mode)
@@ -680,6 +833,8 @@ def emit_program(dd, node, parent, program, *, detail=False):
     upcoming = min(reached, len(program.levels) - 1)
     final = next((reward for reward in program.levels[-1][1] if reward.kind in ('card', 'pack', 'item')), None)
     fields = economy.item_fields(dd, resolve(dd, final.value)) if final and final.kind == 'card' else {}
+    if final and final.kind == 'pack':
+        fields = {'texture_name': economy.PACKS[final.value].texture}
     points_display = program.club is not None or program.group == MULTIPLAYER
     row = node(parent, 'program', id=program.id, name=program.name, name_short=program.name,
                program_group_id=program.group, subtitle=program.subtitle, description=program.subtitle,
@@ -702,11 +857,14 @@ def emit_program(dd, node, parent, program, *, detail=False):
         groups = defaultdict(list)
         for task in program.tasks:
             groups[task.group].append(task)
-        units = visible_units(dd, program, saved)
+        units = saved.get('units', {})
+        descriptions = dict(program.group_descriptions)
         for group, tasks in groups.items():
             container = node(stage, 'goals', id=local_id('group', f'{program.id}:{group}'),
                              name=group, type=2, is_group=1, type_tab=0,
                              mode_name=', '.join(tasks[0].modes), is_complete=0)
+            if group in descriptions:
+                container.set('description', descriptions[group])
             for task in tasks:
                 task_row(dd, node, container, program, task, units)
         rewards = node(row, 'rewards')
@@ -714,7 +872,8 @@ def emit_program(dd, node, parent, program, *, detail=False):
             tier = tier_row(dd, node, rewards, index, threshold, entries, visible,
                             threshold in saved.get('tiers', ()))
             if 'provenance' not in tier.attrib:
-                tier.set('provenance', program.provenance)
+                tier.set('provenance', 'local (unread in recording)' if index in program.local_levels
+                         else program.provenance)
         unlimited = node(row, 'unlimited_rewards')
         for reward in program.bonus:
             name = economy.PACKS[reward.value].name if reward.kind == 'pack' else 'Stubs'
@@ -728,7 +887,9 @@ def emit_program(dd, node, parent, program, *, detail=False):
     return row
 
 
-def grant(dd, state, reward, count=1, *, no_sell=True):
+def grant(dd, state, reward, count=1, *, no_sell=None):
+    if no_sell is None:
+        no_sell = reward.no_sell
     if reward.kind == 'pack':
         identifier = economy.give_packs(state, reward.value, count, no_sell=no_sell)
         return int(identifier), count
@@ -782,6 +943,8 @@ def credit(dd, state, program, receipt, increments):
     state['dd_programs'] = {**state.get('dd_programs', {}), str(program.id): dict(
         points=points, tiers=sorted(claimed), units=units, bonus=cycles,
         receipts=[*saved.get('receipts', ()), receipt])}
+    if program.club is not None:
+        state['dd_programs'][str(program.id)]['affinity_v2'] = True
     return True
 
 
@@ -798,6 +961,20 @@ def matches(dd, card, selector):
         return source.get('series', 'Live') in criterion
     if kind == 'club':
         return source.get('team_short_name') == criterion or card.team == criterion
+    if kind == 'editions':
+        return (normalized(source.get('name', '')) == normalized(criterion[0])
+                and source.get('series') == criterion[1] and card.rank in criterion[2])
+    if kind == 'clubs':
+        return card.team in criterion
+    if kind == 'legend':
+        name = normalized(source.get('name', f'{card.first} {card.last}'))
+        is_legend = source.get('series', 'Live') != 'Live' and (
+            name in criterion[1] or not any((entry.imported or {}).get('series') == 'Live'
+                                            for entry in card_index(dd).get(name, ())))
+        return is_legend == criterion[0]
+    if kind == 'all_star':
+        return (source.get('series') == '2026 All-Star'
+                and source.get('name') not in ('Michael Wacha', 'Raisel Iglesias', 'Justin Wrobleski', 'Ceddanne Rafaela'))
     if kind == 'position':
         return card.fields()['display_position'] == criterion
     if kind == 'hand':
@@ -835,6 +1012,38 @@ def record_game(dd, state, report, side, mode, *, extra_programs=(), allowed_ite
         credit(dd, state, program, report.get('game_uuid') or report['uuid'], increments)
 
 
+HISTORICAL_AGGREGATE_PROGRAMS = (WBC99, PACK_PALOOZA, HOME_RUN_DERBY)
+
+
+def backfill_program_aggregates(dd, state):
+    from dd_progression import current
+
+    totals = dict(current(state).get('stats', {}))
+    if not totals:
+        return False
+    starter_moments = sum(receipt.get('won', False)
+                          for receipt in state.get('moment', {}).get('receipts', {}).values())
+    for stat in ('strikeouts', 'pitching_outs'):
+        totals[stat] = max(0, totals.get(stat, 0) - starter_moments)
+    changed = False
+    for identifier in HISTORICAL_AGGREGATE_PROGRAMS:
+        program = PROGRAMS[identifier]
+        if saved_program(state, program):
+            continue
+        increments = {task.key: totals.get('pitching_outs' if task.stat == 'innings' else task.stat, 0)
+                      for task in program.tasks if task.modes == ANY_MODE and not task.selector
+                      and task.stat in ('hits', 'innings', 'strikeouts', 'wins', 'home_runs', 'total_bases')}
+        changed |= credit(dd, state, program, '0.1.5-prior-game-aggregates', increments)
+    return changed
+
+
+def sync_prior_progress(dd):
+    if dd.has_team:
+        state = dict(dd.state)
+        if backfill_program_aggregates(dd, state):
+            dd.save(state)
+
+
 def filter_reply(node, response):
     filters = node(response, 'filters')
     tabs = node(filters, 'program_groups')
@@ -856,10 +1065,12 @@ def program_reply(dd, node, response, route, params, *, extra_programs=()):
         program = content.get(requested)
         if program is None:
             return False
+        if requested in HISTORICAL_AGGREGATE_PROGRAMS:
+            sync_prior_progress(dd)
         if route in ('program.view', 'program.overview'):
             emit_program(dd, node, response, program, detail=True)
         elif route in ('program.mission_details', 'mission.view_client'):
-            units = visible_units(dd, program, saved_program(dd.state or {}, program))
+            units = saved_program(dd.state or {}, program).get('units', {})
             parent = node(response, 'missions', id=program.id)
             for task in program.tasks:
                 task_row(dd, node, parent, program, task, units, tag='mission')
@@ -876,6 +1087,8 @@ def list_programs(dd, node, response, route, params, *, extra_programs=(), legac
         group = int(requested_group) if str(requested_group).isdigit() else 0
     entries = [program for program in (*PROGRAMS.values(), *extra_programs)
                if (program.group == group if group else program.club is None)]
+    if group in (0, THEMED):
+        sync_prior_progress(dd)
     if route == 'program.all_progress':
         parent = response
     else:
@@ -918,6 +1131,8 @@ def option_data(dd, option, no_sell):
 
 
 def drawn_options(dd, rule):
+    if rule.contents:
+        return rule.contents
     if rule.draws:
         return [choice(rule.draws)]
     low, high = rule.band
@@ -1201,23 +1416,52 @@ MOMENTS = tuple(
 )
 
 
+MOMENTS += tuple(
+    Moment(program, task, 28900 + 64 * slot + index, 26710 + 10 * slot + group_index,
+           31900 + 64 * slot + index, task.group, task.actor)
+    for slot, identifier in enumerate((ALL_TIME, FIELD_DREAMS, PACK_PALOOZA, ALL_STAR_GAME))
+    for program in (PROGRAMS[identifier],)
+    for groups in (tuple(dict.fromkeys(task.group for task in program.tasks if task.stat == 'moment')),)
+    for index, task in enumerate(task for task in program.tasks if task.stat == 'moment')
+    for group_index in (groups.index(task.group),)
+)
+
+
+def moment_available(dd, moment):
+    return bool(moment.task.goals and not moment.actor) or moment_actor(dd, moment) is not None
+
+
+def goal_mode(task):
+    if task.innings:
+        return 'game'
+    if task.goals[0][0] == 'IP' or task.actor == 'Bryan Baker':
+        return 'pitching'
+    return 'batting'
+
+
 def moment_requirements(moment):
     import re
 
+    if moment.task.goals:
+        return goal_mode(moment.task), moment.task.goals, moment.task.limits
     text = moment.task.description
     pitcher = 'Pitch 1' in text
     wins = []
     if pitcher:
         wins.append(('IP', 1))
-    for pattern, key in ((r'Strike Out (\d+)', 'K'), (r'Tally (\d+) Hit', 'H'), (r'Tally (\d+) RBI', 'RBI'),
+    for pattern, key in ((r'Strike Out (\d+)', 'K'), (r'Tally (\d+) Hit', 'H'),
+                         (r'Tally (\d+) (?:Run Batted In|RBI)', 'RBI'),
                          (r'Tally (\d+) TB', 'TB'), (r'Tally (\d+) XBH', 'XBH'), (r'Hit (\d+) HR', 'HR')):
         if match := re.search(pattern, text):
             wins.append((key, int(match[1])))
-    loss = re.search(r'Do Not Give Up (\d+) Run', text)
-    return ('pitching' if pitcher else 'batting', tuple(wins), (('RUNS', int(loss[1])),) if loss else ())
+    loss = re.search(r'Do Not Give Up (\d+) (Run|Hit)', text)
+    limits = (({'Run': 'RUNS', 'Hit': 'H'}[loss[2]], int(loss[1])),) if loss else ()
+    return ('pitching' if pitcher else 'batting', tuple(wins), limits)
 
 
 def moment_actor(dd, moment):
+    if not moment.actor:
+        return None
     if not hasattr(dd, '_dd_moment_actors'):
         dd._dd_moment_actors = defaultdict(list)
         for card in dd.cards.values():
@@ -1229,13 +1473,15 @@ def moment_actor(dd, moment):
     pitchers = mode == 'pitching'
     options = [card for card in dd._dd_moment_actors.get(normalized(moment.actor), ())
                if bool(card.position == 0) == pitchers]
-    return max(options, key=lambda card: (card.team == moment.club, card.rank, card.item), default=None)
+    return max(options, key=lambda card: (
+        card.team == moment.club, (card.imported or {}).get('series') == 'Jolt' if moment.club is not None else False,
+        card.rank, card.item), default=None)
 
 
 def moment_status(dd, moment):
     if saved_program(dd.state, moment.program).get('units', {}).get(moment.task.key):
         return 4
-    return 2 if moment_actor(dd, moment) else 1
+    return 2 if moment_available(dd, moment) else 1
 
 
 def moment_info(dd, node, parent, moment, actor):
@@ -1244,22 +1490,33 @@ def moment_info(dd, node, parent, moment, actor):
 
     mode, wins, losses = moment_requirements(moment)
     pitcher = mode == 'pitching'
-    opponent = 1 if moment.club == 0 else 0
+    task = moment.task
+    opponent = task.opponent if task.opponent is not None else 1 if moment.club == 0 else 0
     criteria_actor = actor.item if actor else -1
 
     def criteria(requirements, actor_id):
         return json.dumps(dict(stat_binder=0, stat_conditions=[
-            dict(mode=mode, field=field, condition='>=', value=target, id=actor_id,
+            dict(mode='game' if field == 'WIN' else mode, field=field, condition='>=', value=target,
+                 id=-1 if field == 'WIN' else actor_id,
                  pre='Reach ', post=f' {field}', post_singular=f' {field}')
             for field, target in requirements]))
 
     option = json.loads(options(moment.team_id, situation_id=moment.situation_id))
     game = option['OptionsList'][0]
-    game['GameplaySetupData'].update(HittingDifficulty='1', PitchingDifficulty='1', Stadium=str(opponent))
+    skill = '2' if task.difficulty == 'All-Star' else '1'
+    game['GameplaySetupData'].update(HittingDifficulty=skill, PitchingDifficulty=skill,
+                                     Stadium=str(task.stadium if task.stadium is not None else opponent),
+                                     NumInnings=task.innings or 9)
     game['OpponentTeamData']['TeamId'] = opponent
-    game['DurationData'] = dict(Type='outs', Value=3 if pitcher else 1 if moment.task.length == '1 PA' else 27)
+    game['DurationData'] = (dict(Type='innings', Value=task.innings) if task.innings else
+                            dict(Type='outs', Value=1 if task.actor == 'Bryan Baker' or task.length == '1 PA'
+                                 else 3 if pitcher or task.length == '3 OUTS' else 27))
     if ('RBI', 4) in wins:
         game['StartingSituationData'].update(firstBase=1, secondBase=2, thirdBase=3)
+    elif ('RBI', 2) in wins and task.length == '1 PA':
+        game['StartingSituationData'].update(firstBase=1, secondBase=2, thirdBase=3)
+    elif ('RBI', 1) in wins and moment.task.length == '1 PA':
+        game['StartingSituationData']['thirdBase'] = 3
     node(parent, 'SinglesMission', Id=moment.id, GroupId=moment.group_id, SetsId=moment.set_id,
          Name=moment.task.name, Description=moment.task.description, Large_Texture='MOM_PLAYER_MENU_BKG',
          Order=0, StartDate=0, EndDate=0, Timed='false', TimeText='', Repeatable='true',
@@ -1274,8 +1531,14 @@ def moment_info(dd, node, parent, moment, actor):
 
 def launch_moment(dd, node, response, moment):
     actor = moment_actor(dd, moment)
-    if actor is None:
+    if not moment_available(dd, moment):
         raise economy.DDRequestError('The Moment scenario or its featured player is unavailable locally.')
+    state = dd.state.get('dd_program_moments', {})
+    if state.get('pending') != moment.id:
+        dd.save(dict(dd.state, dd_program_moments={**state, 'pending': moment.id}))
+    if actor is None:
+        dd.view_team(response, team_overrides={'id': moment.team_id, 'use_dh': 'true'})
+        return
     squad = deepcopy(dd.state['squad'])
     if actor.position:
         first = next(i for i, (_, position) in enumerate(squad['lineup']) if position == actor.position)
@@ -1303,12 +1566,49 @@ def launch_moment(dd, node, response, moment):
             used.add(replacement.player_id)
     if active == 'lineup':
         squad['lineup'].insert(0, squad['lineup'].pop(first))
-    state = dd.state.get('dd_program_moments', {})
-    if state.get('pending') != moment.id:
-        dd.save(dict(dd.state, dd_program_moments={**state, 'pending': moment.id}))
     dd.view_team(response, squad_override=squad, team_overrides={'id': moment.team_id})
     jersey = moment.club if moment.club is not None else actor.team
     response.find('arena_team').attrib.update(use_dh='true', jersey_team_id=str(jersey))
+
+
+def all_time_opponent(dd, response, club):
+    pending = dd.state.get('dd_program_moments', {}).get('pending')
+    moment = next((entry for entry in MOMENTS if entry.id == pending), None)
+    if moment is None or moment.task.opponent != club or not moment.task.opponent_clubs:
+        return False
+    _, stock, squad = dd.clubs[club]
+    squad = deepcopy(squad)
+    cards = dict(stock)
+    available = sorted((entry for entry in dd.cards.values() if entry.team in moment.task.opponent_clubs),
+                       key=lambda entry: (-entry.rank, entry.item))
+    occupied = {stock[item].player_id for item in (
+        *(item for item, _ in squad['lineup']), *squad['bench'], *squad['starters'], *squad['relief'])}
+    for role in ('lineup', 'starters', 'relief', 'bench'):
+        for index, entry in enumerate(squad[role]):
+            identifier, slot = entry if role == 'lineup' else (entry, None)
+            original = stock[identifier]
+            occupied.remove(original.player_id)
+            replacement = next((candidate for candidate in available
+                                if candidate.player_id not in occupied and candidate.rank >= original.rank
+                                and (slot == 9 and candidate.position or candidate.position == original.position)
+                                and candidate.starter == original.starter), original)
+            cards[replacement.item] = replacement
+            occupied.add(replacement.player_id)
+            squad[role][index] = (replacement.item, slot) if slot is not None else replacement.item
+    dd.view_team(response, club, squad_override=squad, cards_override=cards)
+    return True
+
+
+def moment_result_won(data, requirements, limits, actor):
+    winning = data['winning_totals']
+    losing = data['losing_totals']
+    return (len(winning) == len(requirements)
+            and all((row['id'] == (actor.item if actor and field != 'WIN' else -1))
+                    and row['success'] and row['value'] >= goal
+                    for row, (field, goal) in zip(winning, requirements))
+            and len(losing) == len(limits)
+            and all(row['id'] == -1 and not row['success'] and row['value'] < goal
+                    for row, (_, goal) in zip(losing, limits)))
 
 
 def moment_submit(dd, moment, params):
@@ -1334,18 +1634,14 @@ def moment_submit(dd, moment, params):
         raise economy.DDRequestError('Launch this Moment before submitting a result.')
     actor = moment_actor(dd, moment)
     _, requirements, limits = moment_requirements(moment)
-    winning = data['winning_totals']
-    losing = data['losing_totals']
-    won = (outcome == 'FINISHED' and actor is not None and len(winning) == len(requirements)
-           and all(row['id'] == actor.item and row['success'] and row['value'] >= goal
-                   for row, (_, goal) in zip(winning, requirements))
-           and len(losing) == len(limits)
-           and all(not row['success'] and row['value'] < goal
-                   for row, (_, goal) in zip(losing, limits)))
+    won = (outcome == 'FINISHED' and moment_available(dd, moment)
+           and moment_result_won(data, requirements, limits, actor))
     receipt = dict(digest=digest, won=won, data=data)
     state = dict(dd.state, dd_program_moments={'pending': None, 'receipts': {
         **ledger.get('receipts', {}), game_uuid: receipt}})
     if won:
+        if moment.program.id in HISTORICAL_AGGREGATE_PROGRAMS:
+            backfill_program_aggregates(dd, state)
         credit(dd, state, moment.program, game_uuid, {moment.task.key: 1})
     dd.save(state)
     return receipt
@@ -1439,11 +1735,15 @@ def moment_reply(dd, node, response, route, params, team_id, *, affinity_moments
         for moment in selected:
             mode, wins, _ = moment_requirements(moment)
             pitcher = mode == 'pitching'
+            baker = moment.task.actor == 'Bryan Baker'
+            loaded = ('RBI', 2) in wins or ('RBI', 4) in wins
             grand_slam = ('RBI', 4) in wins
             situation = dict(version=1, name=moment.task.name, inning=9 if pitcher or grand_slam else 1,
-                             inningIsTop=pitcher, scoreCPU=3 if grand_slam else 0, scoreUser=int(pitcher),
-                             userIsHome=True, balls=0, strikes=0, outs=0,
-                             runnerOnFirst=grand_slam, runnerOnSecond=grand_slam, runnerOnThird=grand_slam)
+                             inningIsTop=pitcher or mode == 'game', scoreCPU=3 if grand_slam else 0,
+                             scoreUser=4 if baker else int(pitcher and not moment.task.goals),
+                             userIsHome=True, balls=0, strikes=0, outs=2 if baker else 0,
+                             runnerOnFirst=loaded, runnerOnSecond=loaded,
+                             runnerOnThird=loaded or ('RBI', 1) in wins)
             node(response, 'Situation', id=moment.situation_id, data=json.dumps(situation))
         return True
     if method == 'view_teams' and 'raid_team_id' not in params:

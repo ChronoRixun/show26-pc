@@ -192,20 +192,22 @@ def record_game(state, report, side, *, mode='', dd=None, card_ids=None):
         increments['conquest_strikeouts'] = strikeouts
     elif mode == 'Ranked':
         increments['ranked_xbh'] = batting.get('extra_base_hits', 0)
-    calculated_xp = report_xp(report, side)
-    earned = advance(state, GAMEPLAY_XP if calculated_xp is None else calculated_xp, increments)
-    if report.get('game_uuid') or report.get('uuid'):
-        import dd_affinity
+    tracked = report.get('game_uuid') or report.get('uuid')
+    if tracked:
         import dd_programs
-        before = current(state)['xp']
+        dd_programs.backfill_program_aggregates(dd, state)
+    before = current(state)['xp']
+    calculated_xp = report_xp(report, side)
+    advance(state, GAMEPLAY_XP if calculated_xp is None else calculated_xp, increments)
+    if tracked:
+        import dd_affinity
         if dd is not None and card_ids is None:
             from dd import ids
             card_ids = ids(state['squad'])
         dd_programs.record_game(dd, state, report, side, mode or 'Play vs CPU',
-                                extra_programs=dd_affinity.TRACKS if dd is not None else (),
+                                extra_programs=dd_affinity.PROGRAMS if dd is not None else (),
                                 allowed_items=set(card_ids or ()))
-        earned += current(state)['xp'] - before
-    return earned
+    return current(state)['xp'] - before
 
 
 def task_row(node, parent, task, index, stats, tag):

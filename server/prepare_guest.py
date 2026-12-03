@@ -13,6 +13,11 @@ H2H_REMATCH_SHA256 = '40df1f163a76ca71a9bdffdca963e9412de082bf73bfc56548f1f9162b
 # Test variant: the rematch relink plus anykyty/patches/show26-h2h-online-bypass.toml.
 H2H_BYPASS_SHA256 = 'f18d301af5bc1d5e49517388b69994d9b3ffbb3b87c8e03ad9d022af9d58569b'
 PINNED = {APP_SHA256, H2H_REMATCH_SHA256, H2H_BYPASS_SHA256}
+LIBC_FREE_PINNED = {
+    'f6b9ee211b746de18bfe5fea8654c183a8401b473fb9abd4005e9b041df6005f',
+    '3b1012863e131d81810843c850c74e11457d5ab767e90985d1ef525a1523b7b4',
+    'c9b28694b5ba163feb71ddb46d5cc510438285f2a4a72ab3a6c8e5a89a24f50a',
+}
 TRUST_RVA = 0x2C5104B
 TRUST_LENGTH = 6863
 TRUST_SHA256 = 'cd354ba3887ee7e779ccbdb4db8d39ea68767ff4bbcdc91ab8d08ea2903d464a'
@@ -32,16 +37,18 @@ def section_offset(image, rva, size):
     raise ValueError('trust region is outside PE file data')
 
 
-def install_root(original, output, ca):
+def install_root(original, output, ca, *, libc_free=False):
     if original.resolve() == output.resolve():
         raise ValueError('output must be a different executable')
     image = bytearray(original.read_bytes())
-    if hashlib.sha256(image).hexdigest() not in PINNED:
-        raise ValueError('unexpected PPSA30630 01.018.000 AnyKyty executable')
+    digest = hashlib.sha256(image).hexdigest()
+    fingerprint = f'observed SHA-256 {digest}, {len(image)} bytes'
+    if digest not in (LIBC_FREE_PINNED if libc_free else PINNED):
+        raise ValueError(f'unexpected PPSA30630 01.018.000 AnyKyty executable ({fingerprint})')
     offset = section_offset(image, TRUST_RVA, TRUST_LENGTH + 1)
     if (hashlib.sha256(image[offset:offset + TRUST_LENGTH]).hexdigest() != TRUST_SHA256 or
             image[offset + TRUST_LENGTH] != 0):
-        raise ValueError('guest trust bundle differs from the pinned bytes')
+        raise ValueError(f'guest trust bundle differs from the pinned bytes ({fingerprint})')
 
     pem = ca.read_bytes().replace(b'\r\n', b'\n').strip() + b'\n'
     if len(pem) > TRUST_LENGTH or pem.count(b'-----BEGIN CERTIFICATE-----') != 1 or b'PRIVATE KEY' in pem:
@@ -62,5 +69,6 @@ if __name__ == '__main__':
     parser.add_argument('original', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('ca', type=Path)
+    parser.add_argument('--libc-free', action='store_true')
     args = parser.parse_args()
-    install_root(args.original, args.output, args.ca)
+    install_root(args.original, args.output, args.ca, libc_free=args.libc_free)

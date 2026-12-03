@@ -146,6 +146,26 @@ class GameReportTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ol.decode_cpu_report(body)
 
+    def test_cpu_win_draw_uses_reported_difficulty_and_pays_once(self):
+        players = load_players(ol.ROSTER_SOURCE)
+        args = starter_catalogue(players.values()), load_clubs(ol.ROSTER_SOURCE, players)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'state.json'
+            dd = DiamondDynasty(path, *args)
+            dd.reply('arena_team.create', {})
+            dd.reply('arena_squad.get_loading_screen', {'home_team_id': 10001, 'away_team_id': 0})
+            log = ol.decode_cpu_report(fixture())['log'] + '^n^Hitting Difficulty is G.O.A.T..^n^'
+            upload = fixture(log=log)
+            report, digest = ol.decode_cpu_report(upload), hashlib.sha256(upload).hexdigest()
+            with patch('dd_economy.randbelow', return_value=0):
+                self.assertEqual(dd.record_cpu_report(report, digest, ol.ACCOUNT_ID, ol.USER_NAME, 1), 'accepted')
+            post = ET.fromstring(dd.reply('mlb_game.view_post_game', {'uuid': GAME_UUID}))
+            self.assertEqual(post.find('post_game/rewards/item').get('rarity_id'), '2')
+            saved = path.read_bytes()
+            dd = DiamondDynasty(path, *args)
+            self.assertEqual(dd.record_cpu_report(report, digest, ol.ACCOUNT_ID, ol.USER_NAME, 2), 'duplicate')
+            self.assertEqual(path.read_bytes(), saved)
+
     def test_finished_cpu_gameplay_xp_matches_postgame_receipt_after_retry(self):
         players = load_players(ol.ROSTER_SOURCE)
         args = starter_catalogue(players.values()), load_clubs(ol.ROSTER_SOURCE, players)

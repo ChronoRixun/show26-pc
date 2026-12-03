@@ -27,9 +27,19 @@ class CollectionAndExchangeTest(unittest.TestCase):
     def restart(self):
         self.dd = DiamondDynasty(self.path, self.catalogue)
 
+    def test_all_saved_collection_and_subcollection_ids_are_unique(self):
+        from dd import STARTER_COLLECTION_ID, STARTER_GROUP_ID
+        from dd_exchanges import BASE_COLLECTIONS, COLLECTION_GROUPS, COLLECTIONS, PROGRAM_COLLECTIONS
+
+        ids = [STARTER_COLLECTION_ID, STARTER_GROUP_ID, *(row[0] for row in COLLECTION_GROUPS),
+               *(entry.id for entry in (*BASE_COLLECTIONS, *PROGRAM_COLLECTIONS))]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual([COLLECTIONS[i].name for i in range(27320, 27323)],
+                         ['Spooky J.R. Richard Variant', 'Spooky Andrew Miller Variant', 'Spooky Brian Roberts Variant'])
+
     def test_group_list_live_series_tree_and_recorded_braves_thresholds(self):
         groups = self.call('collection.view_groups').findall('collection_groups/collection_group')
-        self.assertEqual(len(groups), 17)  # Includes the existing local Starter Infield group.
+        self.assertEqual(len(groups), 19)  # Includes the existing local Starter Infield group.
         live = self.call('collection.view_live_series')
         self.assertEqual(len(live.findall('live_series/league/division/team')), 30)
         tiles = self.call('collection.view_collections', collection_group_id=exchange.LIVE_GROUP)

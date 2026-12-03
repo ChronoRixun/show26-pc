@@ -1,6 +1,7 @@
 """Prepare a local Windows run from an extracted Show 26 app0."""
 
 import argparse
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -25,7 +26,12 @@ WINLIBS = Path(os.environ.get('SHOW26_WINLIBS', ROOT / 'toolchain' / 'winlibs' /
 TITLE = 'PPSA30630'
 VERSION = '01.018.000'
 EBOOT_SHA256 = 'ccdda27a7f925de7da216c440b9eb2fbbd1b76f841b4d2a947a71148e5590f2e'
+UNWRAPPED_EBOOT_SHA256 = '9a5adad30c5b7af4e90bde05a28b46cfaebf6697d94bf64d757559e6baeea0e7'
+UNWRAPPED_LIBC_SHA256 = '1f440564a488e0c735c87e6513c71c3ada6d1a23809df9f581c797ceb7463faa'
+DUMP_LIBC = 'sce_module/libc.prx'
+GUEST_LIBC = 'app0/sce_module/libc.prx.guest.prx'
 STAMP = 'preview26.json'
+BOX_SCORE_HOOK = b'Show 26 box-score names installed'
 BASE_IMAGES = ('app.exe', 'app-online.exe')
 H2H_IMAGES = ('app-h2h.exe', 'app-h2h-menu.exe')
 RESOLUTION_TABLE_OFFSET = 0x2D42C70
@@ -41,8 +47,9 @@ MENU_PATCHES = (*DIRECT_PATCHES, 'show26-h2h-online-bypass.toml')
 ASSET_DIRS = ('BOOT', 'CROSS', 'FLUX', 'PS4', 'PS5', 'sce_sys')
 OPTIONAL_ASSET_DIRS = ('_DUPLEX_', 'fakelib')
 ASSET_FILES = ('ampr_emu.index', 'eboot.bin', 'FILELIST_PS5.BIN')
+FRONTEND_OVERLAY = 'servers_local.xml'
 CERT_FILES = ('ca.pem', 'ca.key', 'server.pem', 'server.key')
-RUN_SUPPORT = ('ssl/cert.pem', 'app0/FRONTEND/servers_local.xml', 'app0/sce_module/libc.prx.guest.prx')
+RUN_SUPPORT = ('ssl/cert.pem', 'app0/FRONTEND/servers_local.xml')
 TOOLCHAIN_DLLS = ('libgcc_s_seh-1.dll', 'libstdc++-6.dll', 'libwinpthread-1.dll')
 RUNTIME_DLLS = ('mimalloc.dll', 'mimalloc-redirect.dll')
 CERTGEN = {name: f'runtime/tools/{name}.exe' for name in ('gen_key', 'cert_write')}
@@ -55,6 +62,37 @@ HOSTS = (
     's3.amazonaws.com',
     'theshow-shared.s3.us-east-2.amazonaws.com',
 )
+
+DUMP_SHA256 = {
+    DUMP_LIBC: '96898077db1f2f8ebdfb9eca9ff9f0ebfe462edfb96f952df5e9a6e70dde8398',
+    # Top-level files copied to app0.
+    'ampr_emu.index': '1462f31659e8f1361fa3e25a829326c7fa54a86aa55674b417b3873da962ff44',
+    'eboot.bin': EBOOT_SHA256,
+    'FILELIST_PS5.BIN': '719bba3be520e9c47f5504dc83dc03ad010552a628e8b3cedb640bf1de0b05f1',
+    # Loose FRONTEND files copied by stage_assets.
+    'FRONTEND/CUSTOMTEAMLOCATIONS.TDT': 'd91031c5b73134fa481b42305f73609d8ac75bffda8bd27303291e456dafed97',
+    'FRONTEND/CUSTOMTEAMNAMES.TDT': '28b37a7ca2faff7bbf74f1289ce81926881a98bd56f005f2bdea6d15b7505a76',
+    'FRONTEND/FACE.DAT': 'f2b398ebeed70ac889f4a488078fe4abdb0d7f6378eb208d666f295e008480bb',
+    'FRONTEND/MLB13V1.TSD': 'b9c11c65343bda17ca982e26a9f0f970d09f0010d7ace11f6ca011d881385424',
+    'FRONTEND/PERSONALITY_TABLE.XML': '3549374a5cc058423755d11ec8abf9382ac6c1d672228d93346df83c85b85586',
+    'FRONTEND/PROFILE_ACHIEVEMENTS.XML': '07a0d4f434216427b20493d0275aba139d69dff1aceddaa52547b351c858dde3',
+    'FRONTEND/SAVEDATA_KEY.BIN': '595918ea3dc4bfc6b1ea3c7cc1e25f41c3d7f05318b8d3d896e6b7b7a0de2d5c',
+    'FRONTEND/SERVERS.XML': '316b51e9bd01af08283603035435a32d0f01b5c375f24bff15f8ff86ffa9d142',
+    'FRONTEND/VF_PATTERNS.XML': 'de69197377833876787aba7a86bcc9aaf55bf2ba642672c18d6e209bfb5153a9',
+    # Default and live roster inputs read by the local server.
+    'FRONTEND/STATS/PLAYERS.BIN': 'e9c98bc79afbb5e0f148aa55bb794c9cea535b512ad374915ac8bbdd745f91c9',
+    'FRONTEND/STATS/PLAYERS_LIVE.BIN': 'e0ba1f1a64f2878f4335c23e4f7e96eda29b427645a8f3933c5523c84b64a740',
+    'FRONTEND/STATS/ROSTERS.BIN': 'd83a6974d28e009d295329d8f4284f73ded2e78f0b540d7f927449deffa5630b',
+    'FRONTEND/STATS/ROSTERS_LIVE.BIN': 'd83a6974d28e009d295329d8f4284f73ded2e78f0b540d7f927449deffa5630b',
+    'FRONTEND/STATS/STATS.BIN': '0d89a714ae788fea593a58ffa8e74c97f3b53316aafb4fe61e1eb15e8cc16792',
+    'FRONTEND/STATS/STATS_LIVE.BIN': '0d89a714ae788fea593a58ffa8e74c97f3b53316aafb4fe61e1eb15e8cc16792',
+    # Title metadata, PlayGo and trophy data read through the sce_sys junction.
+    'sce_sys/icon0.png': '50d0e9d747ee7249dbf3fe0a1b51f200878b8c0de9e5915039e57abee482418a',
+    'sce_sys/param.json': 'c5e0122c68637078b860b6a4cf202ff7ba86cdd925d383c50bf24ff19f542a93',
+    'sce_sys/playgo-chunk.dat': 'b142cb39e1f6c6baa5198d9958c48d92d125df22b845d535fbb7b5ede989d0dc',
+    'sce_sys/trophy2/trophy00.ucp': 'f20bbf18596fa82e42ec28c9b5f0f137167c59e178cf1c4dbaaee5fdb515564a',
+    'sce_sys/uds/uds00.ucp': '09874bb61f6bf4009a86062e7cb44edb6c3b8b7ad8695f5893127fcd3f9e3867',
+}
 
 
 def sha256(path):
@@ -77,27 +115,80 @@ def owned_stage(stage, parent):
     return stage.resolve() == stage and stage.parent == parent and not stage.is_junction()
 
 
-def verify_dump(dump):
+class DumpMismatch(ValueError):
+    def __init__(self, changed, missing):
+        problems = changed + missing
+        names = [name for name, _ in problems]
+        summary = names[0]
+        others = len(names) - 1
+        if others:
+            summary += f' and {others} {"other" if others == 1 else "others"}'
+        if changed:
+            reason = f"Your game folder doesn't match the expected unmodified {TITLE} {VERSION} copy"
+        else:
+            reason = 'Your game folder is missing required files'
+        super().__init__(
+            f'{reason} ({summary}). Try a fresh dump of {VERSION}. Affected files are {", ".join(names)}.'
+        )
+        self.changed = tuple(changed)
+        self.missing = tuple(missing)
+        self.details = '\n'.join(f'{name}: {detail}' for name, detail in problems)
+
+
+def verify_dump(dump, *, libc_free=False):
+    for name in (*ASSET_DIRS, 'FRONTEND', 'FRONTEND/STATS'):
+        if not (dump / name).is_dir():
+            raise ValueError(f'missing app0 directory {name}')
+
+    changed = []
+    missing = []
+    for name, expected in DUMP_SHA256.items():
+        if libc_free and name == DUMP_LIBC:
+            continue
+        path = dump / name
+        if not path.is_file():
+            missing.append((name, f'expected SHA-256 {expected}, file missing'))
+            continue
+        observed = sha256(path)
+        if observed != expected:
+            changed.append((name, f'expected SHA-256 {expected}, found SHA-256 {observed}'))
+
+    known = {name.casefold() for name in DUMP_SHA256}
+    frontend = (path for path in (dump / 'FRONTEND').iterdir()
+                if not path.is_dir() and path.name.casefold() != FRONTEND_OVERLAY)
+    modules = (dump / 'sce_module').glob('*.prx', case_sensitive=False)
+    for path in sorted((*frontend, *modules)):
+        name = path.relative_to(dump).as_posix()
+        if name.casefold() not in known:
+            changed.append((name, 'unexpected file for this version'))
+    if changed or missing:
+        raise DumpMismatch(changed, missing)
+
     try:
         metadata = json.loads((dump / 'sce_sys' / 'param.json').read_text(encoding='utf-8-sig'))
     except (OSError, ValueError):
         raise ValueError('could not read app0/sce_sys/param.json') from None
     if not isinstance(metadata, dict) or metadata.get('titleId') != TITLE or metadata.get('contentVersion') != VERSION:
         raise ValueError(f'expected title {TITLE} version {VERSION} in app0/sce_sys/param.json')
-    eboot = dump / 'eboot.bin'
-    if not eboot.is_file() or sha256(eboot) != EBOOT_SHA256:
-        raise ValueError('eboot.bin SHA-256 does not match the supported dump')
-    for name in (*ASSET_FILES, 'sce_module/libc.prx'):
-        if not (dump / name).is_file():
-            raise ValueError(f'missing app0 file {name}')
-    for name in (*ASSET_DIRS, 'FRONTEND', 'FRONTEND/STATS'):
-        if not (dump / name).is_dir():
-            raise ValueError(f'missing app0 directory {name}')
+
+
+def select_libc_mode(dump, *, libc_free=False):
+    if libc_free:
+        verify_dump(dump, libc_free=True)
+        return True
+    try:
+        verify_dump(dump)
+    except DumpMismatch as error:
+        if error.missing or [name for name, _ in error.changed] != [DUMP_LIBC]:
+            raise
+        verify_dump(dump, libc_free=True)
+        return True
+    return False
 
 
 def runtime_files(lib_dir, runtime_bin):
     files = {path.name: path for path in lib_dir.glob('*.prx')}
-    required = ('libkernel', 'libSceAgcDriver', 'libSceVideoOut', 'libSceNet', 'libSceNetCtl',
+    required = ('libc', 'libkernel', 'libSceAgcDriver', 'libSceVideoOut', 'libSceNet', 'libSceNetCtl',
                 'libSceHttp', 'libSceHttp2', 'libSceSsl', 'libSceNpAuth', 'libSceNpManager', 'libSceNpWebApi2')
     if not all(f'{name}.prx' in files for name in required):
         raise ValueError(f'incomplete Show 26 runtime in {lib_dir}')
@@ -124,13 +215,13 @@ def stage_assets(dump, run):
     for name in ASSET_FILES:
         shutil.copyfile(dump / name, app0 / name)
     for source in (dump / 'FRONTEND').iterdir():
-        if source.name.casefold() == 'servers_local.xml':
+        if source.name.casefold() == FRONTEND_OVERLAY:
             continue
         if source.is_dir():
             CreateJunction(str(source), str(front / source.name))
         else:
             shutil.copyfile(source, front / source.name)
-    shutil.copyfile(SERVER / 'servers_local.xml', front / 'servers_local.xml')
+    shutil.copyfile(SERVER / FRONTEND_OVERLAY, front / FRONTEND_OVERLAY)
 
 
 def create_certificates(certs, scratch, openssl):
@@ -258,11 +349,27 @@ def combine_manifests(names, output, elf):
             merged.write('\n' + '\n'.join(lines[1:]) + '\n')
 
 
-def relink_images(dump, stage, scratch, relinker, runtime_bin, h2h):
+def relink_images(dump, stage, scratch, relinker, runtime_bin, h2h, *, libc_free=False):
     env = dict(os.environ, PATH=f'{runtime_bin}{os.pathsep}{os.environ.get("PATH", "")}')
     logs = stage / 'prepare.log'
     unwrap = RUNTIME / 'tools' / 'unwrap_self.py'
     trust = SERVER / 'prepare_guest.py'
+    input_hashes = []
+
+    def record_input(name, digest):
+        detail = f'{name} SHA-256 {digest}'
+        input_hashes.append(detail)
+        with logs.open('ab') as log:
+            log.write(f'[relink input] {detail}\n'.encode('ascii'))
+
+    def relink_error(message):
+        return ValueError(f'{message} (relink inputs {", ".join(input_hashes)})')
+
+    def verify_input(name, path, expected, mismatch):
+        digest = sha256(path)
+        record_input(name, digest)
+        if digest != expected:
+            raise relink_error(mismatch)
 
     def run(name, *args):
         with logs.open('ab') as log:
@@ -273,24 +380,40 @@ def relink_images(dump, stage, scratch, relinker, runtime_bin, h2h):
         if result.returncode:
             lines = logs.read_text(encoding='utf-8', errors='replace').splitlines()
             detail = next((line for line in reversed(lines) if line.strip()), str(result.returncode))
-            raise ValueError(f'{name} failed ({detail})')
+            raise relink_error(f'{name} failed ({detail})')
 
-    (scratch / 'sce_module').mkdir()
+    if libc_free:
+        with logs.open('ab') as log:
+            log.write(b'[libc mode] Runtime libc; dump libc is not linked.\n')
+    record_input('eboot.bin', EBOOT_SHA256)
+    if not libc_free:
+        record_input(f'{DUMP_LIBC} (dump)', sha256(dump / DUMP_LIBC))
     run('unwrap executable', sys.executable, '-I', unwrap, dump / 'eboot.bin', 'input.elf')
-    run('unwrap libc', sys.executable, '-I', unwrap, dump / 'sce_module' / 'libc.prx',
-        'sce_module/libc.prx')
+    verify_input('input.elf (unwrapped eboot.bin)', scratch / 'input.elf', UNWRAPPED_EBOOT_SHA256,
+                 f'unwrapped eboot.bin differs from the supported {TITLE} {VERSION} executable')
+    relink = (relinker, '--windows', '--registry')
+    install = (sys.executable, '-I', trust)
+    if libc_free:
+        relink += ('--skip-sce-module',)
+        install += ('--libc-free',)
+    else:
+        (scratch / 'sce_module').mkdir()
+        run('unwrap libc', sys.executable, '-I', unwrap, dump / DUMP_LIBC, DUMP_LIBC)
+        verify_input(
+            f'{DUMP_LIBC} (unwrapped)', scratch / DUMP_LIBC, UNWRAPPED_LIBC_SHA256,
+            f"your dump's {DUMP_LIBC} differs from the supported dump after unwrapping. "
+            f"Re-extract {TITLE} {VERSION} from your own copy",
+        )
     ca = stage / 'certs' / 'ca.pem'
     base = stage / BASE_IMAGES[0]
-    run('relink plain executable', relinker, '--windows', '--registry', 'input.elf', base)
-    run('install local CA', sys.executable, '-I', trust, base, stage / BASE_IMAGES[1], ca)
+    run('relink plain executable', *relink, 'input.elf', base)
+    run('install local CA', *install, base, stage / BASE_IMAGES[1], ca)
     if h2h:
         for names, file in ((DIRECT_PATCHES, stage / H2H_IMAGES[0]), (MENU_PATCHES, stage / 'menu-plain.exe')):
             manifest = scratch / f'{file.stem}.toml'
             combine_manifests(names, manifest, scratch / 'input.elf')
-            run(f'relink {file.stem}', relinker, '--windows', '--registry', '--patches',
-                manifest, 'input.elf', file)
-        run('install local CA for menu match', sys.executable, '-I', trust,
-            stage / 'menu-plain.exe', stage / H2H_IMAGES[1], ca)
+            run(f'relink {file.stem}', *relink, '--patches', manifest, 'input.elf', file)
+        run('install local CA for menu match', *install, stage / 'menu-plain.exe', stage / H2H_IMAGES[1], ca)
         (stage / 'menu-plain.exe').unlink()
         for sidecar in stage.glob('menu-plain.*.json'):
             sidecar.unlink()
@@ -314,10 +437,13 @@ def stage_render_1080p(folder, image):
     return name
 
 
-def stage_peer(dump, stage, files, images):
+def stage_peer(dump, stage, files, images, *, libc_free=False):
     peer = stage / 'peer'
     stage_assets(dump, peer)
-    for relative in (*images, 'app0/sce_module/libc.prx.guest.prx', 'ssl/cert.pem'):
+    relatives = (*images, 'ssl/cert.pem')
+    if not libc_free:
+        relatives += (GUEST_LIBC,)
+    for relative in relatives:
         target = peer / relative
         target.parent.mkdir(exist_ok=True)
         os.link(stage / relative, target)
@@ -329,7 +455,10 @@ def stage_peer(dump, stage, files, images):
 def check_existing(output, inputs):
     try:
         state = json.loads((output / STAMP).read_text(encoding='utf-8'))
-        if state['inputs'] != inputs:
+        recorded_inputs = state['inputs']
+        if 'box_score_names' in inputs and 'box_score_names' not in recorded_inputs:
+            recorded_inputs['box_score_names'] = False
+        if recorded_inputs != inputs:
             raise ValueError('choose a new output folder for different preparation inputs')
         for name, digest in state['files'].items():
             file = output / name
@@ -343,12 +472,21 @@ def check_existing(output, inputs):
         raise ValueError('choose a new output folder because the existing setup manifest is invalid') from None
 
 
-def prepare(dump, requested, build, runtime_bin, openssl, h2h, *, render_1080p=False):
+def box_score_supported(library):
+    return library.is_file() and BOX_SCORE_HOOK in library.read_bytes()
+
+
+def prepare(dump, requested, build, runtime_bin, openssl, h2h, *, render_1080p=False, box_score_names=False,
+            package_version=None, transfer=None, fetch_art=None, libc_free=False):
     dump = dump.resolve()
     build = build.resolve()
     runtime_bin = runtime_bin.resolve()
-    output = output_path(dump, requested)
-    verify_dump(dump)
+    output = requested if transfer is not None else output_path(dump, requested)
+    automatic_fallback = not libc_free
+    libc_free = select_libc_mode(dump, libc_free=libc_free)
+    automatic_fallback = automatic_fallback and libc_free
+    if automatic_fallback:
+        print(f'Using runtime libc because {DUMP_LIBC} differs; every other pinned file matches.')
     lib_dir = RUNTIME / 'libs' if PACKAGED else build / 'core' / 'libs' / 'libs'
     files = runtime_files(lib_dir, runtime_bin)
     relinker = RUNTIME / 'relinker.exe' if PACKAGED else build / 'core' / 'relinker' / 'relinker.exe'
@@ -361,9 +499,20 @@ def prepare(dump, requested, build, runtime_bin, openssl, h2h, *, render_1080p=F
         'patches': {manifest_path(name).name: sha256(manifest_path(name)) for name in MENU_PATCHES} if h2h else {},
         'runtime': {name: sha256(path) for name, path in sorted(files.items())},
     }
+    if package_version is not None:
+        inputs['package_version'] = package_version
     if render_1080p:
         inputs['render_1080p'] = True
-    if output.exists() and (not output.is_dir() or any(output.iterdir())):
+    if libc_free:
+        inputs['libc_free'] = True
+    if box_score_names and not box_score_supported(files['libSceNet.prx']):
+        raise ValueError('build the runtime with Show 26 box-score name support first, or use --no-box-score-names')
+    inputs['box_score_names'] = box_score_names
+    if transfer is not None:
+        from carry26 import empty_destination, file_signature, pin_directory
+
+        empty_destination(output)
+    elif output.exists() and (not output.is_dir() or any(output.iterdir())):
         check_existing(output, inputs)
         print(f'Already prepared and verified: {output}')
         return
@@ -372,7 +521,15 @@ def prepare(dump, requested, build, runtime_bin, openssl, h2h, *, render_1080p=F
     stage = Path(tempfile.mkdtemp(prefix=f'.{output.name}-', dir=output.parent))
     peer_images = H2H_IMAGES if h2h else ()
     images = BASE_IMAGES + peer_images
+    stage_handle = ExitStack()
+    stage_id = None
     try:
+        if transfer is not None:
+            stage_id = file_signature(pin_directory(stage_handle, stage))[:3]
+            if fetch_art is not None:
+                fetch_cards(dump, stage, fetch_art)
+            transfer.collect(stage)
+            transfer.write_receipt(stage)
         with tempfile.TemporaryDirectory(prefix='show26-relink-') as temp:
             scratch = Path(temp)
             stage_assets(dump, stage)
@@ -382,17 +539,18 @@ def prepare(dump, requested, build, runtime_bin, openssl, h2h, *, render_1080p=F
             create_certificates(stage / 'certs', scratch, openssl)
             (stage / 'ssl').mkdir()
             shutil.copyfile(stage / 'certs' / 'ca.pem', stage / 'ssl' / 'cert.pem')
-            relink_images(dump, stage, scratch, relinker, runtime_bin, h2h)
+            relink_images(dump, stage, scratch, relinker, runtime_bin, h2h, libc_free=libc_free)
             if render_1080p:
                 images += tuple(stage_render_1080p(stage, name) for name in images)
                 peer_images += tuple(render_1080p_name(name) for name in peer_images)
             if h2h:
-                stage_peer(dump, stage, files, peer_images)
+                stage_peer(dump, stage, files, peer_images, libc_free=libc_free)
 
         runtime_paths = [f'libs/{name}' for name in files]
-        tracked = [*images, *RUN_SUPPORT, *(f'certs/{name}' for name in CERT_FILES), *runtime_paths]
+        support = RUN_SUPPORT if libc_free else (*RUN_SUPPORT, GUEST_LIBC)
+        tracked = [*images, *support, *(f'certs/{name}' for name in CERT_FILES), *runtime_paths]
         if h2h:
-            tracked.extend(f'peer/{name}' for name in (*peer_images, *RUN_SUPPORT, *runtime_paths))
+            tracked.extend(f'peer/{name}' for name in (*peer_images, *support, *runtime_paths))
         junctions = {}
         for run in ((stage, stage / 'peer') if h2h else (stage,)):
             app = run / 'app0'
@@ -402,15 +560,32 @@ def prepare(dump, requested, build, runtime_bin, openssl, h2h, *, render_1080p=F
         state = {'inputs': inputs, 'files': {name: sha256(stage / name) for name in tracked},
                  'junctions': junctions}
         (stage / STAMP).write_text(json.dumps(state, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-        if not owned_stage(stage, output.parent) or output_path(dump, requested) != output:
-            raise ValueError('staging or output location changed during setup')
-        if output.is_dir():
+        if transfer is not None:
+            transfer.check_unchanged()
+            empty = empty_destination(output)
+        else:
+            if not owned_stage(stage, output.parent) or output_path(dump, requested) != output:
+                raise ValueError('staging or output location changed during setup')
+            empty = output.is_dir()
+        if empty:
             output.rmdir()
+        stage_handle.close()
         stage.rename(output)
     finally:
-        if stage.exists() and owned_stage(stage, output.parent):
+        stage_handle.close()
+        if transfer is not None and stage_id is not None:
+            try:
+                with ExitStack() as cleanup:
+                    current = file_signature(pin_directory(cleanup, stage))[:3]
+                if current == stage_id:
+                    # Windows rmtree removes junctions themselves without visiting their targets.
+                    shutil.rmtree(stage)
+            except FileNotFoundError:
+                pass  # Successful rename or the staging path is already gone.
+        elif transfer is None and stage.exists() and owned_stage(stage, output.parent):
             shutil.rmtree(stage)
-    print(f'Prepared {TITLE} {VERSION}: {output}')
+    mode = ' (runtime libc)' if libc_free else ''
+    print(f'Prepared {TITLE} {VERSION}: {output}{mode}')
 
 
 def fetch_cards(dump, output, art):
@@ -458,6 +633,101 @@ def fetch_cards(dump, output, art):
         raise ValueError(f'optional card setup failed: {error}') from None
 
 
+def target_package_version(args):
+    from carry26 import read_record, version_key
+
+    if PACKAGED:
+        package_version = read_record(ROOT / 'show26-package.json').get('version')
+        version_key(package_version)
+    else:
+        package_version = args.package_version
+        if package_version is not None:
+            version_key(package_version)
+    return package_version
+
+
+def setup_run(args, *, package_version, transfer=None):
+    openssl = None
+    if not PACKAGED:
+        executable = shutil.which(args.openssl or 'openssl')
+        if executable is None:
+            raise ValueError('install OpenSSL 3 for Windows or give the path to openssl.exe with --openssl')
+        openssl = str(Path(executable).resolve())
+    fetch = args.fetch_cards or args.fetch_card_art
+    prepare(args.dump, args.output, getattr(args, 'build', BUILD),
+            getattr(args, 'runtime_bin', RUNTIME / 'libs'), openssl, args.h2h,
+            render_1080p=args.render_1080p, box_score_names=args.box_score_names,
+            package_version=package_version, transfer=transfer,
+            libc_free=getattr(args, 'libc_free', False),
+            fetch_art=args.fetch_card_art if transfer is not None and fetch else None)
+    if fetch and transfer is None:
+        fetch_cards(args.dump, args.output.resolve(), args.fetch_card_art)
+
+
+def carry_run(args):
+    from carry26 import Refused, Transfer, absolute, empty_destination, pin_path, source_lock, source_version, version_key
+
+    transfer = Transfer(Path(os.path.abspath(args.carry_from)), None, None, args.dump / 'FRONTEND' / 'STATS')
+    sys.path.insert(0, str(SERVER))
+    try:
+        dump = args.dump.resolve()
+        transfer.roster_source = dump / 'FRONTEND' / 'STATS'
+        transfer.to_version = target_package_version(args)
+        if transfer.to_version is None:
+            raise Refused('give the target --package-version when preparing from a source checkout')
+        source = absolute(args.carry_from)
+        output = absolute(args.output)
+        if source.is_relative_to(dump) or dump.is_relative_to(source):
+            raise Refused('choose a source run outside the dump and its parents')
+        if output.is_relative_to(source) or source.is_relative_to(output):
+            raise Refused('source and destination runs must be separate')
+        if output.is_relative_to(dump) or dump.is_relative_to(output):
+            raise Refused('choose an output folder outside the dump and its parents')
+        if PACKAGED and (not output.is_relative_to(ROOT) or output == ROOT):
+            raise Refused('choose a run directory inside the extracted package folder')
+        with ExitStack() as handles:
+            pin_path(handles, source)
+            transfer.source = absolute(source.resolve(strict=True))
+            if transfer.source.is_relative_to(dump) or dump.is_relative_to(transfer.source):
+                raise Refused('choose a source run outside the dump and its parents')
+            transfer.from_version = source_version(transfer.source, title=TITLE, title_version=VERSION, eboot=EBOOT_SHA256)
+            if version_key(transfer.from_version) > version_key(transfer.to_version):
+                raise Refused('source package version is newer than the target')
+            transfer.transient_lock = handles.enter_context(source_lock(transfer.source, check=args.carry_check))
+            with ExitStack() as destination:
+                with ExitStack() as leaf:
+                    existing = pin_path(leaf, output, allow_absent=True)
+                    present = existing == output
+                    output = absolute(existing.resolve(strict=True) / output.relative_to(existing))
+                    if any(output.is_relative_to(path) or path.is_relative_to(output)
+                           for path in (transfer.source, dump)):
+                        raise Refused('destination resolves to the source run, dump or an ancestor')
+                    if present:
+                        empty_destination(output)
+                    pin_path(destination, output.parent, allow_absent=True)
+                if args.carry_check:
+                    select_libc_mode(dump, libc_free=getattr(args, 'libc_free', False))
+                    transfer.collect()
+                    transfer.check_unchanged()
+                    transfer.receipt_payload()
+                else:
+                    pin_path(destination, output.parent, create=True)
+                    args.output = output
+                    setup_run(args, package_version=transfer.to_version, transfer=transfer)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        if not args.carry_check:
+            raise
+        if isinstance(error, DumpMismatch):
+            print(error.details, file=sys.stderr)
+        print(json.dumps(transfer.receipt(str(error))))
+        return 1
+    finally:
+        sys.path.remove(str(SERVER))
+    if args.carry_check:
+        print(json.dumps(transfer.receipt()))
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('dump', type=Path, help='path to the extracted app0 directory')
@@ -465,30 +735,38 @@ def main():
                         help=f'new or previously prepared run directory (default {DEFAULT_RUN.relative_to(ROOT)})')
     parser.add_argument('--h2h', action='store_true', help='also prepare the direct and menu-match variants')
     parser.add_argument('--render-1080p', action='store_true', help='also prepare images that use the 1080p render table')
+    parser.add_argument('--box-score-names', action=argparse.BooleanOptionalAction, default=False,
+                        help='opt in to experimental native DD box-score and line-score names in online play')
+    parser.add_argument('--carry-from', type=Path, help='copy progress from a stopped, compatible Show 26 run')
+    parser.add_argument('--carry-check', action='store_true', help='check carry-over without writing files')
+    parser.add_argument('--libc-free', action='store_true',
+                        help='force the relink that uses the runtime libc (automatic when only libc.prx differs)')
     if not PACKAGED:
         parser.add_argument('--build', type=Path, default=BUILD)
         parser.add_argument('--runtime-bin', type=Path, default=WINLIBS, help='WinLibs bin directory')
         parser.add_argument('--openssl', help='path to openssl.exe when it is outside PATH')
+        parser.add_argument('--package-version', help='target release version for a source-checkout run')
     catalogue = parser.add_mutually_exclusive_group()
     catalogue.add_argument('--fetch-cards', action='store_true', help='fetch the public card list')
     catalogue.add_argument('--fetch-card-art', action='store_true', help='fetch the public card list and art')
     args = parser.parse_args()
+    if args.carry_check and args.carry_from is None:
+        parser.error('--carry-check requires --carry-from')
+    if args.carry_check and (args.fetch_cards or args.fetch_card_art):
+        parser.error('--carry-check cannot fetch optional content')
     try:
         if sys.platform != 'win32':
             raise ValueError('this setup requires Windows')
-        openssl = None
-        if not PACKAGED:
-            executable = shutil.which(args.openssl or 'openssl')
-            if executable is None:
-                raise ValueError('install OpenSSL 3 for Windows or give the path to openssl.exe with --openssl')
-            openssl = str(Path(executable).resolve())
-        prepare(args.dump, args.output, getattr(args, 'build', BUILD),
-                getattr(args, 'runtime_bin', RUNTIME / 'libs'), openssl, args.h2h, render_1080p=args.render_1080p)
-        if args.fetch_cards or args.fetch_card_art:
-            fetch_cards(args.dump, args.output.resolve(), args.fetch_card_art)
-    except (OSError, ValueError) as error:
+        # A preflight must leave neither run nor package bytecode behind.
+        if args.carry_from is not None:
+            sys.dont_write_bytecode = True
+            return carry_run(args)
+        setup_run(args, package_version=target_package_version(args))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        if isinstance(error, DumpMismatch):
+            print(error.details, file=sys.stderr)
         parser.exit(1, f'Prepare failed: {error}\n')
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

@@ -1,0 +1,231 @@
+from contextlib import redirect_stderr
+import hashlib
+import io
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import prepare26
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class DumpInputsTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.dump = Path(temp.name) / 'app0'
+        for name in (*prepare26.ASSET_DIRS, 'FRONTEND/STATS'):
+            (self.dump / name).mkdir(parents=True)
+        self.files = {
+            'sce_module/libc.prx': b'original libc',
+            'ampr_emu.index': b'index',
+            'eboot.bin': b'original eboot',
+            'FILELIST_PS5.BIN': b'file list',
+            'FRONTEND/FACE.DAT': b'original faces',
+            'FRONTEND/STATS/PLAYERS_LIVE.BIN': b'original players',
+            'sce_sys/param.json': b'{"titleId":"PPSA30630","contentVersion":"01.018.000"}',
+        }
+        for name, data in self.files.items():
+            path = self.dump / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        self.enterContext(patch.object(prepare26, 'DUMP_SHA256',
+                                       {name: digest(data) for name, data in self.files.items()
+                                        if name in prepare26.DUMP_SHA256}))
+        self.enterContext(patch.object(prepare26, 'EBOOT_SHA256', digest(self.files['eboot.bin'])))
+
+    def test_reference_files_are_accepted(self):
+        (self.dump / 'FRONTEND/servers_local.xml').write_bytes(b'replaced by setup')
+        (self.dump / 'FRONTEND/STATS/GAMEDATA.BIN').write_bytes(b'junction-only asset')
+        prepare26.verify_dump(self.dump)
+
+    def test_automatic_matching_dump_keeps_pinned_path(self):
+        self.assertFalse(prepare26.select_libc_mode(self.dump))
+
+    def test_automatic_libc_only_change_selects_runtime(self):
+        (self.dump / prepare26.DUMP_LIBC).write_bytes(b'PKG-extracted libc')
+        self.assertTrue(prepare26.select_libc_mode(self.dump))
+
+    def test_automatic_fallback_refuses_each_other_changed_pin(self):
+        (self.dump / prepare26.DUMP_LIBC).write_bytes(b'PKG-extracted libc')
+        for name, data in self.files.items():
+            if name == prepare26.DUMP_LIBC:
+                continue
+            with self.subTest(name=name):
+                try:
+                    (self.dump / name).write_bytes(data + b'changed')
+                    with self.assertRaises(prepare26.DumpMismatch):
+                        prepare26.select_libc_mode(self.dump)
+                finally:
+                    (self.dump / name).write_bytes(data)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Show 26 setup requires Windows')
+    def test_automatic_wrong_eboot_refused_before_staging(self):
+        (self.dump / prepare26.DUMP_LIBC).write_bytes(b'PKG-extracted libc')
+        (self.dump / 'eboot.bin').write_bytes(b'wrong eboot')
+        output = self.dump.parent / 'refused-run'
+        argv = ['prepare26.py', str(self.dump), str(output), '--openssl', sys.executable]
+        stderr = io.StringIO()
+        with (patch.object(sys, 'argv', argv), patch.object(prepare26, 'PACKAGED', False),
+              patch.object(prepare26, 'runtime_files') as runtime, redirect_stderr(stderr),
+              self.assertRaises(SystemExit) as stopped):
+            prepare26.main()
+        self.assertEqual(stopped.exception.code, 1)
+        runtime.assert_not_called()
+        self.assertFalse(output.exists())
+        self.assertIn('eboot.bin', stderr.getvalue())
+
+    def test_automatic_fallback_refuses_missing_libc(self):
+        (self.dump / prepare26.DUMP_LIBC).unlink()
+        with self.assertRaisesRegex(prepare26.DumpMismatch, r'sce_module/libc\.prx'):
+            prepare26.select_libc_mode(self.dump)
+
+    def test_automatic_fallback_refuses_missing_eboot(self):
+        (self.dump / prepare26.DUMP_LIBC).write_bytes(b'PKG-extracted libc')
+        (self.dump / 'eboot.bin').unlink()
+        with self.assertRaisesRegex(prepare26.DumpMismatch, r'eboot\.bin'):
+            prepare26.select_libc_mode(self.dump)
+
+    def test_automatic_fallback_refuses_extra_module(self):
+        (self.dump / prepare26.DUMP_LIBC).write_bytes(b'PKG-extracted libc')
+        (self.dump / 'sce_module/extra.prx').write_bytes(b'extra module')
+        with self.assertRaisesRegex(prepare26.DumpMismatch, r'extra\.prx'):
+            prepare26.select_libc_mode(self.dump)
+
+    def test_automatic_fallback_still_checks_title_metadata(self):
+        (self.dump / prepare26.DUMP_LIBC).write_bytes(b'PKG-extracted libc')
+        data = b'{"titleId":"PPSA00000","contentVersion":"01.018.000"}'
+        (self.dump / 'sce_sys/param.json').write_bytes(data)
+        prepare26.DUMP_SHA256['sce_sys/param.json'] = digest(data)
+        with self.assertRaisesRegex(ValueError, r'expected title PPSA30630'):
+            prepare26.select_libc_mode(self.dump)
+
+    def test_libc_variants_and_absent_module_directory_are_accepted(self):
+        path = self.dump / 'sce_module/libc.prx'
+        path.write_bytes(b'different libc')
+        with self.assertRaisesRegex(prepare26.DumpMismatch, r'sce_module/libc\.prx'):
+            prepare26.verify_dump(self.dump)
+        prepare26.verify_dump(self.dump, libc_free=True)
+        path.unlink()
+        path.parent.rmdir()
+        prepare26.verify_dump(self.dump, libc_free=True)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Show 26 setup requires Windows')
+    def test_mixed_dump_cli_keeps_hashes_out_of_the_launcher_message(self):
+        # Keep the eboot and version metadata unchanged, as with a partial update.
+        changed = {
+            'sce_module/libc.prx': b'updated libc',
+            'FRONTEND/FACE.DAT': b'updated faces',
+            'FRONTEND/STATS/PLAYERS_LIVE.BIN': b'updated players',
+            'ampr_emu.index': b'updated index',
+        }
+        for name, data in changed.items():
+            (self.dump / name).write_bytes(data)
+        output = self.dump.parent / 'run'
+        argv = ['prepare26.py', str(self.dump), str(output), '--openssl', sys.executable]
+        stderr = io.StringIO()
+        with (patch.object(sys, 'argv', argv), patch.object(prepare26, 'PACKAGED', False),
+              patch.object(prepare26, 'runtime_files') as runtime, redirect_stderr(stderr),
+              self.assertRaises(SystemExit) as stopped):
+            prepare26.main()
+        self.assertEqual(stopped.exception.code, 1)
+        runtime.assert_not_called()
+        self.assertFalse(output.exists())
+        lines = stderr.getvalue().splitlines()
+        self.assertEqual(lines[-1], (
+            "Prepare failed: Your game folder doesn't match the expected unmodified PPSA30630 "
+            '01.018.000 copy (sce_module/libc.prx and 3 others). Try a fresh dump of 01.018.000. '
+            'Affected files are sce_module/libc.prx, ampr_emu.index, FRONTEND/FACE.DAT, '
+            'FRONTEND/STATS/PLAYERS_LIVE.BIN.'
+        ))
+        details = '\n'.join(lines[:-1])
+        for name, data in changed.items():
+            self.assertIn(
+                f'{name}: expected SHA-256 {digest(self.files[name])}, found SHA-256 {digest(data)}',
+                details,
+            )
+
+    def test_unpinned_modules_and_frontend_copies_are_refused(self):
+        for name in ('sce_module/EXTRA.PRX', 'FRONTEND/EXTRA.DAT'):
+            (self.dump / name).write_bytes(b'unknown file')
+        for libc_free in (False, True):
+            with self.subTest(libc_free=libc_free):
+                with self.assertRaisesRegex(ValueError, r'FRONTEND/EXTRA\.DAT.*sce_module/EXTRA\.PRX'):
+                    prepare26.verify_dump(self.dump, libc_free=libc_free)
+
+    def test_missing_pinned_input_names_the_file(self):
+        (self.dump / 'FRONTEND/FACE.DAT').unlink()
+        with self.assertRaisesRegex(ValueError, r'missing required files \(FRONTEND/FACE\.DAT\)'):
+            prepare26.verify_dump(self.dump)
+
+
+@unittest.skipUnless(sys.platform == 'win32', 'Show 26 setup requires Windows')
+class RelinkInputsTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.dump = self.root / 'app0'
+        self.scratch = self.root / 'Preparación'
+        self.stage = self.root / 'stage'
+        for folder in (self.dump, self.scratch, self.stage):
+            folder.mkdir(parents=True)
+        self.eboot = b'unwrapped eboot fixture'
+        self.relinker = self.root / 'relinker.exe'
+
+    def exercise(self, *, eboot=None, refuse_pe=False, h2h=False, libc_free=True):
+        def run(args, *, cwd, stdout, **_kwargs):
+            if args[2:3] == (prepare26.RUNTIME / 'tools/unwrap_self.py',):
+                decoded = (self.eboot if eboot is None else eboot) if args[-1] == 'input.elf' else b'changed libc'
+                (cwd / args[-1]).write_bytes(decoded)
+            elif refuse_pe and args[2:3] == (prepare26.SERVER / 'prepare_guest.py',):
+                stdout.write(b'ValueError: simulated executable fingerprint\n')
+                return subprocess.CompletedProcess(args, 1)
+            elif args[0] == self.relinker:
+                args[-1].touch()
+            return subprocess.CompletedProcess(args, 0)
+
+        with (patch.object(prepare26, 'UNWRAPPED_EBOOT_SHA256', digest(self.eboot)),
+              patch.object(prepare26, 'combine_manifests'),
+              patch('prepare26.subprocess.run', side_effect=run) as runner):
+            self.runner = runner
+            prepare26.relink_images(self.dump, self.stage, self.scratch, self.relinker, self.root, h2h,
+                                    libc_free=libc_free)
+
+    def test_relinks_without_reading_dump_libc(self):
+        self.exercise(h2h=True)
+        commands = [call.args[0] for call in self.runner.call_args_list]
+        unwraps = [args[-1] for args in commands if args[2:3] == (prepare26.RUNTIME / 'tools/unwrap_self.py',)]
+        self.assertEqual(unwraps, ['input.elf'])
+        relinks = [args for args in commands if args[0] == self.relinker]
+        self.assertEqual(len(relinks), 3)
+        self.assertTrue(all('--skip-sce-module' in args for args in relinks))
+
+    def test_unexpected_unwrapped_eboot_is_refused_before_relink(self):
+        changed = self.eboot + b'!'
+        with self.assertRaisesRegex(ValueError, r'unwrapped eboot\.bin differs') as error:
+            self.exercise(eboot=changed)
+        self.assertNotIn(self.relinker, [call.args[0][0] for call in self.runner.call_args_list])
+        self.assertIn(digest(changed), str(error.exception))
+
+    def test_default_refuses_changed_unwrapped_libc_before_relink(self):
+        raw = self.dump / prepare26.DUMP_LIBC
+        raw.parent.mkdir()
+        raw.write_bytes(b'wrapped libc')
+        with self.assertRaisesRegex(ValueError, r'sce_module/libc\.prx differs') as error:
+            self.exercise(libc_free=False)
+        self.assertNotIn(self.relinker, [call.args[0][0] for call in self.runner.call_args_list])
+        self.assertIn(digest(b'changed libc'), str(error.exception))
+
+    def test_pe_refusal_keeps_both_eboot_fingerprints(self):
+        with self.assertRaisesRegex(ValueError, r'simulated executable fingerprint') as error:
+            self.exercise(refuse_pe=True)
+        for value in (prepare26.EBOOT_SHA256, digest(self.eboot)):
+            self.assertIn(value, str(error.exception))
+            self.assertIn(value, (self.stage / 'prepare.log').read_text(encoding='utf-8'))

@@ -14,7 +14,7 @@ import time
 
 from prepare26 import (
     BASE_IMAGES, DEFAULT_RUN, H2H_IMAGES, HOSTS, PACKAGED, ROOT, RUNTIME, SERVER, STAMP, TITLE, VERSION,
-    check_existing, render_1080p_name,
+    box_score_supported, check_existing, render_1080p_name,
 )
 
 LAUNCHER = (RUNTIME / 'tools' if PACKAGED else RUNTIME.parent / 'scripts') / 'launch.py'
@@ -125,12 +125,15 @@ def stop_process(process):
         process.wait(30)
 
 
-def server_command(root):
-    return [sys.executable, '-E', '-s', '-B', SERVER / 'olserver.py', '--run-dir', root]
+def server_command(root, unlock_all_cards=None):
+    command = [sys.executable, '-E', '-s', '-B', SERVER / 'olserver.py', '--run-dir', root]
+    if unlock_all_cards is not None:
+        command.append('--unlock-all-cards' if unlock_all_cards else '--no-unlock-all-cards')
+    return command
 
 
-def start_server(root, env, log):
-    server = spawn(server_command(root), root, env, log)
+def start_server(root, env, log, unlock_all_cards=None):
+    server = spawn(server_command(root, unlock_all_cards), root, env, log)
     try:
         deadline = time.monotonic() + 30
         while server.poll() is None and time.monotonic() < deadline:
@@ -183,7 +186,7 @@ def start_game(root, side, mode, image, env, logs, seconds, guarded, address):
     return process
 
 
-def dry_run(root, sides, mode, image, local, guarded, seconds, address, setup):
+def dry_run(root, sides, mode, image, local, guarded, seconds, address, setup, unlock_all_cards=None):
     check_existing(root, setup)
     stamp = json.loads((root / STAMP).read_bytes())
     dump = Path(setup['dump'])
@@ -192,7 +195,7 @@ def dry_run(root, sides, mode, image, local, guarded, seconds, address, setup):
     paths = [root]
     commands = []
     if local:
-        commands.append(server_command(root))
+        commands.append(server_command(root, unlock_all_cards))
         paths.extend((SERVER / 'olserver.py', SERVER / 'ol-messages.csv', root / 'certs'))
     if guarded:
         paths.extend((PAD, LAUNCHER))
@@ -212,7 +215,16 @@ def dry_run(root, sides, mode, image, local, guarded, seconds, address, setup):
     }, indent=2))
 
 
-def play(root, mode, *, guarded=False, seconds=None, address=None, dry=False, render_1080p=False):
+def online_box_score_names(root, setup, override):
+    if override is None:
+        return setup.get('box_score_names') is True
+    if override and not box_score_supported(root / 'libs' / 'libSceNet.prx'):
+        raise ValueError('the prepared runtime does not support --box-score-names')
+    return override
+
+
+def play(root, mode, *, guarded=False, seconds=None, address=None, dry=False, render_1080p=False,
+         unlock_all_cards=None, box_score_names=None):
     if PACKAGED and not root.is_relative_to(ROOT):
         raise ValueError('choose a run directory inside the extracted package folder')
     setup = read_setup(root)
@@ -230,17 +242,22 @@ def play(root, mode, *, guarded=False, seconds=None, address=None, dry=False, re
         image = render_1080p_name(image)
     for side in sides:
         check_lane(root, side, image, guarded)
+    show_box_names = mode == 'online' and online_box_score_names(root, setup, box_score_names)
     if dry:
-        dry_run(root, sides, mode, image, local, guarded, seconds, address, setup)
+        dry_run(root, sides, mode, image, local, guarded, seconds, address, setup, unlock_all_cards)
         return
     with ExitStack() as locks:
         for side in sides:
             locks.enter_context(lock_lane(lane(root, side)))
-        launch_session(root, sides, mode, image, local, guarded, seconds, address)
+        launch_session(root, sides, mode, image, local, guarded, seconds, address,
+                       unlock_all_cards=unlock_all_cards, show_box_names=show_box_names)
 
 
-def launch_session(root, sides, mode, image, local, guarded, seconds, address):
+def launch_session(root, sides, mode, image, local, guarded, seconds, address, *,
+                   unlock_all_cards=None, show_box_names=False):
     env = game_environment(root, local=local, guarded=guarded)
+    if show_box_names:
+        env['APS5_SHOW26_BOX_SCORE_NAMES'] = '1'
     log_root = root / 'logs'
     log_root.mkdir(exist_ok=True)
     logs = Path(tempfile.mkdtemp(prefix=datetime.now().strftime('%Y%m%d-%H%M%S-') + mode + '-', dir=log_root))
@@ -250,7 +267,7 @@ def launch_session(root, sides, mode, image, local, guarded, seconds, address):
     marker = root / TEST_ACTIVE
     try:
         if local:
-            server = start_server(root, env, logs / 'server.log')
+            server = start_server(root, env, logs / 'server.log', unlock_all_cards)
         for side in sides:
             started = start_game(root, side, mode, image, env, logs, seconds, guarded, address)
             active.append((side, started))
@@ -313,6 +330,10 @@ def main():
                         help=f'prepared directory (default {DEFAULT_RUN.relative_to(ROOT)})')
     parser.add_argument('--dry-run', action='store_true', help='verify paths without launching any processes')
     parser.add_argument('--render-1080p', action='store_true', help='use the prepared 1080p render table')
+    parser.add_argument('--unlock-all-cards', action=argparse.BooleanOptionalAction, default=None,
+                        help='override the prepared run\'s unlock-all-cards.json for this Play')
+    parser.add_argument('--box-score-names', action=argparse.BooleanOptionalAction, default=None,
+                        help='override the prepared run\'s online DD box-score and line-score names')
     commands = parser.add_subparsers(dest='mode', required=True)
     for mode in ('offline', 'online', 'h2h-host', 'h2h-join'):
         command = commands.add_parser(mode)
@@ -335,7 +356,8 @@ def main():
         root = args.run.resolve()
         if args.mode != 'test':
             address = join_address(args.address) if args.mode == 'h2h-join' else None
-            play(root, args.mode, address=address, dry=args.dry_run, render_1080p=args.render_1080p)
+            play(root, args.mode, address=address, dry=args.dry_run, render_1080p=args.render_1080p,
+                 unlock_all_cards=args.unlock_all_cards, box_score_names=args.box_score_names)
         elif args.action in ('stop', 'pad'):
             if args.dry_run:
                 raise ValueError('--dry-run needs a play mode')
@@ -345,7 +367,8 @@ def main():
             if args.seconds < 65:
                 raise ValueError('allow at least 65 seconds for the input guard check')
             play(root, args.action, guarded=True, seconds=args.seconds, dry=args.dry_run,
-                 render_1080p=args.render_1080p)
+                 render_1080p=args.render_1080p, unlock_all_cards=args.unlock_all_cards,
+                 box_score_names=args.box_score_names)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f'Play failed: {error}\n')
     except KeyboardInterrupt:

@@ -21,7 +21,8 @@ from pathlib import Path
 
 from challenge import ChallengeBoard
 from card_art_runtime import ArtBundle, PACKAGES, ROUTE as CARD_ART_ROUTE
-from dd import DDRequestError, DiamondDynasty, LOCAL_ACCOUNT_ID, load_catalogue, load_clubs, load_players
+from dd import DDRequestError, DiamondDynasty, LOCAL_ACCOUNT_ID, load_card_records, load_catalogue, load_clubs, load_players
+from dd_showdown_local import cover_textures
 
 TITLE = 'PPSA30630'
 ROOT = Path(__file__).resolve().parent
@@ -626,7 +627,8 @@ async def handle_https(reader, writer, log, roster_downloads=None):
         await asyncio.gather(writer.wait_closed(), return_exceptions=True)
 
 
-async def run(dd_save=DD_SAVE, *, roster_source=ROSTER_SOURCE, certs=CERTS, cpu_reports=CPU_REPORTS, art_dir=PACKAGES):
+async def run(dd_save=DD_SAVE, *, roster_source=ROSTER_SOURCE, certs=CERTS, cpu_reports=CPU_REPORTS, art_dir=PACKAGES,
+              unlock_setting=None, unlock_all_cards=None):
     def log(message):
         print(f'{datetime.datetime.now().isoformat(timespec="milliseconds")} {message}', flush=True)
 
@@ -638,17 +640,27 @@ async def run(dd_save=DD_SAVE, *, roster_source=ROSTER_SOURCE, certs=CERTS, cpu_
         metadata[kind] = roster_reply(kind, archive)
         downloads[roster_route(kind)] = archive
     players = load_players(roster_source)
-    dd = DiamondDynasty(dd_save, load_catalogue(roster_source, players=players), load_clubs(roster_source, players))
+    records = load_card_records()
+    identities = load_players(roster_source, include_non_mlb=True)
+    dd = DiamondDynasty(dd_save, load_catalogue(roster_source, players=players, records=records),
+                        load_clubs(roster_source, players),
+                        unlock_setting=unlock_setting, unlock_all_cards=unlock_all_cards)
     log(f'loaded {len(dd.cards)} LE90-backed cards for the local account')
+    log(f'unlock all cards: {"on" if dd.unlock_all_cards else "off"}')
     active = {card.imported['uuid'] for card in dd.cards.values() if card.imported is not None}
     art = ArtBundle.load(art_dir, app0=roster_source.parents[1], active=active,
                          roster=dd.local_cards.values(),
-                         identities=load_players(roster_source, include_non_mlb=True).values(),
-                         port=HTTPS_PORT, log=log)
+                         identities=identities.values(),
+                         display_only={row['uuid'] for row in records} - active,
+                         port=HTTPS_PORT, log=log, extra_textures=cover_textures())
     dd.bind_card_art(art.bindings, art.roster_bindings)
+    dd.bind_reward_metadata(records, identities.values(), art.roster_bindings, art.display_bindings,
+                            mounted_art=art.mounted_rewards)
+    dd.showdown_cover_names = art.extra_names
     downloads.update(art.downloads)
-    log(f'prepared {len(art.downloads)} card-art texture ZIPs, {len(art.bindings)-len(art.downloads)} imported native '
-        f'bindings and {len(art.roster_bindings)} stock Live bindings')
+    card_downloads = len(art.downloads) - len(art.extra_names)
+    log(f'prepared {card_downloads} card-art texture ZIPs, {len(art.bindings) - card_downloads} imported native '
+        f'bindings, {len(art.roster_bindings)} stock Live bindings and {len(art.extra_names)} local Showdown covers')
     challenge = ChallengeBoard(log, frame, (BIND, PORT), expiry)
     binary = await start_binary(log, roster_metadata=metadata, dd=dd, challenge=challenge,
                                 certs=certs, cpu_reports=cpu_reports, art=art)
@@ -664,6 +676,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=f'{TITLE} local startup service')
     parser.add_argument('--dd-save', type=Path)
     parser.add_argument('--run-dir', type=Path, help='prepared run folder with certs, app0 and local state')
+    parser.add_argument('--unlock-all-cards', action=argparse.BooleanOptionalAction, default=None)
     args = parser.parse_args()
     if args.run_dir:
         directory = args.run_dir.resolve()
@@ -671,6 +684,9 @@ if __name__ == '__main__':
         asyncio.run(run(args.dd_save or directory / 'dd-state.json',
                         roster_source=directory / 'app0' / 'FRONTEND' / 'STATS',
                         certs=directory / 'certs', cpu_reports=directory / 'cpu-reports',
-                        art_dir=override if override.is_dir() else PACKAGES))
+                        art_dir=override if override.is_dir() else PACKAGES,
+                        unlock_setting=directory / 'unlock-all-cards.json', unlock_all_cards=args.unlock_all_cards))
     else:
-        asyncio.run(run(args.dd_save or DD_SAVE))
+        save = args.dd_save or DD_SAVE
+        asyncio.run(run(save, unlock_setting=save.with_name('unlock-all-cards.json'),
+                        unlock_all_cards=args.unlock_all_cards))

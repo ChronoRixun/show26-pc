@@ -3,6 +3,7 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from collections import Counter
+from dataclasses import replace
 from unittest.mock import patch
 
 from dd import DDRequestError, DiamondDynasty, load_catalogue
@@ -98,23 +99,116 @@ class StarterContentTest(unittest.TestCase):
 
     def test_shop_prices_odds_and_atomic_purchase(self):
         self.create()
-        offers = self.call('show_shop_product.view').findall('products/product')
-        self.assertEqual([int(row.get('cost')) for row in offers], [1500, 15000, 30000, 75000, 5000, 5000])
+        offers = [row for row in self.call('show_shop_product.view').findall('products/product')
+                  if int(row.get('cost'))]
+        self.assertEqual([int(row.get('cost')) for row in offers], [75000, 1500, 15000, 30000, 5000, 5000])
         self.assertEqual([[(int(odds.get('min_ovr')), int(odds.get('denominator')))
                            for odds in row.findall('odds/rate')] for row in offers],
-                         [[(85, 40), (80, 10), (75, 3)], [(85, 50), (80, 10), (75, 1)],
-                          [(85, 25), (80, 1)], [(90, 9), (85, 1)], [(85, 1)], [(85, 2), (80, 1)]])
+                         [[(90, 9), (85, 1)], [(85, 40), (80, 10), (75, 3)],
+                          [(85, 50), (80, 10), (75, 1)], [(85, 25), (80, 1)], [(85, 1)], [(85, 2), (80, 1)]])
         before = self.path.read_bytes()
         with self.assertRaises(DDRequestError):
-            self.call('show_shop_product.buy', product_id=offers[1].get('id'), quantity=1)
+            self.call('show_shop_product.buy', product_id=offers[0].get('id'), quantity=1)
         self.assertEqual(self.path.read_bytes(), before)
-        receipt = self.call('show_shop_product.buy', product_id=offers[0].get('id'), quantity=1).find('purchase')
+        receipt = self.call('show_shop_product.buy', product_id=offers[1].get('id'), quantity=1).find('purchase')
         self.assertEqual(self.call('universal_profile.view_currency').find('wallet').get('currency'), '3500')
         self.assertIn('11', [item.get('quantity') for item in self.call('inventory.view_packs').findall('items/item')])
         saved = self.path.read_bytes()
         self.dd = DiamondDynasty(self.path, self.catalogue)
         self.call('show_shop_product.purchase_complete', purchase_uuid=receipt.get('uuid'))
         self.assertEqual(self.path.read_bytes(), saved)
+
+    def test_free_player_offers_claim_and_open_once_across_restart(self):
+        native = next(iter(self.dd.local_cards.values()))
+        specs = (
+            ('Free Carlos Beltran Pack', 'c7cebbe61badeb22540175ae682d8110',
+             'Carlos Beltran', 'All-Star', 'Mets', 'NYM', 85),
+            ('Free Pipeline George Lombard Jr.', '6cf0039d077f7a54b124292dd4938566',
+             'George Lombard Jr.', 'Pipeline', 'Yankees', 'NYY', 99),
+        )
+        uuids = {row[1] for row in specs}
+        local_cards = {item: card for item, card in self.dd.cards.items()
+                       if card.imported is None or card.imported['uuid'] not in uuids}
+        _, squad, reward = self.catalogue
+        expected_ids = {'Free Carlos Beltran Pack': '510030', 'Free Pipeline George Lombard Jr.': '510031'}
+        for offer_name, uuid, name, series, team, abbreviation, rank in specs:
+            with self.subTest(offer=offer_name):
+                card = replace(native, attributes=native.attributes[:3] + bytes([rank]) + native.attributes[4:],
+                               imported=dict(uuid=uuid, name=name, display_position='CF', series=series,
+                                             series_id=1, team=team, team_short_name=abbreviation,
+                                             rarity='Diamond' if rank == 85 else 'Red Diamond'))
+                self.dd = DiamondDynasty(self.path, ({**local_cards, card.item: card}, squad, reward))
+                self.create()
+                offers = self.call('show_shop_product.view').findall('products/product')
+                offer = next(row for row in offers if row.get('name') == offer_name)
+                self.assertEqual(offer.get('id'), expected_ids[offer_name])
+                self.assertEqual(len({row.get('id') for row in offers}), len(offers))
+                self.assertEqual((offer.get('cost'), offer.get('purchase_limit'), offer.get('purchase_limit_used')),
+                                 ('0', '1', '0'))
+                before = set(self.dd.state['packs'])
+                receipt = self.call('show_shop_product.buy', product_id=offer.get('id')).find('purchase')
+                pack_id, = set(self.dd.state['packs']) - before
+                saved = self.path.read_bytes()
+                self.dd = DiamondDynasty(self.path, (local_cards, squad, reward))
+                self.call('show_shop_product.purchase_complete', purchase_uuid=receipt.get('uuid'))
+                used = self.call('show_shop_product.view', filter_id=offer.get('id')).find('products/product')
+                self.assertEqual((used.get('purchase_limit_used'), used.get('quantity_remaining')), ('1', '0'))
+                with self.assertRaises(DDRequestError):
+                    self.call('show_shop_product.buy', product_id=offer.get('id'))
+                self.assertEqual(self.path.read_bytes(), saved)
+                result = self.call('inventory.open_pack', item_id=pack_id).findall('items/item')
+                self.assertEqual([(row.get('uuid'), row.get('rank'), row.get('quantity')) for row in result],
+                                 [(uuid, str(rank), '1')])
+                saved = self.path.read_bytes()
+                self.dd = DiamondDynasty(self.path, (local_cards, squad, reward))
+                repeat = self.call('inventory.open_pack', item_id=pack_id).findall('items/item')
+                self.assertEqual([row.attrib for row in repeat], [row.attrib for row in result])
+                self.assertEqual(self.path.read_bytes(), saved)
+                self.assertEqual(self.call('universal_profile.view_currency').find('wallet').get('currency'), '5000')
+
+    def test_free_offer_ids_stay_in_the_reserved_shop_range(self):
+        import dd_affinity
+        import dd_conquest
+        import dd_economy
+        import dd_exchanges
+        import dd_mini_catalog
+        import dd_programs
+        import dd_quest
+        import dd_showdown
+
+        free_ids = {key for key, offer in dd_economy.SHOP.items() if offer.cost == 0}
+        self.assertEqual(free_ids, set(range(510030, 510037)))
+        occupied = {
+            *dd_economy.ITEMS, *dd_economy.REWARD_CARDS, *dd_exchanges.COLLECTIONS, *dd_programs.PROGRAMS,
+            *(program.id for program in dd_affinity.PROGRAMS), *dd_quest.QUESTS,
+            *dd_mini_catalog.SEASONS, *dd_mini_catalog.CHALLENGES,
+            dd_conquest.MAP_ID, dd_showdown.RAID_ID,
+        }
+        self.assertTrue(free_ids.isdisjoint(occupied))
+        self.assertTrue(free_ids.isdisjoint(self.dd.cards))
+        for identifier in free_ids:
+            self.assertEqual(dd_economy.SHOP[identifier].packs, ((identifier, 1),))
+            pack = PACKS[identifier]
+            self.assertTrue(pack.reward_uuid or pack.is_choice or pack.contents)
+
+    def test_audio_shop_limit_persists_after_purchase_completion_and_restart(self):
+        self.create()
+        self.dd.save(dict(self.dd.state, starting_stubs=55000))
+        offer = next(row for row in self.call('show_shop_product.view').findall('products/product')
+                     if row.get('name').startswith('Audio Unlockables'))
+        product = offer.get('id')
+        self.assertEqual((offer.get('purchase_limit'), offer.get('quantity_remaining')), ('10', '10'))
+        for _ in range(10):
+            receipt = self.call('show_shop_product.buy', product_id=product).find('purchase')
+            self.call('show_shop_product.purchase_complete', purchase_uuid=receipt.get('uuid'))
+        saved = self.path.read_bytes()
+        self.dd = DiamondDynasty(self.path, self.catalogue)
+        offer = self.call('show_shop_product.view', filter_id=product).find('products/product')
+        self.assertEqual((offer.get('purchase_limit_used'), offer.get('quantity_remaining')), ('10', '0'))
+        with self.assertRaises(DDRequestError):
+            self.call('show_shop_product.buy', product_id=product)
+        self.assertEqual(self.path.read_bytes(), saved)
+        self.assertEqual(self.call('universal_profile.view_currency').find('wallet').get('currency'), '5000')
 
     def test_progression_card_and_task_catalogues(self):
         self.create()

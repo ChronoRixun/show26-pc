@@ -22,7 +22,12 @@ SERVER_FILES = (
     'card_art26.py', 'card_art_runtime.py', 'card_import26.py', 'challenge.py', 'dd.py',
     'dd_affinity.py', 'dd_exchanges.py', 'dd_gameplay_xp.py', 'dd_programs.py',
     'dd_conquest.py', 'dd_economy.py', 'dd_mini.py', 'dd_moments.py', 'dd_progression.py', 'dd_quest.py',
-    'dd_showdown.py', 'ol-messages.csv', 'olserver.py', 'prepare_guest.py', 'servers_local.xml',
+    'dd_conquest_catalog.py', 'dd_conquest_field.py', 'dd_conquest_local.py',
+    'dd_mini_catalog.py', 'dd_mini_progress.py', 'dd_moments_catalog.py', 'dd_moments_entries.py',
+    'dd_shop_local.py',
+    'dd_programs_015.py', 'dd_programs_015_moments.py',
+    'dd_showdown.py', 'dd_showdown_derby.py', 'dd_showdown_local.py',
+    'ol-messages.csv', 'olserver.py', 'prepare_guest.py', 'servers_local.xml',
 )
 EXPECTED_PRXS = 413
 MISSING_TEST262 = ('3rdparty/quickjs/test262', '5ef1e5723be95296f36afb0386676fed0205869c')
@@ -248,12 +253,12 @@ def release_members(args, revision, relinker, repos, missing, source_zip):
             },
         }),
         'show26-package.json': json_bytes({
-            'format': 1, 'version': args.version, 'python': PYTHON_EXE, 'prepare': 'tools/prepare26.py',
+            'format': 1, 'carry_over': 1, 'version': args.version, 'python': PYTHON_EXE, 'prepare': 'tools/prepare26.py',
             'play': 'tools/play26.py', 'sums': 'SHA256SUMS.txt',
             'tools': {'certgen': CERTGEN},
         }),
     })
-    files.update((f'tools/{name}', ROOT / 'tools' / name) for name in ('prepare26.py', 'play26.py'))
+    files.update((f'tools/{name}', ROOT / 'tools' / name) for name in ('prepare26.py', 'play26.py', 'carry26.py'))
     files.update((f'runtime/tools/{name}', git(args.source, 'show', f'{revision}:tools/{name}'))
                  for name in ('unwrap_self.py', 'pad_input.py'))
     files.update((f'server/{name}', git(ROOT, 'show', f'{server_tree}:{name}')) for name in SERVER_FILES)

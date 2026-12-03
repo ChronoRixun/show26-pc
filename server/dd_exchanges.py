@@ -7,6 +7,9 @@ from math import exp
 import dd_affinity as affinity
 import dd_economy as economy
 import dd_programs as programs
+from dd_programs_015 import (
+    ALL_STAR_COLLECTION_BASE, ALL_STAR_COLLECTIONS, ALL_TIME_UUIDS, EXTREME_CARDS, EXTREME_COLLECTION_BASE,
+)
 import dd_progression as progression
 
 
@@ -272,6 +275,8 @@ COLLECTION_GROUPS = (
     (27014, 'Starter', 7, 51, 'Complete small collections for rewards.'),
     (27015, 'Uniforms', 5, 315, 'Collect uniforms from 100+ years of baseball history.'),
     (27016, 'Unlockables & Equipment', 5, 175, ''),
+    (27017, 'All-Time Teams EXTREME', 6, 6, 'Collect All-Time Teams Extreme variants.'),
+    (27018, '2026 MLB All-Star Weekend', 4, 4, 'Collect rewards from 2026 MLB All-Star Weekend content.'),
 )
 LIVE_GROUP = 27012
 STARTER_GROUP = 27014
@@ -371,7 +376,17 @@ BASE_COLLECTIONS = (
                  ((2, (programs.card(name, 'Spooky', 99, variant=True),)),),
                  link=(programs.SPOOKY, f'variant-{index}')) for index, name in enumerate(VARIANT_NAMES)),
 )
-COLLECTIONS = {entry.id: entry for entry in BASE_COLLECTIONS}
+PROGRAM_COLLECTIONS = (
+    *(Collection(EXTREME_COLLECTION_BASE + i, 27017, f'Extreme {series} {name} Collection',
+                 (programs.card(name, series, 99, variant=True, recorded_club=club, catalogue_uuid=ALL_TIME_UUIDS[i][1]),), ((1, ()),),
+                 link=(programs.ALL_TIME, f'extreme-{i}'))
+      for i, (name, series, club) in enumerate(EXTREME_CARDS)),
+    *(Collection(ALL_STAR_COLLECTION_BASE + i, 27018, f'Collect {title}',
+                 (programs.card(name, series, ovr, recorded_club=club),), ((1, ()),),
+                 link=(programs.ALL_STAR_GAME, f'all-star-collection-{i}'))
+      for i, (title, name, series, ovr, club, _) in enumerate(ALL_STAR_COLLECTIONS)),
+)
+COLLECTIONS = {entry.id: entry for entry in (*BASE_COLLECTIONS, *PROGRAM_COLLECTIONS)}
 GROUP_SHOWCASE = {
     27001: (ELLY,),
     27003: tuple(programs.item(name) for name in ('G.O.A.T. Test Icon', 'G.O.A.T. Test Banner', 'Touch Grass Icon')),

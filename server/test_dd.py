@@ -3,7 +3,7 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from dd import DDRequestError, DiamondDynasty, load_catalogue, load_clubs, load_players
+from dd import DDRequestError, DiamondDynasty, ids, load_catalogue, load_clubs, load_players, read_unlock_setting
 from dd_economy import GOLD_STARTER, STARTING_STUBS
 from olserver import ROSTER_SOURCE
 
@@ -24,6 +24,15 @@ class DiamondDynastyTest(unittest.TestCase):
 
     def create(self):
         return self.request('arena_team.create', name='Loopback', location='Local', abbreviation='LOC')
+
+    def test_read_only_dd_keeps_state_writes_in_memory(self):
+        self.create()
+        before = self.path.read_bytes()
+        loaded = DiamondDynasty(self.path, self.catalogue, read_only=True)
+        loaded.save(dict(loaded.state, solo_stubs=123))
+        self.assertEqual(loaded.state['solo_stubs'], 123)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
 
     def lineup(self):
         return self.request('arena_squad.view_lineup').find('arena_lineups')
@@ -77,12 +86,101 @@ class DiamondDynastyTest(unittest.TestCase):
         self.assertGreaterEqual(int(designated.get('position')), 1)
         self.assertLess(int(designated.get('position')), 9)
 
+    def test_unlock_all_cards_is_a_reversible_play_overlay(self):
+        self.create()
+        before = self.path.read_bytes()
+        team = self.dd.state['squad']['lineup']
+        slot = team[0][1]
+        self.assertLess(slot, 9)
+        active_squad_ids = set(ids(self.dd.state['squad']))
+        earned = self.dd.owned(self.dd.state)
+        active_players = {self.dd.cards[item].player_id for item in earned}
+        loan = next(c for c in self.dd.cards.values()
+                    if c.position == slot and c.player_id not in active_players)
+        setting = self.path.with_name('unlock-all-cards.json')
+        for enabled in (True, False, True):
+            setting.write_text('{"unlock_all_cards":' + str(enabled).lower() + '}', encoding='utf-8')
+            self.dd = DiamondDynasty(self.path, self.catalogue, unlock_setting=setting)
+            self.assertEqual(self.dd.owned(self.dd.state), earned)
+            options = self.request('arena_squad.filter_inventory', filt_pos=slot)
+            pages = int(options.find('page_stats').get('max_page'))
+            picker_ids = {int(row.get('id')) for row in options.findall('arena_cards/arena_card')}
+            if enabled:
+                self.assertGreater(pages, 1)
+                self.assertEqual(len(picker_ids), 7)
+                for page in range(1, pages):
+                    more = self.request('arena_squad.filter_inventory', filt_pos=slot, page=page)
+                    rows = {int(row.get('id')) for row in more.findall('arena_cards/arena_card')}
+                    self.assertTrue(picker_ids.isdisjoint(rows))
+                    picker_ids.update(rows)
+                self.assertEqual(picker_ids, {c.item for c in self.dd.cards.values()
+                                            if c.position == slot and c.item not in active_squad_ids})
+            self.assertEqual(loan.item in picker_ids, enabled)
+            view = self.request('inventory.search_collection', filter_series='All Series')
+            self.assertEqual(int(view.find('items').get('total')),
+                             len(self.dd.cards) if enabled else len(earned))
+            detail = self.request('inventory.view_item', item_id=loan.item).find('player')
+            self.assertEqual(detail.get('quantity'), '1' if enabled else '0')
+            self.assertEqual(detail.get('no_sell'), '1' if enabled else '0')
+            self.assertEqual(self.path.read_bytes(), before)
+        self.request('arena_squad.assign_player', type='lineup', slot=0, item_mlb_player_id=loan.item)
+        self.assertEqual(int(self.lineup().find('lineup/position').get('id')), loan.item)
+        self.assertEqual(self.dd.state['squad']['lineup'], team)
+        self.assertEqual(self.path.read_bytes(), before)
+        setting.write_text('{"unlock_all_cards":false}', encoding='utf-8')
+        self.dd = DiamondDynasty(self.path, self.catalogue, unlock_setting=setting)
+        self.assertEqual(int(self.lineup().find('lineup/position').get('id')), team[0][0])
+
+    def test_unlock_setting_requires_one_boolean_and_is_read_once(self):
+        setting = self.path.with_name('unlock-all-cards.json')
+        self.assertFalse(read_unlock_setting(setting))
+        for value in ('{"unlock_all_cards":"true"}', '{"unlock_all_cards":1}',
+                      '{"unlock_all_cards":false,"unlock_all_cards":true}', 'null', '{'):
+            setting.write_text(value, encoding='utf-8')
+            self.assertFalse(read_unlock_setting(setting), value)
+        setting.write_text('{"unlock_all_cards":true}', encoding='utf-8')
+        self.dd = DiamondDynasty(self.path, self.catalogue, unlock_setting=setting)
+        setting.write_text('{"unlock_all_cards":false}', encoding='utf-8')
+        self.assertTrue(self.dd.unlock_all_cards)
+        self.assertFalse(DiamondDynasty(self.path, self.catalogue, unlock_setting=setting).unlock_all_cards)
+
+    def test_season_squad_edits_and_picker_exclude_ephemeral_loans(self):
+        self.dd = DiamondDynasty(self.path, self.catalogue, unlock_all_cards=True)
+        self.create()
+        before = self.path.read_bytes()
+        squad = self.dd.state['squad']
+        positions = squad['lineup']
+        position = positions[0][1]
+        owned = self.dd.owned(self.dd.state)
+        loan = next(card.item for card in self.dd.cards.values()
+                    if card.position == position and card.item not in owned)
+        response = ET.Element('response')
+        self.dd.inventory(response, {'filt_pos': position}, squad_override=squad)
+        self.assertNotIn(str(loan), [row.get('id') for row in response.findall('arena_cards/arena_card')])
+        with self.assertRaises(DDRequestError):
+            self.dd.edit('arena_squad.assign_player',
+                         {'type': 'lineup', 'slot': 0, 'item_mlb_player_id': loan}, squad_override=squad)
+        edited = self.dd.edit('arena_squad.swap_position', {'slot_from': 0, 'slot_to': 1}, squad_override=squad)
+        self.assertEqual(edited['lineup'], positions[1::-1] + positions[2:])
+        self.assertIsNone(self.dd.unlocked_squad)
+        self.assertEqual(self.path.read_bytes(), before)
+
     def test_cpu_setup_uses_local_club_roster(self):
         players = load_players(ROSTER_SOURCE)
         self.dd.clubs = load_clubs(ROSTER_SOURCE, players)
         self.create()
         levels = self.request('arena_team.view_cpu_teams').findall('vscpu_value/skill_level')
-        self.assertEqual(len(levels), 5)
+        self.assertEqual([level.get('name') for level in levels],
+                         ['Rookie', 'Veteran', 'All-Star', 'Hall of Fame', 'Legend', 'G.O.A.T.'])
+        keys = ('common', 'bronze', 'silver', 'gold', 'diamond')
+        self.assertEqual([tuple(level.find('team').get(key) for key in keys) for level in levels], [
+            ('40.00', '37.99', '20.32', '1.48', '0.21'),
+            ('20.00', '57.99', '20.32', '1.48', '0.21'),
+            ('10.00', '55.75', '31.97', '1.96', '0.32'),
+            ('0.00', '52.85', '35.79', '11.02', '0.34'),
+            ('0.00', '42.85', '45.61', '11.18', '0.36'),
+            ('0.00', '0.00', '88.90', '9.10', '2.00'),
+        ])
         self.assertEqual([int(row.get('team_id')) for row in levels[0].findall('team')], list(range(30)))
         reply = self.request('arena_team.view_by_team', team_id=0)
         self.assertEqual(reply.find('arena_team').get('name'), 'Orioles')

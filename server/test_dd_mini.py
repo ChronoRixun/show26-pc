@@ -1,10 +1,317 @@
 import tempfile
 import unittest
+import uuid
 import xml.etree.ElementTree as ET
+from collections import Counter
+from copy import deepcopy
 from pathlib import Path
 
 from dd import DiamondDynasty, TEAM_ID, load_clubs, load_players, starter_catalogue
 from olserver import ACCOUNT_ID, ROSTER_SOURCE, USER_NAME
+
+
+class MiniSeasonCatalogTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        players = load_players(ROSTER_SOURCE)
+        cls.args = starter_catalogue(players.values()), load_clubs(ROSTER_SOURCE, players)
+
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.path = Path(folder) / 'state.json'
+        self.dd = DiamondDynasty(self.path, *self.args)
+        self.call('arena_team.create', name='Bearcats', location='Arizona', abbreviation='ARI')
+
+    def call(self, route, **params):
+        return ET.fromstring(self.dd.reply(route, params))
+
+    def challenges(self):
+        return self.call('arena_mini_season.view_challenges').findall('challenge')
+
+    def enter(self, challenge=None, **params):
+        if challenge is not None:
+            params['goal_id'] = challenge.get('mission_id')
+        return self.call('arena_mini_season.enter', **params)
+
+    def play(self, run_id, *, win=True, skill='Rookie', number=0, outcome='FINISHED', card_stats=None):
+        root = self.enter(run_id=run_id).find('mini_season')
+        day = int(root.get('cur_game'))
+        match = root.findall('schedule/day')[day].find('game')
+        slots = {side: int(match.get(f'{side}_team')) for side in ('home', 'away')}
+        clubs = {side: self.call('arena_team.view', mini_run_id=run_id, mini_cpu_idx=slot)
+                 .find('arena_team') for side, slot in slots.items()}
+        game_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f'{run_id}/{day}/{number}'))
+        self.call('arena_mini_season.start_game', run_id=run_id)
+        report = dict(game_uuid=game_uuid, game_type='ARENA', sub_mode=6, outcome=outcome,
+                      scheduled=int(root.get('game_length')),
+                      teams={side: int(club.get('id')) for side, club in clubs.items()},
+                      players={side: ACCOUNT_ID if slot == 0 else 0 for side, slot in slots.items()},
+                      totals={side: dict(runs=int((slot == 0) == win), hits=1, errors=0)
+                              for side, slot in slots.items()},
+                      line_score={side: {'1': int((slot == 0) == win)} for side, slot in slots.items()},
+                      log=f'^n^Hitting Difficulty is {skill}.^n^')
+        if card_stats is not None:
+            side = next(side for side, slot in slots.items() if slot == 0)
+            report['card_stats'] = {side: card_stats}
+        self.assertEqual(self.dd.record_cpu_report(report, game_uuid, ACCOUNT_ID, USER_NAME, day), 'accepted')
+        return report
+
+    def test_picker_has_distinct_local_seasons_and_reward_goals(self):
+        challenges = self.challenges()
+        self.assertEqual(len(challenges), 16)
+        self.assertEqual(challenges[0].get('name'), 'Local Classic')
+        self.assertEqual(len({row.get('theme_id') for row in challenges}), 16)
+        self.assertEqual(len({row.get('mission_id') for row in challenges}), 16)
+        goals = [goal for row in challenges for goal in row.findall('missions/mission')]
+        self.assertEqual(len(goals), len({goal.get('id') for goal in goals}))
+        self.assertTrue(all(34000 <= int(goal.get('id')) < 35000 or goal.get('id') == '26401'
+                            for goal in goals))
+        for row in challenges:
+            self.assertGreaterEqual(len(row.findall('missions/mission')), 6)
+            self.assertGreater(int(row.find('missions').get('total_xp')), 0)
+            self.assertGreater(int(row.find('missions').get('total_items')), 0)
+        self.assertNotIn(b'"mini_season"', self.path.read_bytes())
+        for row in challenges:
+            with self.subTest(season=row.get('name')):
+                league = self.enter(row).find('mini_season')
+                self.assertEqual(league.get('theme_id'), row.get('theme_id'))
+                self.assertEqual(len(league.findall('team')), 8)
+                self.assertEqual(len(league.findall('schedule/day')), 28)
+
+    def test_separate_runs_restore_options_and_lookup_prior_game(self):
+        first, second = self.challenges()[1:3]
+        first_id = int(self.enter(first, game_length=9).find('mini_season').get('run_id'))
+        self.assertEqual(self.call('game_option.view', game_type='ARENAMINIS9')
+                         .find('game_options').get('innings'), '9')
+        report = self.play(first_id)
+        second_id = int(self.enter(second, game_length=3).find('mini_season').get('run_id'))
+        self.assertNotEqual(first_id, second_id)
+        self.assertEqual(self.call('game_option.view', game_type='ARENAMINIS')
+                         .find('game_options').get('innings'), '3')
+        self.dd = DiamondDynasty(self.path, *self.args)
+        self.assertEqual(self.enter().find('mini_season').get('run_id'), str(second_id))
+        self.assertEqual(self.enter(first).find('mini_season').get('cur_game'), '1')
+        self.enter(second)
+        self.assertIsNotNone(self.call('arena_game.summary', uuid=report['game_uuid']).find('arena_game_summary'))
+        saved = self.path.read_bytes()
+        self.assertEqual(self.dd.record_cpu_report(report, report['game_uuid'], ACCOUNT_ID, USER_NAME, 0),
+                         'duplicate')
+        self.assertEqual(self.path.read_bytes(), saved)
+
+    def test_picker_exposes_the_native_schedule_and_goal_counts(self):
+        for challenge in self.challenges():
+            with self.subTest(season=challenge.get('name')):
+                self.assertEqual(challenge.get('max_games'), '28')
+                missions = challenge.find('missions')
+                self.assertEqual(int(missions.get('ms__aadabexac__p')), len(missions.findall('mission')))
+
+    def test_picker_projects_reward_totals_on_the_native_missions_node(self):
+        fields = ('total_xp', 'total_stubs', 'total_packs', 'total_player_cards')
+        for challenge, expected in zip(self.challenges()[:3], (
+                ('18500', '2900', '13', '0'), ('18500', '2300', '19', '0'), ('28000', '3200', '17', '4')),
+                strict=True):
+            with self.subTest(season=challenge.get('name')):
+                missions = challenge.find('missions')
+                self.assertEqual(tuple(missions.get(key) for key in fields), expected)
+
+    def test_classic_goal_views_list_pack_rewards(self):
+        from dd_economy import BATSKIN, LIVE90, SHOW_PACK
+
+        challenge = self.challenges()[0]
+        views = {'picker': challenge, 'hub': self.enter(challenge)}
+        for view, response in views.items():
+            with self.subTest(view=view):
+                goals = {goal.get('name'): goal for goal in response.findall('missions/mission')}
+                finalist = goals['Finalist']
+                trophy = goals['League Trophy']
+                for goal, product, kind, texture in (
+                        (finalist, BATSKIN, '6', 'CPACK_BATSKINS'),
+                        (trophy, LIVE90, '4', 'PACK_THESHOW')):
+                    item = goal.find('item')
+                    self.assertEqual(goal.get('has_item'), '1', goal.get('name'))
+                    self.assertEqual((item.get('id'), item.get('type_id'), item.get('texture_name'),
+                                      item.get('quantity')), (str(product), kind, texture, '1'))
+                self.assertEqual(trophy.get('stubs_amount'), '750')
+                self.assertIn('Live Series 90+', trophy.get('description'))
+                self.assertIn('2 x The Show Pack', trophy.get('description'))
+                extras = trophy.find('additional_rewards/item')
+                self.assertEqual((extras.get('id'), extras.get('quantity')), (str(SHOW_PACK), '2'))
+                first_game = goals['First Game']
+                self.assertEqual((first_game.get('has_item'), first_game.get('stubs_amount')), ('0', '100'))
+
+    def test_win_goals_pay_once_and_advance_through_postseason(self):
+        from dd_mini_catalog import CLASSIC
+
+        self.enter()
+        repeated = next(goal for goal in CLASSIC.goals if goal.stat == 'wins' and goal.repeat == 'cycle')
+        single = next(goal for goal in CLASSIC.goals if goal.stat == 'qualify' and goal.repeat == 'once')
+        before = len(self.dd.state['packs'])
+        for _ in range(repeated.target):
+            self.play(1, skill='All-Star')
+        first = self.enter(run_id=1)
+        condition = first.find(f"missions/mission[@id='{repeated.id}']")
+        self.assertEqual(condition.get('completions'), '1')
+        all_star = next(goal for goal in CLASSIC.goals if goal.stat == 'wins:All-Star')
+        self.assertEqual(first.find(f"missions/mission[@id='{all_star.id}']").get('current_progress'),
+                         str(repeated.target))
+        self.assertGreater(len(self.dd.state['packs']), before)
+        for _ in range(28 - repeated.target):
+            self.play(1, skill='All-Star')
+        after = self.enter(run_id=1)
+        self.assertEqual(after.find('mini_season').get('cur_game'), '28')
+        self.assertEqual(after.find('mini_season').get('round'), 'semifinal')
+        self.assertEqual(after.find(f"missions/mission[@id='{single.id}']").get('completions'), '1')
+        for _ in range(4):
+            self.play(1, skill='All-Star')
+        finish = self.enter(run_id=1)
+        self.assertEqual(finish.find('mini_season').get('round'), 'champion')
+        self.assertEqual(finish.find('mini_season').get('state'), '5')
+        self.assertEqual(self.enter(run_id=1, start_new=1).find('mini_season').get('cur_game'), '0')
+        once = self.enter(run_id=1).find(f"missions/mission[@id='{single.id}']")
+        self.assertEqual(once.get('completions'), '1')
+
+    def test_classic_v1_save_keeps_first_game_receipt_and_award(self):
+        self.enter()
+        report = self.play(1)
+        state = deepcopy(self.dd.state)
+        run = state['mini_season']
+        keys = {'squad', 'results', 'pending', 'receipts', 'game_length'}
+        state['mini_season'] = {key: value for key, value in run.items() if key in keys}
+        state['mini_season']['results'] = [dict(winner=0, loser=7)]
+        receipt = state['mini_season']['receipts'][report['game_uuid']]
+        for field in ('goal_awards', 'run_id', 'xp', 'aligned_progress'):
+            del receipt[field]
+        state.pop('mini_active')
+        self.dd.save(state)
+        self.dd = DiamondDynasty(self.path, *self.args)
+        saved = self.path.read_bytes()
+        view = self.enter(run_id=1)
+        self.assertEqual(view.find("missions/mission[@id='26401']").get('completions'), '1')
+        self.assertEqual(self.path.read_bytes(), saved)
+        self.play(1)
+        self.assertEqual(self.dd.state['solo_stubs'], 100)
+        saved = self.path.read_bytes()
+        self.assertEqual(self.dd.record_cpu_report(report, report['game_uuid'], ACCOUNT_ID, USER_NAME, 0),
+                         'duplicate')
+        self.assertEqual(self.path.read_bytes(), saved)
+
+    def test_quit_leaves_progress_intact_and_pending_run_cannot_be_switched(self):
+        from dd_mini_catalog import SEASONS
+
+        first, second = self.challenges()[1:3]
+        run_id = int(self.enter(first).find('mini_season').get('run_id'))
+        self.play(run_id, outcome='QUIT')
+        self.assertEqual(self.enter(first).find('mini_season').get('cur_game'), '0')
+        self.assertEqual(self.enter(first).find('missions').get('num_complete'), '0')
+        self.call('arena_mini_season.start_game', run_id=run_id)
+        saved = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, 'pending'):
+            self.enter(second)
+        with self.assertRaisesRegex(ValueError, 'pending'):
+            self.call('arena_mini_season.start_game', run_id=list(SEASONS)[2])
+        self.assertEqual(self.path.read_bytes(), saved)
+
+    def test_each_goal_grants_listed_rewards_and_rechecks_are_byte_stable(self):
+        import dd_economy as economy
+        from dd_mini_catalog import SEASONS
+        from dd_mini_progress import grant_goals
+
+        for season in SEASONS.values():
+            for goal in season.goals:
+                with self.subTest(season=season.name, goal=goal.name):
+                    state = deepcopy(self.dd.state)
+                    state['progression'] = {'xp': 401000}
+                    fresh = deepcopy(state)
+                    run = {'goal_units': {str(goal.id): goal.target * goal.scale}}
+                    self.assertEqual(grant_goals(self.dd, state, run, season), [goal.id])
+                    sums = Counter({kind: sum(reward.value for reward in goal.rewards if reward.kind == kind)
+                                    for kind in ('xp', 'stubs')})
+                    self.assertEqual(state['progression']['xp'] - 401000, sums['xp'])
+                    self.assertEqual(economy.wallet(state) - economy.wallet(fresh), sums['stubs'])
+                    packs = Counter(row['product'] for row in state['packs'].values())
+                    packs.subtract(row['product'] for row in fresh['packs'].values())
+                    self.assertEqual(+packs, Counter(r.value for r in goal.rewards if r.kind == 'pack'))
+                    for reward in goal.rewards:
+                        if reward.kind == 'item':
+                            item = str(reward.value)
+                            self.assertEqual(state['owned_items'][item], 1)
+                            self.assertEqual(state['no_sell_items'][item], 1)
+                    settled = deepcopy((state, run))
+                    self.assertEqual(grant_goals(self.dd, state, run, season), [])
+                    self.assertEqual((state, run), settled)
+
+    def test_every_awarded_pack_opens_through_the_normal_inventory_route(self):
+        import dd_economy as economy
+        from dd_mini_catalog import SEASONS
+
+        products = {reward.value for season in SEASONS.values() for goal in season.goals
+                    for reward in goal.rewards if reward.kind == 'pack'}
+        for product in sorted(products):
+            with self.subTest(product=economy.PACKS[product].name):
+                state = deepcopy(self.dd.state)
+                identifier = economy.give_packs(state, product, no_sell=True)
+                self.dd.save(state)
+                if economy.PACKS[product].is_choice:
+                    view = self.call('inventory.draft_pack_open', item_draft_pack_id=identifier)
+                    route = 'inventory.draft_pack_submit_picks'
+                    for round_index in range(int(view.find('draft').get('round_total'))):
+                        size = int(view.find('draft').get('picks_total'))
+                        options = view.findall('draft/picks_current/item')
+                        picks = ','.join(row.get('id') for row in options[:size])
+                        args = dict(item_draft_pack_id=identifier, current_round=round_index, item_pick_ids=picks)
+                        view = self.call(route, **args)
+                        self.assertIsNotNone(view.find('draft/picks_previous/item'))
+                else:
+                    route, args = 'inventory.open_pack', {'item_id': identifier}
+                    self.assertIsNotNone(self.call(route, **args).find('items/item'))
+                self.assertNotIn(identifier, self.dd.state['packs'])
+                saved = self.path.read_bytes()
+                self.call(route, **args)
+                self.assertEqual(self.path.read_bytes(), saved)
+
+    def test_scoped_squad_edit_does_not_edit_the_base_squad(self):
+        self.enter()
+        original = self.dd.state['squad']['lineup'][:]
+        self.call('arena_squad.swap_position', mini_run_id=1, type1='lineup', type2='lineup',
+                  slot_from=0, slot_to=1)
+        self.assertEqual(self.dd.state['squad']['lineup'], original)
+        switched = self.call('arena_squad.view_lineup', mini_run_id=1).findall('arena_lineups/lineup/position')
+        self.assertEqual([int(row.get('item_id')) for row in switched[:2]], [original[1][0], original[0][0]])
+
+    def test_player_goal_requires_the_awarded_card_in_the_season_squad(self):
+        import dd_economy as economy
+        from dd_mini_catalog import SEASONS
+
+        season = SEASONS[34100]
+        goal = next(goal for goal in season.goals if goal.selector == ('items', (119228,)))
+        state = deepcopy(self.dd.state)
+        economy.give_item(state, 119228, no_sell=True)
+        self.dd.save(state)
+        self.enter(goal_id=season.challenge_id)
+        stats = {119228: {'strikeouts': goal.target}}
+        self.play(season.id, card_stats=stats)
+        self.assertNotIn(str(goal.rewards[0].value), self.dd.state['owned_items'])
+        self.call('arena_squad.assign_player', mini_run_id=season.id, type='starters',
+                  slot=0, item_mlb_player_id=119228)
+        self.play(season.id, card_stats=stats)
+        self.assertEqual(self.dd.state['owned_items'][str(goal.rewards[0].value)], 1)
+
+    def test_capped_theme_filters_and_rejects_owned_high_rated_cards(self):
+        import dd_economy as economy
+        from dd_mini_catalog import SEASONS
+
+        season = SEASONS[34250]
+        state = deepcopy(self.dd.state)
+        economy.give_item(state, 121937)
+        self.dd.save(state)
+        self.enter(goal_id=season.challenge_id)
+        view = self.call('arena_squad.filter_inventory', mini_run_id=season.id)
+        self.assertIsNone(view.find("arena_cards/arena_card[@item_id='121937']"))
+        saved = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, '79 OVR'):
+            self.call('arena_squad.assign_player', mini_run_id=season.id, type='starters',
+                      slot=0, item_mlb_player_id=121937)
+        self.assertEqual(self.path.read_bytes(), saved)
 
 
 class LocalMiniSeasonTest(unittest.TestCase):
