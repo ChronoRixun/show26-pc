@@ -195,6 +195,42 @@ class MiniSeasonCatalogTest(unittest.TestCase):
                          'duplicate')
         self.assertEqual(self.path.read_bytes(), saved)
 
+    def test_postgame_receipts_keep_game_currency_and_goal_pack(self):
+        from dd_economy import SHOW_PACK
+
+        self.enter()
+        club = self.call('arena_team.view', mini_run_id=1, mini_cpu_idx=7).find('arena_team')
+        self.assertEqual((club.get('id'), club.get('location'), club.get('name')), ('0', 'Tokyo', 'Kaiju'))
+        self.assertEqual((club.get('home_uniform_team_id'), club.get('away_uniform_team_id')), ('0', '0'))
+        loss = self.play(1, win=False)
+        first = self.call('mlb_game.view_post_game', uuid=loss['game_uuid']).find('post_game')
+        self.assertEqual((first.get('earned_tickets'), first.get('earned_stubs')), ('50', '100'))
+        self.assertEqual(first.findall('rewards/reward'), [])
+        summary = self.call('arena_game.summary', uuid=loss['game_uuid']).find('arena_game_summary')
+        visitor = summary.find('away_team')
+        self.assertEqual((visitor.get('id'), visitor.get('location'), visitor.get('name')), ('0', 'Tokyo', 'Kaiju'))
+        self.assertEqual(summary.find('game').get('away_name'), 'Kaiju')
+        self.assertEqual(summary.get('winning_team'), 'Kaiju')
+
+        away_win = self.play(1)
+        summary = self.call('arena_game.summary', uuid=away_win['game_uuid']).find('arena_game_summary')
+        host = summary.find('home_team')
+        self.assertEqual((host.get('id'), host.get('location'), host.get('name')), ('6', 'Seoul', 'Singers'))
+        self.assertEqual(summary.find('game').get('away_name'), 'Bearcats')
+        for _ in range(3):
+            win = self.play(1)
+        saved = self.path.read_bytes()
+        self.dd = DiamondDynasty(self.path, *self.args)
+        self.assertEqual(self.dd.record_cpu_report(win, win['game_uuid'], ACCOUNT_ID, USER_NAME, 4), 'duplicate')
+        finish = self.call('mlb_game.view_post_game', uuid=win['game_uuid']).find('post_game')
+        self.assertEqual((finish.get('earned_tickets'), finish.get('earned_stubs')), ('50', '0'))
+        packs = {item.get('id') for item in finish.findall('rewards/reward[@type_id="4"]')}
+        self.assertTrue(any(pack in packs and entry['product'] == SHOW_PACK
+                            for pack, entry in self.dd.state['packs'].items()))
+        original = self.call('mlb_game.view_post_game', uuid=loss['game_uuid']).find('post_game')
+        self.assertEqual(ET.tostring(original), ET.tostring(first))
+        self.assertEqual(self.path.read_bytes(), saved)
+
     def test_quit_leaves_progress_intact_and_pending_run_cannot_be_switched(self):
         from dd_mini_catalog import SEASONS
 
@@ -346,9 +382,9 @@ class LocalMiniSeasonTest(unittest.TestCase):
             self.assertEqual(after.find("team[@index='0']").get('losses'), '1')
             game = call('arena_game.summary', uuid=report['game_uuid']).find('arena_game_summary')
             self.assertEqual(game.find('game').get('home_name'), 'Bearcats')
-            self.assertEqual(game.find('game').get('away_name'), 'Orioles')
+            self.assertEqual(game.find('game').get('away_name'), 'Kaiju')
             self.assertEqual(game.find('home_team').get('location'), 'Arizona')
-            self.assertEqual(game.find('away_team').get('location'), 'Baltimore')
+            self.assertEqual(game.find('away_team').get('location'), 'Tokyo')
             self.assertEqual(dd.state['solo_stubs'], 100)
             self.assertEqual(dd.record_cpu_report(report, 'first-game', ACCOUNT_ID, USER_NAME, 2), 'duplicate')
             self.assertEqual(path.read_bytes(), saved)

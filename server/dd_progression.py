@@ -1,6 +1,7 @@
 """Recorded Show 26 XP path and Starter Program content."""
 
 from bisect import bisect_right
+from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass
 
@@ -331,22 +332,73 @@ def reply(dd, node, response, route, params):
     return True
 
 
+def game_grants(before, after):
+    """Snapshot grants made by this settlement before publishing the new save."""
+    items = []
+    owned = before.get('owned_items', {})
+    locked_before = before.get('no_sell_items', {})
+    locked_after = after.get('no_sell_items', {})
+    for item, total in after.get('owned_items', {}).items():
+        quantity = total - owned.get(item, 0)
+        locked = locked_after.get(item, 0) - locked_before.get(item, 0)
+        for count, no_sell in ((quantity - locked, False), (locked, True)):
+            if count > 0:
+                items.append(dict(id=int(item), count=count, no_sell=no_sell))
+    previous_packs = before.get('packs', {})
+    packs = {identifier: dict(definition) for identifier, definition in after.get('packs', {}).items()
+             if identifier not in previous_packs}
+    return dict(stubs=economy.wallet(after) - economy.wallet(before), items=items, packs=packs)
+
+
 def post_game(dd, node, response, receipt, current):
     snapshot = receipt.get('aligned_progress', current)
-    post = node(response, 'post_game', earned_tickets=receipt.get('xp', 0))
+    earned_xp = receipt.get('xp', 0)
+    xp = snapshot.get('xp', 0)
+    tiers = [(index, threshold, reward) for index, (threshold, reward) in enumerate(XP_LEVELS, 1)
+             if xp - earned_xp < threshold <= xp]
+    tier_packs = Counter(reward.value for _, _, reward in tiers if reward.kind == 'pack')
+    tier_item_counts = Counter(reward.value for _, _, reward in tiers if reward.kind in ('card', 'item'))
+    post = node(response, 'post_game', earned_tickets=earned_xp)
     rewards = node(post, 'rewards')
+    grants = receipt.get('postgame_grants')
     draw = receipt.get('rookie_reward')
-    if draw is not None:
+    if grants is not None:
+        post.set('earned_stubs', str(grants['stubs']))
+        for item in grants['items']:
+            count = item['count']
+            if not item['no_sell']:
+                on_xp_path = min(count, tier_item_counts[item['id']])
+                tier_item_counts[item['id']] -= on_xp_path
+                count -= on_xp_path
+            if not count:
+                continue
+            row = economy.profile_item(node, rewards, economy.item_fields(dd, item['id']),
+                                       count, item['no_sell'])
+            row.tag = 'reward'
+            if draw is not None and item['id'] == draw['item'] and not item['no_sell']:
+                row.set('is_new', str(draw['is_new']))
+        for identifier, definition in grants['packs'].items():
+            product = definition['product']
+            if not definition['no_sell'] and tier_packs[product]:
+                tier_packs[product] -= 1
+                continue
+            economy.pack_row(node, rewards, identifier, definition).tag = 'reward'
+    elif draw is not None:
         economy.profile_item(node, rewards, economy.item_fields(dd, draw['item']), draw['quantity'],
-                             False, is_new=draw['is_new'])
+                             False, is_new=draw['is_new']).tag = 'reward'
     header = program(dd, node, post, XP_PATH, snapshot, tiers=False)
     for index, (threshold, _) in enumerate(XP_LEVELS, 1):
         node(header, 'reward_data', level=index, tickets_required=threshold)
-    before = snapshot.get('xp', 0) - receipt.get('xp', 0)
-    for index, (threshold, reward) in enumerate(XP_LEVELS, 1):
-        if before < threshold <= snapshot.get('xp', 0):
-            row = node(header, 'xp_reward', level=index, name=reward.name, tickets_required=threshold)
-            tier_items(dd, node, row, (reward,), False)
+    for index, threshold, reward in tiers:
+        row = node(header, 'xp_reward', level=index, name=reward.name, tickets_required=threshold)
+        if reward.kind == 'stubs':
+            node(node(row, 'extra_reward'), 'reward', amount=reward.value, type_index=1, label='Stubs')
+        else:
+            item = node(row, 'reward')
+            if reward.kind == 'pack':
+                economy.pack_row(node, item, reward.value, {'product': reward.value, 'no_sell': False})
+            else:
+                economy.profile_item(node, item, economy.item_fields(dd, reward.value), 1, False)
 
 
 def mutable_inventory(state):

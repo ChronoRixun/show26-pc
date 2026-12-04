@@ -17,6 +17,19 @@ from prepare26 import BOX_SCORE_HOOK
 
 
 class PreparedAssetsTest(unittest.TestCase):
+    def test_guarded_dry_run_selects_the_requested_prepared_height(self):
+        with (
+            patch.object(play26, 'read_setup', return_value={'render_height': 900}),
+            patch.object(play26, 'check_lane') as preflight,
+            patch.object(play26, 'dry_run') as dry_run,
+        ):
+            root = Path(tempfile.gettempdir()).resolve()
+            play26.play(root, 'online', dry=True, guarded=True, render_height=900)
+            preflight.assert_called_once_with(root, 'a', 'app-online-900.exe', True)
+            self.assertEqual(dry_run.call_args.args[3], 'app-online-900.exe')
+            with self.assertRaisesRegex(ValueError, '--render-height 720'):
+                play26.play(root, 'online', dry=True, guarded=True, render_height=720)
+
     def test_online_preflight_rejects_missing_title_server_table(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -618,3 +631,13 @@ class PlayLifetimeTest(unittest.TestCase):
             play26.start_server(self.root, os.environ.copy(), self.root / 'new.log')
         self.assertEqual(str(raised.exception), message)
         self.assertFalse((self.root / play26.SERVER_PID).exists())
+
+
+class CapabilitiesTest(unittest.TestCase):
+    def test_capabilities_print_render_sizes(self):
+        result = subprocess.run([sys.executable, '-B', str(Path(play26.__file__)), '--capabilities'],
+                                capture_output=True, text=True, check=True)
+        data = json.loads(result.stdout)
+        self.assertEqual(data['schema'], 1)
+        self.assertEqual(data['render_sizes'], ['full', '1080p', '900p', '720p'])
+        self.assertEqual(data['experimental_render_sizes'], ['900p', '720p'])

@@ -20,7 +20,7 @@ import time
 from pkg_metadata26 import PLAYGO, PLAYGO_CHUNK_COUNT, PLAYGO_MIN_PACKAGE_CHUNKS_ENV
 from prepare26 import (
     BASE_IMAGES, DEFAULT_RUN, H2H_IMAGES, HOSTS, PACKAGED, ROOT, RUNTIME, SERVER, STAMP, TITLE, VERSION,
-    box_score_supported, check_existing, render_1080p_name,
+    box_score_supported, check_existing, prepared_render_height, render_height_name, RENDER_SIZES,
 )
 from uniform_cache26 import (
     COMPRESSOR_HASHES, READBACK_SWITCH, SHADER_SELECTION, readback_forced, readback_requested, repair_blank_uniforms,
@@ -118,7 +118,7 @@ def check_lane(root, side, image, guarded):
         raise ValueError(f'run folder has an unexpected link for side {side}')
     if not (folder / image).is_file():
         raise ValueError(f'run prepare26.py again to stage {image} for side {side}')
-    if image in (BASE_IMAGES[1], render_1080p_name(BASE_IMAGES[1])):
+    if image == BASE_IMAGES[1] or any(image == render_height_name(BASE_IMAGES[1], height) for height in RENDER_SIZES):
         for name in ('app0/FRONTEND/SERVERS.XML', 'app0/FRONTEND/servers_local.xml'):
             if not (folder / name).is_file():
                 raise ValueError(f'run prepare26.py again to stage {name} for side {side}')
@@ -527,7 +527,9 @@ def online_box_score_names(root, setup, override):
 
 def play(root, mode, *, guarded=False, seconds=None, address=None, dry=False, render_1080p=False,
          unlock_all_cards=None, box_score_names=None, import_cache=None, ready_receipt=None,
-         allow_test_ready_receipt=False):
+         allow_test_ready_receipt=False, render_height=0):
+    if render_height not in (0, 720, 900) or (render_1080p and render_height):
+        raise ValueError('choose one supported render height')
     if ready_receipt is not None:
         ready_receipt = ready_receipt.absolute()
         try:
@@ -545,7 +547,7 @@ def play(root, mode, *, guarded=False, seconds=None, address=None, dry=False, re
         lock = selected_install(root, import_cache, dry)
     with lock as art_key:
         receipt = ReadinessReceipt(ready_receipt, root, mode) if ready_receipt is not None and not dry else None
-        play_selected(root, mode, guarded, seconds, address, dry, render_1080p, unlock_all_cards,
+        play_selected(root, mode, guarded, seconds, address, dry, 1080 if render_1080p else render_height, unlock_all_cards,
                       box_score_names, import_cache, art_key, receipt=receipt)
 
 
@@ -575,7 +577,7 @@ def selected_install(root, cache, dry):
         yield art_key
 
 
-def play_selected(root, mode, guarded, seconds, address, dry, render_1080p, unlock_all_cards, box_score_names,
+def play_selected(root, mode, guarded, seconds, address, dry, render_height, unlock_all_cards, box_score_names,
                   import_cache, art_key, *, receipt=None):
     if PACKAGED and import_cache is None and not root.is_relative_to(ROOT):
         raise ValueError('choose a run directory inside the extracted package folder')
@@ -588,10 +590,11 @@ def play_selected(root, mode, guarded, seconds, address, dry, render_1080p, unlo
     }[mode]
     if mode.startswith('h2h') and not setup.get('h2h'):
         raise ValueError('prepare a new run with prepare26.py --h2h first')
-    if render_1080p:
-        if not setup.get('render_1080p'):
-            raise ValueError('prepare a new run with prepare26.py --render-1080p first')
-        image = render_1080p_name(image)
+    if render_height:
+        if prepared_render_height(setup) != render_height:
+            flag = '--render-1080p' if render_height == 1080 else f'--render-height {render_height}'
+            raise ValueError(f'run prepare26.py with {flag} first')
+        image = render_height_name(image, render_height)
     for side in sides:
         check_lane(root, side, image, guarded)
     show_box_names = mode == 'online' and online_box_score_names(root, setup, box_score_names)
@@ -635,6 +638,8 @@ def launch_session(root, sides, mode, image, local, guarded, seconds, address, *
     if mode in ('online', 'offline'):
         chosen = os.environ.get('BB_USER_NAME', '').strip()
         env[LOCAL_NAME_ENV] = validated_player_name(chosen) or 'Player'
+    if mode == 'online':
+        env['APS5_SHOW26_POSTGAME_REWARDS'] = '1'
     if show_box_names:
         env['APS5_SHOW26_BOX_SCORE_NAMES'] = '1'
     log_root = root / 'logs'
@@ -758,7 +763,15 @@ def control(root, action, side=None, button=None, hold_ms=300):
             (lane(root, active) / 'launch.stop').touch()
 
 
+# Read by launchers to decide which settings this package supports (play26.py --capabilities).
+# Packages before 0.1.9 reject the option, so a launcher falls back to the package version.
+CAPABILITIES = {'schema': 1, 'render_sizes': ['full', '1080p', '900p', '720p'], 'experimental_render_sizes': ['900p', '720p']}
+
+
 def main():
+    if sys.argv[1:] == ['--capabilities']:
+        print(json.dumps(CAPABILITIES, sort_keys=True))
+        return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run', type=Path, default=DEFAULT_RUN,
                         help=f'prepared directory (default {DEFAULT_RUN.relative_to(ROOT)})')
@@ -767,7 +780,10 @@ def main():
     parser.add_argument('--ready-receipt', type=Path, help='publish trial readiness to this fresh path')
     parser.add_argument('--allow-test-ready-receipt', action='store_true',
                         help='allow --ready-receipt for a guarded test launch')
-    parser.add_argument('--render-1080p', action='store_true', help='use the prepared 1080p render table')
+    render = parser.add_mutually_exclusive_group()
+    render.add_argument('--render-1080p', action='store_true', help='use the prepared 1080p render table')
+    render.add_argument('--render-height', type=int, choices=(720, 900), default=0,
+                        help='use the prepared lower render table')
     parser.add_argument('--unlock-all-cards', action=argparse.BooleanOptionalAction, default=None,
                         help='override the prepared run\'s unlock-all-cards.json for this Play')
     parser.add_argument('--box-score-names', action=argparse.BooleanOptionalAction, default=None,
@@ -799,6 +815,7 @@ def main():
         if args.mode != 'test':
             address = join_address(args.address) if args.mode == 'h2h-join' else None
             play(root, args.mode, address=address, dry=args.dry_run, render_1080p=args.render_1080p,
+                 render_height=args.render_height,
                  unlock_all_cards=args.unlock_all_cards, box_score_names=args.box_score_names,
                  import_cache=import_cache, ready_receipt=args.ready_receipt)
         elif args.action in ('stop', 'pad'):
@@ -812,6 +829,7 @@ def main():
             if args.seconds < 65:
                 raise ValueError('allow at least 65 seconds for the input guard check')
             play(root, args.action, guarded=True, seconds=args.seconds, dry=args.dry_run,
+                 render_height=args.render_height,
                  render_1080p=args.render_1080p, unlock_all_cards=args.unlock_all_cards,
                  box_score_names=args.box_score_names, import_cache=import_cache, ready_receipt=args.ready_receipt,
                  allow_test_ready_receipt=args.allow_test_ready_receipt)

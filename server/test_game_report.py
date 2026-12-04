@@ -203,8 +203,13 @@ class GameReportTest(unittest.TestCase):
             self.assertEqual(dd.state['progression']['stars'], 3)
             post = ET.fromstring(dd.reply('mlb_game.view_post_game', {})).find('post_game')
             self.assertEqual(post.get('earned_tickets'), '3550')
-            self.assertEqual(post.find('rewards/item').get('rarity_id'), '0')
+            self.assertEqual(post.get('earned_stubs'), '200')
+            draw = dd.state['cpu_receipts'][GAME_UUID]['rookie_reward']['item']
+            self.assertEqual(post.find(f'rewards/reward[@id="{draw}"]').get('rarity_id'), '0')
+            self.assertIsNotNone(post.find('rewards/reward[@id="542001"]'))
             self.assertEqual(post.find('program/xp_reward').get('tickets_required'), '3000')
+            self.assertIsNotNone(post.find('program/xp_reward/reward/item[@type_id="4"]'))
+            self.assertIsNone(post.find('rewards/reward[@type_id="4"]'))
             wallet = ET.fromstring(dd.reply('universal_profile.view_currency', {})).find('wallet')
             self.assertEqual(wallet.get('currency'), '5200')
             before = path.read_bytes()
@@ -231,10 +236,34 @@ class GameReportTest(unittest.TestCase):
             with patch('dd_economy.randbelow', return_value=0):
                 self.assertEqual(dd.record_cpu_report(report, digest, ol.ACCOUNT_ID, ol.USER_NAME, 1), 'accepted')
             post = ET.fromstring(dd.reply('mlb_game.view_post_game', {'uuid': GAME_UUID}))
-            self.assertEqual(post.find('post_game/rewards/item').get('rarity_id'), '2')
+            draw = dd.state['cpu_receipts'][GAME_UUID]['rookie_reward']['item']
+            self.assertEqual(post.find(f'post_game/rewards/reward[@id="{draw}"]').get('rarity_id'), '2')
             saved = path.read_bytes()
             dd = DiamondDynasty(path, *args)
             self.assertEqual(dd.record_cpu_report(report, digest, ol.ACCOUNT_ID, ol.USER_NAME, 2), 'duplicate')
+            self.assertEqual(path.read_bytes(), saved)
+
+    def test_postgame_reports_the_wallet_credit_on_an_away_loss(self):
+        players = load_players(ol.ROSTER_SOURCE)
+        args = starter_catalogue(players.values()), load_clubs(ol.ROSTER_SOURCE, players)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'state.json'
+            dd = DiamondDynasty(path, *args)
+            dd.reply('arena_team.create', {})
+            dd.save(dict(dd.state, progression={'xp': 17499}))
+            dd.reply('arena_squad.get_loading_screen', {'home_team_id': 29, 'away_team_id': TEAM_ID})
+            upload = fixture(clubs=(29, TEAM_ID), participants=(29, ol.ACCOUNT_ID))
+            report = ol.decode_cpu_report(upload)
+            digest = hashlib.sha256(upload).hexdigest()
+            self.assertEqual(dd.record_cpu_report(report, digest, ol.ACCOUNT_ID, ol.USER_NAME, 1), 'accepted')
+            saved = path.read_bytes()
+            dd = DiamondDynasty(path, *args)
+            self.assertEqual(dd.record_cpu_report(report, digest, ol.ACCOUNT_ID, ol.USER_NAME, 2), 'duplicate')
+            post = ET.fromstring(dd.reply('mlb_game.view_post_game', {'uuid': GAME_UUID})).find('post_game')
+            self.assertEqual((post.get('earned_tickets'), post.get('earned_stubs')), ('50', '500'))
+            self.assertEqual(post.findall('rewards/reward'), [])
+            tier = post.find('program/xp_reward/extra_reward/reward')
+            self.assertEqual((tier.get('amount'), tier.get('type_index')), ('500', '1'))
             self.assertEqual(path.read_bytes(), saved)
 
     def test_finished_cpu_gameplay_xp_matches_postgame_receipt_after_retry(self):

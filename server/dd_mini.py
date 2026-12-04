@@ -14,6 +14,16 @@ RUN_ID = CLASSIC.id
 GOAL_ID = CLASSIC_GOAL
 GAME_LENGTH = 3
 CPU_OWNERS = tuple(range(21001, 21008))
+# The title assigns these club names and logos by fixture slot.
+CPU_CLUB_NAMES = (
+    ('Cairo', 'Cats', 'CAI'),
+    ('Liechtenstein', 'Whales', 'LIW'),
+    ('Lima', 'Lemurs', 'LIM'),
+    ('London', 'Lords', 'LON'),
+    ('New Orleans', 'Pinheads', 'NOP'),
+    ('Seoul', 'Singers', 'SS'),
+    ('Tokyo', 'Kaiju', 'TOK'),
+)
 SQUAD_TYPES = frozenset(map(str, range(6, 14)))
 PROVENANCE = 'Original local season, goals and rewards'
 
@@ -92,11 +102,23 @@ def game_options(dd, params):
     return skill, run.get('game_length', default_length)
 
 
+def club_identity(slot):
+    location, name, abbreviation = CPU_CLUB_NAMES[slot - 1]
+    return dict(location=location, name=name, abbreviation=abbreviation)
+
+
 def table_team(dd, season, slot, team_id, account_id):
     if slot == 0:
         return dict(dd.state['team'], id=team_id, owner_id=account_id, stadium_index=0)
     club = season.clubs[slot - 1]
-    return dict(dd.clubs[club][0], owner_id=CPU_OWNERS[slot - 1], stadium_index=club)
+    return dict(dd.clubs[club][0], owner_id=CPU_OWNERS[slot - 1], stadium_index=club, **club_identity(slot))
+
+
+def summary_team(team):
+    owner = team.get('owner_id')
+    if owner not in CPU_OWNERS:
+        return team
+    return dict(team, **club_identity(CPU_OWNERS.index(owner) + 1))
 
 
 def regular_results(run, season):
@@ -240,8 +262,9 @@ def show_team(dd, season, run, response, params):
         raise DDRequestError('Unknown Mini Seasons team.')
     wins, losses = rankings(run, season)[0][slot]
     club = None if slot == 0 else season.clubs[slot - 1]
+    identity = club_identity(slot) if slot else {}
     dd.view_team(response, club, squad_override=run['squad'] if slot == 0 else None,
-                 team_overrides=dict(mini_cpu=int(slot > 0), wins=wins, losses=losses))
+                 team_overrides=dict(mini_cpu=int(slot > 0), wins=wins, losses=losses, **identity))
 
 
 def keep_legacy_first_game(run, season):
@@ -304,6 +327,7 @@ def record_result(dd, report, digest, account_id, account_name, created_at, team
     run['receipts'][game_uuid] = dict(digest=digest, teams=teams, created_at=created_at, mode='Mini Seasons',
                                     awarded=CLASSIC_GOAL in awards, goal_awards=awards, run_id=season.id,
                                     xp=progress['xp'] - before, aligned_progress=progress,
+                                    postgame_grants=dd_progression.game_grants(dd.state, state),
                                     **{key: report[key] for key in
                                        ('sub_mode', 'outcome', 'totals', 'line_score', 'scheduled')})
     run['pending'] = None

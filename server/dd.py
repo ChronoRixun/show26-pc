@@ -879,6 +879,7 @@ class DiamondDynasty:
             difficulty = dd_quest.DIFFICULTIES[skill - dd_quest.ROOKIE_SKILL]
             # Keep the existing receipt key so old saves use the same postgame path.
             receipt['rookie_reward'] = dd_economy.cpu_reward(self, state, difficulty)
+        receipt['postgame_grants'] = dd_progression.game_grants(self.state, state)
         self.save(state)
         return 'accepted'
 
@@ -893,6 +894,9 @@ class DiamondDynasty:
                 return
         totals = record['totals']
         teams = record['teams']
+        mode = record.get('mode', 'Play vs. CPU')
+        if mode == 'Mini Seasons':
+            teams = {side: dd_mini.summary_team(team) for side, team in teams.items()}
         scores = record['line_score']
         winner = None
         if record['outcome'] == 'FINISHED' and totals['home']['runs'] != totals['away']['runs']:
@@ -900,7 +904,6 @@ class DiamondDynasty:
         won = bool(winner and teams[winner]['id'] == TEAM_ID)
         fallback_innings = record.get('scheduled', 0) if record['outcome'] == 'FINISHED' else 0
         innings = max((int(n) for line in scores.values() for n in line), default=fallback_innings)
-        mode = record.get('mode', 'Play vs. CPU')
         if record['outcome'] != 'FINISHED':
             mode += ' (Quit)'
         sub_mode = record.get('sub_mode', 3)

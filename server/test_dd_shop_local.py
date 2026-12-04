@@ -1,4 +1,3 @@
-import json
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -330,14 +329,43 @@ class LocalShopTest(unittest.TestCase):
         self.assertEqual((reward.get('name'), reward.get('uuid'), reward.get('rank')),
                          ('Randy Johnson', '902c6d7bcbf36b07cf43562eb3d62a2b', '99'))
 
-    def test_unverified_home_tiles_are_hidden_while_free_shop_offers_remain(self):
-        for route in ('dynamic_tiles.view', 'dynamic_tiles.view_mobile', 'dynamic_tiles.mark_viewed'):
-            with self.subTest(route=route):
-                result = ET.fromstring(service_reply(route, json.dumps({}), dd=self.dd))
-                self.assertIsNotNone(result.find('.//dd'))
-                self.assertEqual(result.findall('.//dd/Tiles'), [])
+    def test_dd_home_tiles_match_the_free_shop_offers(self):
+        order = ['510032', '510030', '510033', '510031']
+        before = self.profile.read_bytes()
+        offers = {row.get('id'): row for row in self.call('show_shop_product.view').findall('products/product')}
+        response = ET.fromstring(service_reply('dynamic_tiles.view', '{}', dd=self.dd))
+        tiles = response.findall('.//dd/Tiles')
+        self.assertEqual([tile.get('id') for tile in tiles], order)
+        for tile in tiles:
+            with self.subTest(product=tile.get('id')):
+                offer = offers[tile.get('id')]
+                self.assertEqual(offer.get('cost'), '0')
+                self.assertEqual(tile.get('sub_box_type'), '1')
+                self.assertEqual(tile.get('destination_index'), '7')
+                self.assertEqual(tile.get('main_title'), offer.get('name'))
+                self.assertEqual(tile.find('item').get('texture_name'), offer.get('texture_name'))
+                self.assertEqual(tile.find('item').get('type_id'), offer.get('item_type_id'))
+        marked = self.call('dynamic_tiles.mark_viewed')
+        self.assertEqual(ET.tostring(marked.find('dd')), ET.tostring(response.find('.//dd')))
+        self.assertEqual(marked.find('general').get('new_tile_ids'), '')
+        self.assertEqual(self.call('dynamic_tiles.view_mobile').findall('dd/Tiles'), [])
+        self.assertEqual(self.profile.read_bytes(), before)
 
-        offers = self.call('show_shop_product.view').findall('products/product')
-        self.assertTrue({'510030', '510031', '510032', '510033'} <= {
-            row.get('id') for row in offers if row.get('cost') == '0'
-        })
+    def test_dd_home_keeps_only_offers_backed_by_the_local_catalogue(self):
+        self.dd = DiamondDynasty(self.profile, self.base_catalogue)
+        tiles = self.call('dynamic_tiles.view').findall('dd/Tiles')
+        self.assertEqual([tile.get('id') for tile in tiles], ['510032', '510033'])
+
+    def test_reading_home_and_shop_does_not_reset_free_pack_limits(self):
+        for product in (510032, 510030, 510033, 510031):
+            with self.subTest(product=product):
+                _, receipt = self.buy_pack(product)
+                self.restart()
+                self.call('show_shop_product.purchase_complete', purchase_uuid=receipt)
+                saved = self.profile.read_bytes()
+                self.call('dynamic_tiles.view')
+                offer = self.call('show_shop_product.view', filter_id=product).find('products/product')
+                self.assertEqual((offer.get('purchase_limit_used'), offer.get('quantity_remaining')), ('1', '0'))
+                with self.assertRaises(economy.DDRequestError):
+                    self.call('show_shop_product.buy', product_id=product)
+                self.assertEqual(self.profile.read_bytes(), saved)

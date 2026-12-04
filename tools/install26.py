@@ -117,7 +117,8 @@ def cleanup_inventory(transfer):
         'pad.txt', 'prepare.log', 'launch.pid', 'launch.stop', 'launch.capture', '.test-active.json',
         '.olserver.pid', INVENTORY, RECEIPT, LEGACY_LOCK,
         *(name.casefold() for name in prep.BASE_IMAGES + prep.H2H_IMAGES),
-        *(prep.render_1080p_name(name).casefold() for name in prep.BASE_IMAGES + prep.H2H_IMAGES),
+        *(prep.render_height_name(name, height).casefold()
+          for name in prep.BASE_IMAGES + prep.H2H_IMAGES for height in prep.RENDER_SIZES),
     }
     known = RUN_DIRS | RUN_FILES | regenerated
     return {
@@ -177,8 +178,9 @@ def inventory_at(folder, key):
 
 def generated_images(inputs):
     images = prep.BASE_IMAGES + (prep.H2H_IMAGES if inputs['h2h'] else ())
-    if inputs.get('render_1080p'):
-        images += tuple(prep.render_1080p_name(name) for name in images)
+    height = prep.prepared_render_height(inputs)
+    if height:
+        images += tuple(prep.render_height_name(name, height) for name in images)
     return images
 
 
@@ -191,7 +193,7 @@ def image_paths(folder, inputs):
 def relink_inputs(inputs):
     return {name: inputs.get(name) for name in (
         'eboot_sha256', 'dump_libc_sha256', 'relinker_sha256', 'relink_tools',
-        'overlay_sha256', 'patches', 'h2h', 'render_1080p', 'libc_free', 'render_table',
+        'overlay_sha256', 'patches', 'h2h', 'render_1080p', 'libc_free', 'render_table', 'render_height',
     )}
 
 
@@ -243,9 +245,10 @@ def build_generation(draft, dump, inputs, files, assets, junctions, relinker, ru
                 stage_file(name, old / name, old_inventory['files'][name])
         else:
             prep.relink_images(dump, draft, scratch, relinker, runtime_bin, inputs['h2h'], libc_free=libc_free)
-            if inputs.get('render_1080p'):
+            height = prep.prepared_render_height(inputs)
+            if height:
                 for name in prep.BASE_IMAGES + (prep.H2H_IMAGES if inputs['h2h'] else ()):
-                    prep.stage_render_1080p(draft, name)
+                    prep.stage_render_height(draft, name, height)
             tracked.update((name, prep.sha256(draft / name)) for name in image_paths(draft, inputs))
 
     dirs = ['app0/FRONTEND', 'app0/sce_module']
@@ -410,17 +413,18 @@ class Install:
         self.recover()
 
     def prepare(self, build, runtime_bin, openssl, version, *, h2h=None, render_1080p=None,
-                box_score_names=None, libc_free=None, verify=False, transfer=None, fetch=None, cards_only=False):
+                box_score_names=None, libc_free=None, verify=False, transfer=None, fetch=None, cards_only=False,
+                render_height=None):
         with self.locked(create=not verify):
             if verify and exists(self.pending):
                 raise ValueError('an interrupted switch needs recovery by Prepare or Play')
             if not verify:
                 self.recover()
             self.prepare_locked(build, runtime_bin, openssl, version, h2h, render_1080p,
-                                box_score_names, libc_free, verify, transfer, fetch, cards_only)
+                                box_score_names, libc_free, verify, transfer, fetch, cards_only, render_height)
 
     def prepare_locked(self, build, runtime_bin, openssl, version, h2h, render_1080p,
-                       box_score_names, libc_free, verify, transfer, fetch, cards_only):
+                       box_score_names, libc_free, verify, transfer, fetch, cards_only, render_height):
         active = self.selection(optional=not verify)
         old = self.current(active, verify=verify) if active else None
         if active is None:
@@ -434,6 +438,11 @@ class Install:
         prior = old[1]['inputs'] if old else {'box_score_names': True}
         options = dict(h2h=h2h, render_1080p=render_1080p, box_score_names=box_score_names, libc_free=libc_free)
         options = {name: prior.get(name, False) if value is None else value for name, value in options.items()}
+        if render_height is not None:
+            options['render_1080p'] = bool(render_1080p)
+        else:
+            render_height = 0 if render_1080p else prior.get('render_height', 0)
+        options['render_height'] = render_height
         inputs, files, relinker = prep.preparation_inputs(self.dump, build, runtime_bin, **options)
         assets, junctions = prep.asset_sources(self.dump)
         inputs.update(
@@ -447,9 +456,10 @@ class Install:
                 **{name: inputs['runtime'][name] for name in prep.TOOLCHAIN_DLLS if name in inputs['runtime']},
             },
         )
-        if inputs.get('render_1080p'):
+        height = prep.prepared_render_height(inputs)
+        if height:
             inputs['render_table'] = fingerprint([
-                prep.RESOLUTION_TABLE_OFFSET, prep.RESOLUTION_TABLE.hex(), prep.RESOLUTION_TABLE_1080P.hex(),
+                prep.RESOLUTION_TABLE_OFFSET, prep.RESOLUTION_TABLE.hex(), prep.render_table_bytes(height).hex(),
             ])
         key = fingerprint(inputs)
         package = package_identity(version)

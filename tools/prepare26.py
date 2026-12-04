@@ -48,7 +48,7 @@ RESOLUTION_TABLE = struct.pack(
     '<18I', 1920, 1080, 2240, 1260, 2560, 1440, 2880, 1620, 3200, 1800,
     3360, 1890, 3520, 1980, 3680, 2070, 3840, 2160,
 )
-RESOLUTION_TABLE_1080P = struct.pack('<II', 1920, 1080) * 9
+RENDER_SIZES = {1080: (1920, 1080), 900: (1600, 900), 720: (1280, 720)}
 DIRECT_PATCHES = tuple(f'show26-h2h-{name}.toml' for name in (
     'listener', 'waits', 'startup-disconnect', 'ping-ownership', 'rematch-connected',
 ))
@@ -513,12 +513,20 @@ def relink_images(dump, stage, scratch, relinker, runtime_bin, h2h, *, libc_free
             sidecar.unlink()
 
 
-def render_1080p_name(image):
-    return image.removesuffix('.exe') + '-1080.exe'
+def render_height_name(image, height):
+    return image.removesuffix('.exe') + f'-{height}.exe'
 
 
-def stage_render_1080p(folder, image):
-    name = render_1080p_name(image)
+def prepared_render_height(inputs):
+    return 1080 if inputs.get('render_1080p') else inputs.get('render_height', 0)
+
+
+def render_table_bytes(height):
+    return struct.pack('<II', *RENDER_SIZES[height]) * 9
+
+
+def stage_render_height(folder, image, height):
+    name = render_height_name(image, height)
     with (folder / image).open('rb') as source:
         source.seek(RESOLUTION_TABLE_OFFSET)
         if source.read(len(RESOLUTION_TABLE)) != RESOLUTION_TABLE:
@@ -527,7 +535,7 @@ def stage_render_1080p(folder, image):
         with (folder / name).open('xb') as output:
             shutil.copyfileobj(source, output)
             output.seek(RESOLUTION_TABLE_OFFSET)
-            output.write(RESOLUTION_TABLE_1080P)
+            output.write(render_table_bytes(height))
     return name
 
 
@@ -570,7 +578,9 @@ def box_score_supported(library):
     return library.is_file() and BOX_SCORE_HOOK in library.read_bytes()
 
 
-def preparation_inputs(dump, build, runtime_bin, h2h, *, render_1080p, box_score_names, libc_free):
+def preparation_inputs(dump, build, runtime_bin, h2h, *, render_1080p, box_score_names, libc_free, render_height=0):
+    if render_height not in (0, 720, 900) or (render_height and render_1080p):
+        raise ValueError('choose one supported render height')
     automatic_fallback = not libc_free
     libc_free, metadata = verified_dump_inputs(dump, libc_free=libc_free)
     automatic_fallback = automatic_fallback and libc_free
@@ -593,6 +603,8 @@ def preparation_inputs(dump, build, runtime_bin, h2h, *, render_1080p, box_score
     }
     if render_1080p:
         inputs['render_1080p'] = True
+    elif render_height:
+        inputs['render_height'] = render_height
     if libc_free:
         inputs['libc_free'] = True
     if metadata:
@@ -604,14 +616,14 @@ def preparation_inputs(dump, build, runtime_bin, h2h, *, render_1080p, box_score
 
 
 def prepare(dump, requested, build, runtime_bin, openssl, h2h, *, render_1080p=False, box_score_names=True,
-            package_version=None, transfer=None, fetch_art=None, libc_free=False):
+            package_version=None, transfer=None, fetch_art=None, libc_free=False, render_height=0):
     dump = dump.resolve()
     build = build.resolve()
     runtime_bin = runtime_bin.resolve()
     output = requested if transfer is not None else output_path(dump, requested)
     inputs, files, relinker = preparation_inputs(
         dump, build, runtime_bin, h2h, render_1080p=render_1080p, box_score_names=box_score_names,
-        libc_free=libc_free,
+        libc_free=libc_free, render_height=render_height,
     )
     libc_free = inputs.get('libc_free', False)
     if package_version is not None:
@@ -653,9 +665,10 @@ def prepare(dump, requested, build, runtime_bin, openssl, h2h, *, render_1080p=F
             (stage / 'ssl').mkdir()
             shutil.copyfile(stage / 'certs' / 'ca.pem', stage / 'ssl' / 'cert.pem')
             relink_images(dump, stage, scratch, relinker, runtime_bin, h2h, libc_free=libc_free)
-            if render_1080p:
-                images += tuple(stage_render_1080p(stage, name) for name in images)
-                peer_images += tuple(render_1080p_name(name) for name in peer_images)
+            height = prepared_render_height(inputs)
+            if height:
+                images += tuple(stage_render_height(stage, name, height) for name in images)
+                peer_images += tuple(render_height_name(name, height) for name in peer_images)
             if h2h:
                 stage_peer(dump, stage, files, peer_images, libc_free=libc_free)
 
@@ -786,12 +799,14 @@ def setup_run(args, *, package_version, transfer=None):
     fetch = args.fetch_cards or args.fetch_card_art
     build = getattr(args, 'build', BUILD).resolve()
     runtime_bin = getattr(args, 'runtime_bin', RUNTIME / 'libs').resolve()
+    render_height = getattr(args, 'render_height', None)
     if getattr(args, 'import_cache', None) is not None:
         from install26 import Install
 
         install = Install(args.output, args.import_cache, args.dump.resolve())
         install.prepare(
             build, runtime_bin, openssl, package_version, h2h=args.h2h, render_1080p=args.render_1080p,
+            render_height=render_height,
             box_score_names=args.box_score_names, libc_free=args.libc_free, verify=args.verify_only,
             transfer=transfer, fetch=args.fetch_card_art if fetch else None,
             cards_only=fetch and not args.update_in_place,
@@ -800,6 +815,7 @@ def setup_run(args, *, package_version, transfer=None):
     prepare(args.dump, args.output, getattr(args, 'build', BUILD),
             getattr(args, 'runtime_bin', RUNTIME / 'libs'), openssl, bool(args.h2h),
             render_1080p=bool(args.render_1080p), box_score_names=args.box_score_names is not False,
+            render_height=render_height or 0,
             package_version=package_version, transfer=transfer,
             libc_free=getattr(args, 'libc_free', False),
             fetch_art=args.fetch_card_art if transfer is not None and fetch else None)
@@ -916,8 +932,11 @@ def main():
     parser.add_argument('output', type=Path, nargs='?', default=DEFAULT_RUN,
                         help=f'new or previously prepared run directory (default {DEFAULT_RUN.relative_to(ROOT)})')
     parser.add_argument('--h2h', action=argparse.BooleanOptionalAction, help='also prepare the direct and menu-match variants')
-    parser.add_argument('--render-1080p', action=argparse.BooleanOptionalAction,
+    render = parser.add_mutually_exclusive_group()
+    render.add_argument('--render-1080p', action=argparse.BooleanOptionalAction,
                         help='also prepare images that use the 1080p render table')
+    render.add_argument('--render-height', type=int, choices=(0, 720, 900),
+                        help='also prepare a lower render table (0 clears the managed render option)')
     parser.add_argument('--box-score-names', action=argparse.BooleanOptionalAction,
                         help='use matchup names in DD box scores and line scores (on for new runs)')
     parser.add_argument('--carry-check', action='store_true', help='check carry-over without writing files')

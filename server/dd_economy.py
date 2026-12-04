@@ -21,6 +21,8 @@ SHOW_PACK, DD_STARTER, EQUIPMENT, SILVER, GOLD, CHASE32, BATSKIN, AUDIO = range(
 NOW_LATER, BALLIN, HEADLINERS, LIVE88, LIVE90, CHASE_ANY = range(510020, 510026)
 REWIND, FINEST, ULTRA_FINEST = range(510026, 510029)
 BELTRAN_OFFER, LOMBARD_OFFER = 510030, 510031
+HOME_SHOP_OFFERS = (TURKEY, BELTRAN_OFFER, TOPPS_BATS, LOMBARD_OFFER)
+HOME_SHOP_PACKS_DESTINATION = 7
 CPU_GRADES = ('common', 'bronze', 'silver', 'gold', 'diamond')
 CPU_ODDS = {
     'Rookie': (4000, 3799, 2032, 148, 21),
@@ -410,6 +412,19 @@ def shelf(dd, node, response, state, params):
             node(odds, 'rate', min_ovr=rank, numerator=1, denominator=denominator)
 
 
+def home_shop_tiles(dd, node, response):
+    tiles = node(response, 'dd')
+    for identifier in HOME_SHOP_OFFERS:
+        product = SHOP[identifier]
+        pack_id = product.packs[0][0]
+        pack = PACKS[pack_id]
+        if pack.reward_uuid and shop_reward_card(dd, pack) is None:
+            continue
+        tile = node(tiles, 'Tiles', id=identifier, sub_box_type=1, main_title=product.name,
+                    destination_index=HOME_SHOP_PACKS_DESTINATION)
+        pack_row(node, tile, identifier, {'product': pack_id, 'no_sell': product.no_sell})
+
+
 def purchase(dd, node, response, route, params):
     state = deepcopy(dd.state) if dd.state is not None else new_profile()
     if route == 'show_shop_product.purchase_complete':
@@ -670,8 +685,11 @@ def reply(dd, node, response, route, params):
     elif route == 'show_shop_product.redeem_all':
         welcome(dd, response, node)
     elif route in ('dynamic_tiles.view', 'dynamic_tiles.view_mobile', 'dynamic_tiles.mark_viewed'):
-        # DD Home's native card binding requires a nested item in each Tiles row.
-        node(response, 'dd')
+        if route == 'dynamic_tiles.view_mobile':
+            node(response, 'dd')
+        else:
+            # Marking tiles viewed also replaces the client's cached tile response.
+            home_shop_tiles(dd, node, response)
         node(response, 'general', new_tile_ids='')
     else:
         raise DDRequestError('Use the local welcome grant for onboarding items.')

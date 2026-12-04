@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -84,6 +85,37 @@ class PersistentInstallTest(unittest.TestCase):
         self.prepare()
         self.assertEqual(before, self.snapshot())
         self.assertEqual(self.relink.call_count, 1)
+
+    def test_managed_render_height_switches_and_survives_an_update(self):
+        def relink(_dump, stage, *_args, **_kwargs):
+            for name in prep.BASE_IMAGES:
+                (stage / name).write_bytes(prep.RESOLUTION_TABLE + name.encode())
+
+        with (
+            patch.object(prep, 'RESOLUTION_TABLE_OFFSET', 0),
+            patch.object(self.relink, 'side_effect', relink),
+        ):
+            self.prepare(libc_free=True, render_1080p=True)
+            legacy_key = self.install.selection()['input_key']
+            self.prepare(render_height=720)
+            run = self.install.run
+            lower_key = self.install.selection()['input_key']
+            self.assertNotEqual(legacy_key, lower_key)
+            inputs = json.loads((run / prep.STAMP).read_bytes())['inputs']
+            self.assertEqual(inputs['render_height'], 720)
+            self.assertNotIn('render_1080p', inputs)
+            self.assertFalse((run / 'app-1080.exe').exists())
+            expected = struct.pack('<II', 1280, 720) * 9 + b'app.exe'
+            self.assertEqual((run / 'app-720.exe').read_bytes(), expected)
+            self.prepare('0.1.8')
+            self.prepare('0.1.8', verify=True)
+            self.assertEqual(self.install.selection()['input_key'], lower_key)
+            self.assertEqual(self.relink.call_count, 2)
+            self.prepare('0.1.8', render_height=0)
+            self.assertFalse((run / 'app-720.exe').exists())
+            self.prepare('0.1.8', render_1080p=True)
+            self.assertEqual(self.install.selection()['input_key'], legacy_key)
+            self.assertEqual(self.relink.call_count, 3)
 
     def test_box_score_defaults_on_and_preserves_an_existing_opt_out(self):
         def setting():
