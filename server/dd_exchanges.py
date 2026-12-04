@@ -549,7 +549,10 @@ def collection_reply(dd, node, response, route, params):
         return True
     if route not in ('collection.view_collect_all', 'collection.advance', 'collection.view'):
         return False
-    definition = COLLECTIONS.get(int(params.get('collection_id', 0)))
+    collection_id = int(params.get('collection_id', 0))
+    if collection_id in progression.XP_COLLECTION_IDS.values():
+        raise economy.DDRequestError('Inning Boss collections are unavailable in local Diamond Dynasty.')
+    definition = COLLECTIONS.get(collection_id)
     if definition is None:
         return False
     members = collection_members(dd, definition)

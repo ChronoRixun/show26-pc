@@ -157,6 +157,9 @@ class ProgramProtocolTest(unittest.TestCase):
                     rewards = row.findall('unlimited_rewards/unlimited_reward')
                     self.assertEqual(len(rewards), 5)
                     self.assertTrue(all(reward.get('texture_name') for reward in rewards))
+                elif program_id == XP_PATH:
+                    rewards = row.findall('unlimited_rewards/unlimited_reward')
+                    self.assertEqual([reward.get('name') for reward in rewards], ['The Show Pack'])
                 else:
                     self.assertIsNone(row.find('unlimited_rewards'))
 
