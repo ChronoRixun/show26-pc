@@ -1,0 +1,2 @@
+# RULE SHA256 exact/path # reason
+# Existing reviewed files only. Hashes cover exact Git blob bytes.
