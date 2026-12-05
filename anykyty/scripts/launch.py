@@ -161,7 +161,26 @@ def move_guarded_window(hwnd):
     hide_away(hwnd, tool_window=True)
 
 
-def monitor_input_run(proc, run_dir, log_path, started, max_s, minimized, self_test):
+class MemoryStatus(ctypes.Structure):
+    _fields_ = [('length', wt.DWORD), ('load', wt.DWORD), ('total_phys', ctypes.c_uint64),
+                ('avail_phys', ctypes.c_uint64), ('total_page', ctypes.c_uint64), ('avail_page', ctypes.c_uint64),
+                ('total_virtual', ctypes.c_uint64), ('avail_virtual', ctypes.c_uint64),
+                ('avail_extended', ctypes.c_uint64)]
+
+
+query_memory = k32.GlobalMemoryStatusEx
+query_memory.argtypes = (ctypes.POINTER(MemoryStatus),)
+query_memory.restype = wt.BOOL
+
+
+def available_ram():
+    status = MemoryStatus(length=ctypes.sizeof(MemoryStatus))
+    if not query_memory(ctypes.byref(status)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return status.avail_phys
+
+
+def monitor_input_run(proc, run_dir, log_path, started, max_s, minimized, self_test, ram_watchdog):
     events = []
 
     def on_event(hook, event, hwnd, id_object, id_child, thread, ms):
@@ -193,6 +212,8 @@ def monitor_input_run(proc, run_dir, log_path, started, max_s, minimized, self_t
                     ready_at = time.monotonic()
                     print("[input-guard] native pad-file-only attested", flush=True)
                 observed = observed[-256:]
+                if ram_watchdog and available_ram() < 3 * (1 << 30):
+                    raise RuntimeError('RAM watchdog: less than 3 GiB available')
                 if proc.poll() is not None:
                     raise RuntimeError(f"owned game exited with code {proc.returncode} at {elapsed:.2f}s")
                 if ready_at is None and elapsed > 20:
@@ -284,6 +305,7 @@ def main():
         env[k] = v
     strict_focus = env.get("LAUNCH_STRICT_NO_FOCUS") == "1"
     input_guard = env.get("LAUNCH_INPUT_GUARD") == "1"
+    ram_watchdog = input_guard and env.get('LAUNCH_RAM_WATCHDOG') == '1'
     minimized = env.get("LAUNCH_MINIMIZED") == "1"
     if strict_focus:
         env["SDL_WINDOW_NO_ACTIVATION_WHEN_SHOWN"] = "1"
@@ -307,13 +329,19 @@ def main():
     if env.get("LAUNCH_LOW_PRIORITY") == "1":
         creation_flags |= subprocess.BELOW_NORMAL_PRIORITY_CLASS
     command = [os.path.join(run_dir, env.get("LAUNCH_EXE", "app.exe")), *guest_args]
-    proc = subprocess.Popen(command, cwd=run_dir, env=env,
-                            stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                            startupinfo=si, creationflags=creation_flags)
+    try:
+        if ram_watchdog and available_ram() < 16 * (1 << 30):
+            raise RuntimeError('RAM watchdog: prelaunch requires at least 16 GiB available')
+        proc = subprocess.Popen(command, cwd=run_dir, env=env,
+                                stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                startupinfo=si, creationflags=creation_flags)
+    except BaseException:
+        log.close()
+        raise
     if input_guard:
         with log:
             return monitor_input_run(proc, Path(run_dir), log_path, started, max_s, minimized,
-                                     env.get("LAUNCH_INPUT_SELF_TEST") == "1")
+                                     env.get("LAUNCH_INPUT_SELF_TEST") == "1", ram_watchdog)
     early = []
     focus_abort = False
 

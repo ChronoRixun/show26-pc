@@ -40,6 +40,8 @@ class PersistentInstallTest(unittest.TestCase):
         self.library.write_bytes(b'runtime libc')
         net_library = root / 'libSceNet.prx'
         net_library.write_bytes(prep.BOX_SCORE_HOOK)
+        self.graphics_library = root / 'libSceAgcDriver.prx'
+        self.graphics_library.write_bytes(b'graphics runtime')
         (self.dump / 'eboot.bin').write_bytes(b'dump eboot')
         (self.dump / 'sce_module').mkdir()
         (self.dump / prep.DUMP_LIBC).write_bytes(b'dump libc')
@@ -49,7 +51,9 @@ class PersistentInstallTest(unittest.TestCase):
         self.verify_dump = mocks.enter_context(patch.object(prep, 'verify_dump', return_value={}))
         mocks.enter_context(patch.object(prep, 'asset_sources', return_value=({'app0/eboot.bin': self.dump / 'eboot.bin'}, {})))
         mocks.enter_context(patch.object(
-            prep, 'runtime_files', return_value={'libc.prx': self.library, 'libSceNet.prx': net_library},
+            prep, 'runtime_files', return_value={
+                'libc.prx': self.library, 'libSceNet.prx': net_library, 'libSceAgcDriver.prx': self.graphics_library,
+            },
         ))
         mocks.enter_context(patch.object(prep, 'create_certificates', side_effect=self.certificates))
         self.relink = mocks.enter_context(patch.object(prep, 'relink_images', side_effect=self.fake_relink))
@@ -62,8 +66,8 @@ class PersistentInstallTest(unittest.TestCase):
             (certs / name).write_bytes(name.encode())
 
     @staticmethod
-    def fake_relink(_dump, stage, _scratch, relinker, _runtime_bin, _h2h, *, libc_free=False):
-        for name in prep.BASE_IMAGES:
+    def fake_relink(_dump, stage, _scratch, relinker, _runtime_bin, h2h, *, libc_free=False):
+        for name in prep.BASE_IMAGES + (prep.H2H_IMAGES if h2h else ()):
             (stage / name).write_bytes(relinker.read_bytes() + name.encode())
         if not libc_free:
             libc = stage / prep.GUEST_LIBC
@@ -79,6 +83,16 @@ class PersistentInstallTest(unittest.TestCase):
             for path in self.install.root.rglob('*') if path.is_file()
         }
 
+    def seed_shader_caches(self):
+        caches = [self.install.run / '_PipelineCache']
+        peer = self.install.run / 'peer'
+        if peer.is_dir():
+            caches.append(peer / '_PipelineCache')
+        for cache in caches:
+            cache.mkdir()
+            (cache / 'PPSA30630.bin').write_bytes(b'warm cache')
+        return caches
+
     def test_unchanged_inputs_write_nothing_and_do_not_relink(self):
         self.prepare()
         before = self.snapshot()
@@ -87,15 +101,12 @@ class PersistentInstallTest(unittest.TestCase):
         self.assertEqual(self.relink.call_count, 1)
 
     def test_managed_render_height_switches_and_survives_an_update(self):
-        def relink(_dump, stage, *_args, **_kwargs):
-            for name in prep.BASE_IMAGES:
-                (stage / name).write_bytes(prep.RESOLUTION_TABLE + name.encode())
-
         with (
-            patch.object(prep, 'RESOLUTION_TABLE_OFFSET', 0),
-            patch.object(self.relink, 'side_effect', relink),
+            patch.object(prep, 'RESOLUTION_TABLE_OFFSET', 4),
+            patch.object(self.relink, 'side_effect', self.fake_render_relink),
         ):
-            self.prepare(libc_free=True, render_1080p=True)
+            self.prepare(h2h=True, libc_free=True, render_1080p=True)
+            caches = self.seed_shader_caches()
             legacy_key = self.install.selection()['input_key']
             self.prepare(render_height=720)
             run = self.install.run
@@ -105,8 +116,12 @@ class PersistentInstallTest(unittest.TestCase):
             self.assertEqual(inputs['render_height'], 720)
             self.assertNotIn('render_1080p', inputs)
             self.assertFalse((run / 'app-1080.exe').exists())
-            expected = struct.pack('<II', 1280, 720) * 9 + b'app.exe'
+            expected = b'head' + struct.pack('<II', 1280, 720) * 9 + b'app.exe'
             self.assertEqual((run / 'app-720.exe').read_bytes(), expected)
+            self.assertEqual((run / 'peer' / 'app-h2h-720.exe').read_bytes(),
+                             b'head' + struct.pack('<II', 1280, 720) * 9 + b'app-h2h.exe')
+            for cache in caches:
+                self.assertEqual((cache / 'PPSA30630.bin').read_bytes(), b'warm cache')
             self.prepare('0.1.8')
             self.prepare('0.1.8', verify=True)
             self.assertEqual(self.install.selection()['input_key'], lower_key)
@@ -116,6 +131,27 @@ class PersistentInstallTest(unittest.TestCase):
             self.prepare('0.1.8', render_1080p=True)
             self.assertEqual(self.install.selection()['input_key'], legacy_key)
             self.assertEqual(self.relink.call_count, 3)
+            for cache in caches:
+                self.assertEqual((cache / 'PPSA30630.bin').read_bytes(), b'warm cache')
+
+    @staticmethod
+    def fake_render_relink(_dump, stage, _scratch, _relinker, _runtime_bin, h2h, *, libc_free):
+        assert libc_free
+        for name in prep.BASE_IMAGES + (prep.H2H_IMAGES if h2h else ()):
+            (stage / name).write_bytes(b'head' + prep.RESOLUTION_TABLE + name.encode())
+
+    def test_switching_away_from_a_modified_render_image_clears_caches(self):
+        with (
+            patch.object(prep, 'RESOLUTION_TABLE_OFFSET', 4),
+            patch.object(self.relink, 'side_effect', self.fake_render_relink),
+        ):
+            self.prepare(libc_free=True, render_1080p=True)
+            (cache,) = self.seed_shader_caches()
+            image = self.install.run / 'app-1080.exe'
+            with image.open('ab') as file:
+                file.write(b'unrelated change')
+            self.prepare(render_height=720)
+            self.assertFalse(cache.exists())
 
     def test_box_score_defaults_on_and_preserves_an_existing_opt_out(self):
         def setting():
@@ -156,23 +192,50 @@ class PersistentInstallTest(unittest.TestCase):
         self.assertEqual(self.relink.call_count, 1)
         self.prepare(verify=True)
 
-    def test_server_only_update_and_rollback_share_preparation_and_clear_shaders(self):
-        self.prepare()
+    def test_server_only_update_and_rollback_keep_both_shader_caches(self):
+        self.prepare(h2h=True)
         first = self.install.selection()
+        caches = self.seed_shader_caches()
         image = self.install.run / prep.BASE_IMAGES[0]
         mtime = image.stat().st_mtime_ns
         for version in ('0.1.8', '0.1.7'):
-            shader = self.install.run / '_PipelineCache'
-            shader.mkdir()
-            (shader / 'pipeline.bin').write_bytes(b'cache')
             (self.server / 'server-only.py').write_text(version)
             self.prepare(version)
             selection = self.install.selection()
             self.assertEqual(selection['package']['version'], version)
             self.assertEqual(selection['input_key'], first['input_key'])
-            self.assertFalse(shader.exists())
+            for cache in caches:
+                self.assertEqual((cache / 'PPSA30630.bin').read_bytes(), b'warm cache')
             self.assertEqual(image.stat().st_mtime_ns, mtime)
         self.assertEqual(self.relink.call_count, 1)
+
+    def test_tools_update_keeps_cache_when_relink_produces_identical_images(self):
+        self.prepare()
+        (cache,) = self.seed_shader_caches()
+        original = self.install.selection()['input_key']
+        (self.library.parent / 'tools' / 'unwrap_self.py').write_bytes(b'updated helper')
+        self.prepare('0.1.8')
+        self.assertNotEqual(self.install.selection()['input_key'], original)
+        self.assertEqual(self.relink.call_count, 2)
+        self.assertEqual((cache / 'PPSA30630.bin').read_bytes(), b'warm cache')
+
+    def test_graphics_runtime_change_clears_both_caches_without_relinking(self):
+        self.prepare(h2h=True)
+        caches = self.seed_shader_caches()
+        self.graphics_library.write_bytes(b'next graphics runtime')
+        self.prepare('0.1.8')
+        self.assertEqual(self.relink.call_count, 1)
+        for cache in caches:
+            self.assertFalse(cache.exists())
+
+    def test_replacing_a_modified_runtime_file_also_clears_cache(self):
+        self.prepare()
+        (cache,) = self.seed_shader_caches()
+        runtime = self.install.run / 'libs' / self.graphics_library.name
+        runtime.write_bytes(b'modified runtime')
+        self.prepare()
+        self.assertEqual(runtime.read_bytes(), self.graphics_library.read_bytes())
+        self.assertFalse(cache.exists())
 
     def test_engine_change_relinks_and_preserves_player_files(self):
         self.prepare()
@@ -208,15 +271,18 @@ class PersistentInstallTest(unittest.TestCase):
         previous = self.install.selection()['input_key']
         self.relinker.write_bytes(b'next relinker')
         self.prepare('0.1.8')
+        (cache,) = self.seed_shader_caches()
         missing = self.install.prepared / self.install.selection()['input_key']
         shutil.rmtree(missing)
         self.relinker.write_bytes(b'relinker')
         self.prepare()
+        self.assertFalse(cache.exists())
         self.assertEqual(self.install.selection()['input_key'], previous)
         self.assertEqual(self.relink.call_count, 2)
 
     def test_interrupted_switch_recovers_previous_selection_and_run(self):
         self.prepare()
+        (cache,) = self.seed_shader_caches()
         before = self.snapshot()
         self.relinker.write_bytes(b'next relinker')
         rename = Path.rename
@@ -230,6 +296,7 @@ class PersistentInstallTest(unittest.TestCase):
         with patch.object(Path, 'rename', interrupt), self.assertRaises(SimulatedInterruption):
             self.prepare('0.1.8')
         self.assertTrue(self.install.pending.exists())
+        self.assertFalse(cache.exists())
         self.install.recover()
         self.assertFalse(self.install.pending.exists())
         actual = self.snapshot()

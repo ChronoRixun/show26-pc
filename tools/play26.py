@@ -85,6 +85,8 @@ def game_environment(root, *, local, guarded, playgo_min_package_chunks=None):
             ANYPS5_WINDOW_SIZE='1280x720', LAUNCH_INPUT_GUARD='1',
             LAUNCH_INPUT_SELF_TEST='1', LAUNCH_LOW_PRIORITY='1',
         )
+        if os.environ.get('SHOW26_TEST_RAM_WATCHDOG') == '1':
+            env['LAUNCH_RAM_WATCHDOG'] = '1'
     else:
         env.setdefault('ANYPS5_DISPLAY_INDEX', '0')
         env.setdefault('ANYPS5_WINDOW_SIZE', '1920x1080')
@@ -527,9 +529,13 @@ def online_box_score_names(root, setup, override):
 
 def play(root, mode, *, guarded=False, seconds=None, address=None, dry=False, render_1080p=False,
          unlock_all_cards=None, box_score_names=None, import_cache=None, ready_receipt=None,
-         allow_test_ready_receipt=False, render_height=0):
+         allow_test_ready_receipt=False, render_height=0, prewarm=False):
     if render_height not in (0, 720, 900) or (render_1080p and render_height):
         raise ValueError('choose one supported render height')
+    if prewarm and mode not in ('offline', 'online'):
+        raise ValueError('shader prewarm is available for offline and online Play')
+    if mode == 'prewarm' and not guarded:
+        raise ValueError('prewarm-only Play requires the input guard')
     if ready_receipt is not None:
         ready_receipt = ready_receipt.absolute()
         try:
@@ -548,7 +554,7 @@ def play(root, mode, *, guarded=False, seconds=None, address=None, dry=False, re
     with lock as art_key:
         receipt = ReadinessReceipt(ready_receipt, root, mode) if ready_receipt is not None and not dry else None
         play_selected(root, mode, guarded, seconds, address, dry, 1080 if render_1080p else render_height, unlock_all_cards,
-                      box_score_names, import_cache, art_key, receipt=receipt)
+                      box_score_names, import_cache, art_key, receipt=receipt, prewarm=prewarm)
 
 
 @contextmanager
@@ -578,14 +584,14 @@ def selected_install(root, cache, dry):
 
 
 def play_selected(root, mode, guarded, seconds, address, dry, render_height, unlock_all_cards, box_score_names,
-                  import_cache, art_key, *, receipt=None):
+                  import_cache, art_key, *, receipt=None, prewarm=False):
     if PACKAGED and import_cache is None and not root.is_relative_to(ROOT):
         raise ValueError('choose a run directory inside the extracted package folder')
     setup = read_setup(root)
     local = mode in ('online', 'h2h')
     sides = ('a', 'b') if mode == 'h2h' else ('b',) if mode == 'h2h-join' else ('a',)
     image = {
-        'offline': BASE_IMAGES[0], 'online': BASE_IMAGES[1],
+        'offline': BASE_IMAGES[0], 'online': BASE_IMAGES[1], 'prewarm': BASE_IMAGES[0],
         'h2h-host': H2H_IMAGES[0], 'h2h-join': H2H_IMAGES[0], 'h2h': H2H_IMAGES[1],
     }[mode]
     if mode.startswith('h2h') and not setup.get('h2h'):
@@ -599,8 +605,8 @@ def play_selected(root, mode, guarded, seconds, address, dry, render_height, unl
         check_lane(root, side, image, guarded)
     show_box_names = mode == 'online' and online_box_score_names(root, setup, box_score_names)
     if dry:
-        dry_run(root, sides, mode, image, local, guarded, seconds, address, setup, unlock_all_cards,
-                import_cache=import_cache, art_key=art_key)
+        dry_run(root, sides, 'offline' if mode == 'prewarm' else mode, image, local, guarded, seconds, address,
+                setup, unlock_all_cards, import_cache=import_cache, art_key=art_key)
         return
     with ExitStack() as locks:
         for side in sides:
@@ -618,10 +624,77 @@ def play_selected(root, mode, guarded, seconds, address, dry, render_height, unl
                 print('Custom uniform read-back is not in this runtime; prepare again to get it.', flush=True)
                 os.environ[READBACK_SWITCH] = '0'
         playgo = setup.get('dump_metadata', {}).get(PLAYGO, {})
+        if prewarm or mode == 'prewarm':
+            offline = render_height_name(BASE_IMAGES[0], render_height) if render_height else BASE_IMAGES[0]
+            try:
+                prewarm_shaders(root, offline, Path(setup['dump']), playgo.get('min_package_chunks'))
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                if mode == 'prewarm':
+                    raise
+                print(f'Shader prewarm skipped: {error}', file=sys.stderr, flush=True)
+            if mode == 'prewarm':
+                return
         launch_session(root, sides, mode, image, local, guarded, seconds, address,
                        unlock_all_cards=unlock_all_cards, show_box_names=show_box_names,
                        import_cache=import_cache, art_key=art_key, receipt=receipt,
                        playgo_min_package_chunks=playgo.get('min_package_chunks'))
+
+
+def require_free_test_port():
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        try:
+            probe.bind((BIND, PORT))
+        except OSError:
+            raise ValueError(f'{BIND}:{PORT} is busy') from None
+
+
+def prewarm_shaders(root, image, dump, min_chunks):
+    from prewarm26 import CACHE, RECIPE_LIMIT, field_route, promote_cache, stage_offline_run
+
+    if os.path.lexists(root / CACHE):
+        print('Shader prewarm skipped because this install already has a cache directory.', flush=True)
+        return
+
+    def progress(message):
+        print(f'Shader prewarm: {message}', flush=True)
+
+    begin = time.monotonic()
+    progress('Preparing an isolated offline session')
+    (root / 'logs').mkdir(exist_ok=True)
+    logs = Path(tempfile.mkdtemp(prefix='prewarm-', dir=root / 'logs'))
+    print(f'Run logs {logs}', flush=True)
+    with tempfile.TemporaryDirectory(prefix='.prewarm-', dir=root) as scratch:
+        sandbox = Path(scratch)
+        stage_offline_run(root, sandbox, image, dump)
+        check_lane(sandbox, 'a', image, True)
+        env = game_environment(sandbox, local=False, guarded=True, playgo_min_package_chunks=min_chunks)
+        env.update(LAUNCH_RAM_WATCHDOG='1', **{LOCAL_NAME_ENV: 'Player'})
+        require_free_test_port()
+        guard = start_game(sandbox, 'a', 'offline', image, env, logs, RECIPE_LIMIT, True, None)
+        pid_printed = False
+
+        def check():
+            nonlocal pid_printed
+            if guard.poll() is not None:
+                raise ValueError(f'the prewarm guard exited early (code {guard.returncode}). See {logs}')
+            if not pid_printed:
+                with suppress(OSError, ValueError):
+                    pid = int((sandbox / 'launch.pid').read_text(encoding='ascii'))
+                    print(f'Side a game PID {pid}', flush=True)
+                    pid_printed = True
+
+        try:
+            field_route(logs / 'a-game.log', check, lambda button, hold: pad(sandbox, button, hold), progress)
+        finally:
+            if guard.poll() is None:
+                (sandbox / 'launch.stop').touch()
+            guard.wait()
+        guard_log = (logs / 'a-launcher.log').read_bytes()
+        if guard.returncode != 0 or b'INPUT GUARD SELF-TEST PASS:' not in guard_log or b'FOREGROUND event:' in guard_log:
+            raise ValueError(f'prewarm did not pass the input guard. See {logs}')
+        promote_cache(sandbox, root)
+    progress(f'Cache ready in {time.monotonic() - begin:.1f} s')
 
 
 def readback_supported(folder):
@@ -780,6 +853,7 @@ def main():
     parser.add_argument('--ready-receipt', type=Path, help='publish trial readiness to this fresh path')
     parser.add_argument('--allow-test-ready-receipt', action='store_true',
                         help='allow --ready-receipt for a guarded test launch')
+    parser.add_argument('--prewarm', action='store_true', help='warm a cold shader cache before opening Play')
     render = parser.add_mutually_exclusive_group()
     render.add_argument('--render-1080p', action='store_true', help='use the prepared 1080p render table')
     render.add_argument('--render-height', type=int, choices=(720, 900), default=0,
@@ -798,6 +872,7 @@ def main():
     for mode in ('offline', 'online', 'h2h'):
         action = actions.add_parser(mode)
         action.add_argument('--seconds', type=int, default=1100 if mode == 'h2h' else 420)
+    actions.add_parser('prewarm', help='run only the guarded offline shader warm-up')
     pad_cmd = actions.add_parser('pad')
     pad_cmd.add_argument('button')
     pad_cmd.add_argument('--side', choices=('a', 'b'), default='a')
@@ -817,7 +892,7 @@ def main():
             play(root, args.mode, address=address, dry=args.dry_run, render_1080p=args.render_1080p,
                  render_height=args.render_height,
                  unlock_all_cards=args.unlock_all_cards, box_score_names=args.box_score_names,
-                 import_cache=import_cache, ready_receipt=args.ready_receipt)
+                 import_cache=import_cache, ready_receipt=args.ready_receipt, prewarm=args.prewarm)
         elif args.action in ('stop', 'pad'):
             if args.dry_run:
                 raise ValueError('--dry-run needs a play mode')
@@ -826,13 +901,19 @@ def main():
             control(root, args.action, getattr(args, 'side', None), getattr(args, 'button', None),
                     getattr(args, 'hold_ms', 300))
         else:
-            if args.seconds < 65:
+            if args.action == 'prewarm':
+                if args.ready_receipt is not None:
+                    raise ValueError('a prewarm-only test does not publish a Play ready receipt')
+                from prewarm26 import RECIPE_LIMIT
+
+                args.seconds = RECIPE_LIMIT
+            elif args.seconds < 65:
                 raise ValueError('allow at least 65 seconds for the input guard check')
             play(root, args.action, guarded=True, seconds=args.seconds, dry=args.dry_run,
                  render_height=args.render_height,
                  render_1080p=args.render_1080p, unlock_all_cards=args.unlock_all_cards,
                  box_score_names=args.box_score_names, import_cache=import_cache, ready_receipt=args.ready_receipt,
-                 allow_test_ready_receipt=args.allow_test_ready_receipt)
+                 allow_test_ready_receipt=args.allow_test_ready_receipt, prewarm=args.prewarm)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f'Play failed: {error}\n')
     except KeyboardInterrupt:

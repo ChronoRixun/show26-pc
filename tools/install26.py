@@ -190,6 +190,65 @@ def image_paths(folder, inputs):
     return (*generated_images(inputs), *support, *sidecars)
 
 
+def shader_cache_inputs(inventory):
+    # Use the prepared bytes so a relink that emits the same images keeps the cache.
+    images = (*generated_images(inventory['inputs']), 'app0/eboot.bin', prep.GUEST_LIBC)
+    paths = set(images) | {f'peer/{name}' for name in images}
+    return {name: digest for name, digest in inventory['files'].items()
+            if name in paths or name.startswith(('libs/', 'peer/libs/'))}
+
+
+def render_variants(inputs, cache_inputs):
+    height = prep.prepared_render_height(inputs)
+    if not height:
+        return {}
+    images = (*prep.BASE_IMAGES, *prep.H2H_IMAGES, *(f'peer/{name}' for name in prep.H2H_IMAGES))
+    return {variant: name for name in images
+            if (variant := prep.render_height_name(name, height)) in cache_inputs}
+
+
+def render_variant_matches(path, height, base_digest):
+    if not exists(path) or is_reparse(path) or not path.is_file():
+        return False
+    digest = hashlib.sha256()
+    with path.open('rb') as source:
+        remaining = prep.RESOLUTION_TABLE_OFFSET
+        while remaining:
+            chunk = source.read(min(remaining, 1 << 20))
+            if not chunk:
+                return False
+            digest.update(chunk)
+            remaining -= len(chunk)
+        if source.read(len(prep.RESOLUTION_TABLE)) != prep.render_table_bytes(height):
+            return False
+        digest.update(prep.RESOLUTION_TABLE)
+        return hashlib.file_digest(source, lambda: digest).hexdigest() == base_digest
+
+
+def shader_caches_compatible(run, generation, old, inventory, changed):
+    prior = shader_cache_inputs(old)
+    target = shader_cache_inputs(inventory)
+    if changed.intersection(prior):
+        return False
+    if prior == target:
+        return True
+
+    # Verify the selected and target caps are exact derivatives of the same base images.
+    prior_variants = render_variants(old['inputs'], prior)
+    target_variants = render_variants(inventory['inputs'], target)
+    if ({name: digest for name, digest in prior.items() if name not in prior_variants}
+            != {name: digest for name, digest in target.items() if name not in target_variants}):
+        return False
+    return all(
+        render_variant_matches(entry(folder, variant), prep.prepared_render_height(inputs), hashes.get(base))
+        for folder, inputs, hashes, variants in (
+            (run, old['inputs'], prior, prior_variants),
+            (generation, inventory['inputs'], target, target_variants),
+        )
+        for variant, base in variants.items()
+    )
+
+
 def relink_inputs(inputs):
     return {name: inputs.get(name) for name in (
         'eboot_sha256', 'dump_libc_sha256', 'relinker_sha256', 'relink_tools',
@@ -535,7 +594,6 @@ class Install:
 
     def publish(self, generation, inventory, old, active, desired, transfer):
         if active:
-            switch_runtime = any(active[name] != desired[name] for name in ('package', 'input_key'))
             old_names = set(old['files']) | set(old['junctions'])
             new_names = set(inventory['files']) | set(inventory['junctions'])
             changed = {
@@ -547,7 +605,7 @@ class Install:
             if not file_matches(self.run / INVENTORY, desired['inventory_sha256']):
                 changed.add(INVENTORY)
             removed = old_names - new_names
-            if switch_runtime:
+            if not shader_caches_compatible(self.run, generation, old, inventory, changed):
                 removed.update(('_PipelineCache', 'peer/_PipelineCache'))
             removed = {name for name in removed if exists(entry(self.run, name))}
             required_dirs = set(inventory['directories'])

@@ -49,7 +49,7 @@ PILLOW_SHA256 = 'f7cbb7a64e7ec664775195e4f81923bc8a93d9451b963f844e59118f63147a7
 SEALED_PYTHON_PATH = b'python314.zip\n.\n../tools\n../server\n../python-packages\n'
 CERT_PROGRAMS = {'gen_key': 'programs/pkey/gen_key.exe', 'cert_write': 'programs/x509/cert_write.exe'}
 PACKAGE_TOOLS = ('prepare26.py', 'play26.py', 'carry26.py', 'carry_cards26.py', 'uniform_cache26.py')
-PROJECT_HELPERS = ('tools/install26.py', 'tools/pkg_metadata26.py')
+PROJECT_HELPERS = ('tools/install26.py', 'tools/pkg_metadata26.py', 'tools/prewarm26.py')
 LICENSE_NAMES = ('LICENSE', 'LICENCE', 'COPYING', 'COPYRIGHT', 'NOTICE', 'AUTHORS')
 GIT_ENV = dict(os.environ, GIT_ALLOW_PROTOCOL='file', GIT_NO_LAZY_FETCH='1', GIT_OPTIONAL_LOCKS='0')
 
