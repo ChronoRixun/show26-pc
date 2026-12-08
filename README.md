@@ -4,7 +4,7 @@ MLB The Show 26 on a Windows PC, from your own PS5 copy, with a local stand-in f
 
 This project runs your own decrypted PS5 copy of *MLB The Show 26* (`PPSA30630`, update `01.018.000`) on Windows through [AnyKyty](https://github.com/simnJS/AnyPS5), which is built on AnyPS5 and the Kyty graphics core. It also includes a small server that runs on your own machine and answers the game where the publisher's servers would, so Diamond Dynasty and its single-player modes work without the publisher's servers. Files under `anykyty/` are patches to the GPL-2.0 runtime and share its licence; everything else here is MIT. It contains none of the game's files: you supply your own copy.
 
-**Status: 0.1.11, an early release.** Exhibition, Road to the Show, Franchise and Diamond Dynasty's single-player modes work, with programs, Team Affinity, Conquest, Showdown, Mini Seasons, Moments and Diamond Quest content. Copies extracted from a PKG are supported, and with launcher 1.4.0 updates download only the parts that changed and keep your saves and cards. Head-to-head is not in yet, and Diamond Quest is not fully tested.
+**Status: 0.1.12, an early release.** Exhibition, Road to the Show, Franchise and Diamond Dynasty's single-player modes work, with programs, Team Affinity, Conquest, Showdown, Mini Seasons, Moments and Diamond Quest content. Copies extracted from a PKG are supported, and with launcher 1.4.0 updates download only the parts that changed and keep your saves and cards. Head-to-head is not in yet, and Diamond Quest is not fully tested.
 
 **Community:** join [The Show PC Community on Discord](https://discord.gg/uJ729Q9TYJ) for help and news.
 

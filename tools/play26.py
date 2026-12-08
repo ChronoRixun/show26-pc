@@ -89,8 +89,95 @@ def game_environment(root, *, local, guarded, playgo_min_package_chunks=None):
             env['LAUNCH_RAM_WATCHDOG'] = '1'
     else:
         env.setdefault('ANYPS5_DISPLAY_INDEX', '0')
-        env.setdefault('ANYPS5_WINDOW_SIZE', '1920x1080')
+        if 'ANYPS5_WINDOW_SIZE' not in env:
+            size = default_window_size(env['ANYPS5_DISPLAY_INDEX'])
+            if size is not None:
+                env['ANYPS5_WINDOW_SIZE'] = f'{size[0]}x{size[1]}'
     return env
+
+
+PREFERRED_WINDOW_SIZE = (1920, 1080)
+# The runtime's DisplayWindowMinimumWidth/Height.
+MINIMUM_WINDOW_SIZE = (320, 180)
+# What a resizable window adds around its client area at 100% scale (left+right, caption+bottom).
+FALLBACK_WINDOW_FRAME = (16, 39)
+
+
+def fitted_window_size(work_area, frame=FALLBACK_WINDOW_FRAME):
+    """Largest 16:9 client size up to 1920x1080 whose framed window fits the work area, or None."""
+    room_width, room_height = work_area[0] - frame[0], work_area[1] - frame[1]
+    step = min(room_width // 16, room_height // 9, PREFERRED_WINDOW_SIZE[0] // 16)
+    size = (16 * step, 9 * step)
+    if size[0] < MINIMUM_WINDOW_SIZE[0] or size[1] < MINIMUM_WINDOW_SIZE[1]:
+        return None
+    return size
+
+
+class MonitorInfo(ctypes.Structure):
+    _fields_ = (('size', win.DWORD), ('monitor', win.RECT), ('work', win.RECT), ('flags', win.DWORD))
+
+
+def display_work_area(index):
+    """Work area and window frame, in physical pixels, of the runtime's display `index`, or None.
+
+    The runtime is per-monitor DPI aware and numbers displays like SDL2 on Windows: the primary
+    monitor first, then the others in EnumDisplayMonitors order.
+    """
+    user = ctypes.WinDLL('user32', use_last_error=True)
+    set_context = user.SetThreadDpiAwarenessContext
+    set_context.argtypes = (ctypes.c_void_p,)
+    set_context.restype = ctypes.c_void_p
+    previous = set_context(ctypes.c_void_p(-4))  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+    try:
+        monitors = []
+        callback_type = ctypes.WINFUNCTYPE(win.BOOL, win.HMONITOR, win.HDC, ctypes.POINTER(win.RECT), win.LPARAM)
+        get_info = user.GetMonitorInfoW
+        get_info.argtypes = (win.HMONITOR, ctypes.POINTER(MonitorInfo))
+        get_info.restype = win.BOOL
+
+        def collect(monitor, _dc, _rect, _data):
+            info = MonitorInfo(size=ctypes.sizeof(MonitorInfo))
+            if get_info(monitor, ctypes.byref(info)):
+                monitors.append((bool(info.flags & 1), info.work, monitor))  # MONITORINFOF_PRIMARY
+            return True
+
+        enum = user.EnumDisplayMonitors
+        enum.argtypes = (win.HDC, ctypes.POINTER(win.RECT), callback_type, win.LPARAM)
+        enum.restype = win.BOOL
+        if not enum(None, None, callback_type(collect), 0):
+            return None
+        ordered = [entry for entry in monitors if entry[0]] + [entry for entry in monitors if not entry[0]]
+        if not 0 <= index < len(ordered):
+            return None
+        _, work, monitor = ordered[index]
+        dpi_x, dpi_y = win.UINT(), win.UINT()
+        get_dpi = ctypes.WinDLL('shcore').GetDpiForMonitor
+        get_dpi.argtypes = (win.HMONITOR, ctypes.c_int, ctypes.POINTER(win.UINT), ctypes.POINTER(win.UINT))
+        get_dpi.restype = ctypes.c_long
+        frame = FALLBACK_WINDOW_FRAME
+        if get_dpi(monitor, 0, ctypes.byref(dpi_x), ctypes.byref(dpi_y)) == 0:  # MDT_EFFECTIVE_DPI
+            rect = win.RECT(0, 0, 0, 0)
+            adjust = user.AdjustWindowRectExForDpi
+            adjust.argtypes = (ctypes.POINTER(win.RECT), win.DWORD, win.BOOL, win.DWORD, win.UINT)
+            adjust.restype = win.BOOL
+            if adjust(ctypes.byref(rect), 0x00CF0000, False, 0, dpi_y.value):  # WS_OVERLAPPEDWINDOW, as SDL2
+                frame = (rect.right - rect.left, rect.bottom - rect.top)
+        return (work.right - work.left, work.bottom - work.top), frame
+    finally:
+        if previous:
+            set_context(previous)
+
+
+def default_window_size(display_index):
+    """A window that fits the chosen display with its title bar on screen (show26-pc #11).
+
+    None leaves ANYPS5_WINDOW_SIZE unset, so the runtime sizes the window to 60% of the display.
+    """
+    try:
+        found = display_work_area(int(display_index))
+    except (OSError, AttributeError, ValueError):
+        return None
+    return None if found is None else fitted_window_size(*found)
 
 
 def read_setup(root):

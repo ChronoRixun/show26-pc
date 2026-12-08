@@ -372,6 +372,48 @@ class PlayGoEnvironmentTest(unittest.TestCase):
                 self.assertEqual(start.call_args.args[4].get(variable), expected)
 
 
+class WindowSizeTest(unittest.TestCase):
+    def test_largest_fitting_16_by_9_size_up_to_1080p(self):
+        for work_area, expected in (
+            ((1920, 1080), (1840, 1035)),
+            ((1920, 1032), (1760, 990)),
+            ((2560, 1440), (1920, 1080)),
+            ((3840, 2160), (1920, 1080)),
+            ((1366, 768), (1296, 729)),
+        ):
+            with self.subTest(work_area=work_area):
+                size = play26.fitted_window_size(work_area)
+                self.assertEqual(size, expected)
+                self.assertLessEqual(size[0] + play26.FALLBACK_WINDOW_FRAME[0], work_area[0])
+                self.assertLessEqual(size[1] + play26.FALLBACK_WINDOW_FRAME[1], work_area[1])
+
+    def test_scaled_frame_and_tiny_display(self):
+        self.assertEqual(play26.fitted_window_size((1920, 1032), (20, 48)), (1744, 981))
+        self.assertIsNone(play26.fitted_window_size((320, 200)))
+
+    def test_player_size_kept_and_unknown_display_left_to_runtime(self):
+        root = Path(tempfile.gettempdir())
+        with patch.object(play26, 'display_work_area', return_value=((1920, 1032), (16, 39))) as query:
+            with patch.dict(os.environ, {'ANYPS5_WINDOW_SIZE': '2560x1440'}):
+                env = play26.game_environment(root, local=False, guarded=False)
+                self.assertEqual(env['ANYPS5_WINDOW_SIZE'], '2560x1440')
+                query.assert_not_called()
+                self.assertEqual(play26.game_environment(root, local=False, guarded=True)['ANYPS5_WINDOW_SIZE'],
+                                 '1280x720')
+            with patch.dict(os.environ, {'ANYPS5_DISPLAY_INDEX': '1'}):
+                os.environ.pop('ANYPS5_WINDOW_SIZE', None)
+                self.assertEqual(play26.game_environment(root, local=False, guarded=False)['ANYPS5_WINDOW_SIZE'],
+                                 '1760x990')
+                query.assert_called_once_with(1)
+        for failure in (Mock(return_value=None), Mock(side_effect=OSError)):
+            with (
+                patch.object(play26, 'display_work_area', failure),
+                patch.dict(os.environ, {'ANYPS5_DISPLAY_INDEX': '0'}),
+            ):
+                os.environ.pop('ANYPS5_WINDOW_SIZE', None)
+                self.assertNotIn('ANYPS5_WINDOW_SIZE', play26.game_environment(root, local=False, guarded=False))
+
+
 class PlayerNameTest(unittest.TestCase):
     def session_environment(self, mode, value):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
