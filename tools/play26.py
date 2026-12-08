@@ -61,7 +61,23 @@ def join_address(value):
     return str(address)
 
 
-def game_environment(root, *, local, guarded, playgo_min_package_chunks=None):
+UPSCALE_ENV = 'ANYPS5_UPSCALE'
+
+
+def apply_upscale_default(env, render_height):
+    """FSR 1 for a reduced render size unless the player chose a present filter.
+
+    With --render-height or --render-1080p the game draws a smaller image and the runtime scales it to the window;
+    FSR 1 (EASU + RCAS) sharpens that. ANYPS5_UPSCALE=none in any case turns it off; other values pass through.
+    """
+    value = env.get(UPSCALE_ENV)
+    if value and value.strip().lower() == 'none':
+        env[UPSCALE_ENV] = 'none'
+    elif render_height and not value:
+        env[UPSCALE_ENV] = 'fsr'
+
+
+def game_environment(root, *, local, guarded, playgo_min_package_chunks=None, render_height=0):
     env = {
         key: value for key, value in os.environ.items()
         if not key.upper().startswith(('APS5_NET_', 'APS5_LOCAL_NP', 'APS5_SHOW26_', 'LAUNCH_', 'APS5_PAD_'))
@@ -93,6 +109,7 @@ def game_environment(root, *, local, guarded, playgo_min_package_chunks=None):
             size = default_window_size(env['ANYPS5_DISPLAY_INDEX'])
             if size is not None:
                 env['ANYPS5_WINDOW_SIZE'] = f'{size[0]}x{size[1]}'
+    apply_upscale_default(env, render_height)
     return env
 
 
@@ -714,7 +731,7 @@ def play_selected(root, mode, guarded, seconds, address, dry, render_height, unl
         if prewarm or mode == 'prewarm':
             offline = render_height_name(BASE_IMAGES[0], render_height) if render_height else BASE_IMAGES[0]
             try:
-                prewarm_shaders(root, offline, Path(setup['dump']), playgo.get('min_package_chunks'))
+                prewarm_shaders(root, offline, Path(setup['dump']), playgo.get('min_package_chunks'), render_height)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 if mode == 'prewarm':
                     raise
@@ -724,7 +741,7 @@ def play_selected(root, mode, guarded, seconds, address, dry, render_height, unl
         launch_session(root, sides, mode, image, local, guarded, seconds, address,
                        unlock_all_cards=unlock_all_cards, show_box_names=show_box_names,
                        import_cache=import_cache, art_key=art_key, receipt=receipt,
-                       playgo_min_package_chunks=playgo.get('min_package_chunks'))
+                       playgo_min_package_chunks=playgo.get('min_package_chunks'), render_height=render_height)
 
 
 def require_free_test_port():
@@ -736,7 +753,7 @@ def require_free_test_port():
             raise ValueError(f'{BIND}:{PORT} is busy') from None
 
 
-def prewarm_shaders(root, image, dump, min_chunks):
+def prewarm_shaders(root, image, dump, min_chunks, render_height=0):
     from prewarm26 import CACHE, RECIPE_LIMIT, field_route, promote_cache, stage_offline_run
 
     if os.path.lexists(root / CACHE):
@@ -755,7 +772,8 @@ def prewarm_shaders(root, image, dump, min_chunks):
         sandbox = Path(scratch)
         stage_offline_run(root, sandbox, image, dump)
         check_lane(sandbox, 'a', image, True)
-        env = game_environment(sandbox, local=False, guarded=True, playgo_min_package_chunks=min_chunks)
+        env = game_environment(sandbox, local=False, guarded=True, playgo_min_package_chunks=min_chunks,
+                               render_height=render_height)
         env.update(LAUNCH_RAM_WATCHDOG='1', **{LOCAL_NAME_ENV: 'Player'})
         require_free_test_port()
         guard = start_game(sandbox, 'a', 'offline', image, env, logs, RECIPE_LIMIT, True, None)
@@ -793,8 +811,9 @@ def readback_supported(folder):
 
 def launch_session(root, sides, mode, image, local, guarded, seconds, address, *,
                    unlock_all_cards=None, show_box_names=False, import_cache=None, art_key=None, receipt=None,
-                   playgo_min_package_chunks=None):
-    env = game_environment(root, local=local, guarded=guarded, playgo_min_package_chunks=playgo_min_package_chunks)
+                   playgo_min_package_chunks=None, render_height=0):
+    env = game_environment(root, local=local, guarded=guarded, playgo_min_package_chunks=playgo_min_package_chunks,
+                           render_height=render_height)
     if mode in ('online', 'offline'):
         chosen = os.environ.get('BB_USER_NAME', '').strip()
         env[LOCAL_NAME_ENV] = validated_player_name(chosen) or 'Player'

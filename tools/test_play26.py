@@ -414,6 +414,81 @@ class WindowSizeTest(unittest.TestCase):
                 self.assertNotIn('ANYPS5_WINDOW_SIZE', play26.game_environment(root, local=False, guarded=False))
 
 
+class UpscaleDefaultTest(unittest.TestCase):
+    def environment(self, player_value, render_height, guarded=False):
+        inherited = {} if player_value is None else {'ANYPS5_UPSCALE': player_value}
+        with (
+            patch.dict(os.environ, inherited, clear=True),
+            patch.object(play26, 'display_work_area', return_value=None),
+        ):
+            return play26.game_environment(Path(tempfile.gettempdir()), local=False, guarded=guarded,
+                                           render_height=render_height)
+
+    def test_reduced_render_size_defaults_to_fsr_and_respects_the_player(self):
+        for guarded in (False, True):
+            for height in (720, 900, 1080):
+                for player_value, expected in (
+                    (None, 'fsr'), ('', 'fsr'), ('none', 'none'), ('NONE', 'none'), (' None ', 'none'),
+                    ('rcas', 'rcas'), ('cmaa2', 'cmaa2'), ('fsr', 'fsr'),
+                ):
+                    with self.subTest(guarded=guarded, height=height, player_value=player_value):
+                        env = self.environment(player_value, height, guarded)
+                        self.assertEqual(env.get('ANYPS5_UPSCALE'), expected)
+                        self.assertNotIn('ANYPS5_FSR_SHARPNESS', env)
+
+    def test_full_render_size_leaves_the_upscaler_to_the_player(self):
+        for guarded in (False, True):
+            with self.subTest(guarded=guarded):
+                self.assertNotIn('ANYPS5_UPSCALE', self.environment(None, 0, guarded))
+                self.assertEqual(self.environment('rcas', 0, guarded)['ANYPS5_UPSCALE'], 'rcas')
+                self.assertEqual(self.environment('None', 0, guarded)['ANYPS5_UPSCALE'], 'none')
+
+    def test_sessions_and_prewarm_get_the_render_size(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        game = Mock(**{'poll.return_value': 0})
+        for height, expected in ((0, None), (720, 'fsr'), (900, 'fsr'), (1080, 'fsr')):
+            with (
+                self.subTest(height=height),
+                patch.dict(os.environ, {}, clear=True),
+                patch.object(play26, 'read_setup', return_value={}),
+                patch.object(play26, 'prepared_render_height', return_value=height),
+                patch.object(play26, 'check_lane'),
+                patch.object(play26, 'lock_lane', return_value=nullcontext()),
+                patch.object(play26, 'bind_play_lifetime'),
+                patch.object(play26, 'readback_requested', return_value=False),
+                patch.object(play26, 'display_work_area', return_value=None),
+                patch.object(play26, 'start_game', return_value=game) as start,
+            ):
+                play26.play_selected(root, 'offline', False, None, None, False, height, None, None, None, None)
+                self.assertEqual(start.call_args.args[4].get('ANYPS5_UPSCALE'), expected)
+        for height in (0, 900):
+            with (
+                self.subTest(guarded=True, height=height),
+                patch.dict(os.environ, {}, clear=True),
+                patch.object(play26, 'read_setup', return_value={}),
+                patch.object(play26, 'prepared_render_height', return_value=height),
+                patch.object(play26, 'check_lane'),
+                patch.object(play26, 'lock_lane', return_value=nullcontext()),
+                patch.object(play26, 'bind_play_lifetime'),
+                patch.object(play26, 'readback_requested', return_value=False),
+                patch.object(play26, 'launch_session') as session,
+            ):
+                play26.play_selected(root, 'offline', True, None, None, False, height, None, None, None, None)
+                self.assertEqual(session.call_args.kwargs['render_height'], height)
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(play26, 'read_setup', return_value={'dump': str(root)}),
+            patch.object(play26, 'prepared_render_height', return_value=720),
+            patch.object(play26, 'check_lane'),
+            patch.object(play26, 'lock_lane', return_value=nullcontext()),
+            patch.object(play26, 'bind_play_lifetime'),
+            patch.object(play26, 'readback_requested', return_value=False),
+            patch.object(play26, 'prewarm_shaders') as prewarm,
+        ):
+            play26.play_selected(root, 'prewarm', True, None, None, False, 720, None, None, None, None)
+            self.assertEqual(prewarm.call_args.args[4], 720)
+
+
 class PlayerNameTest(unittest.TestCase):
     def session_environment(self, mode, value):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
