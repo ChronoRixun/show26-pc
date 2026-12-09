@@ -62,6 +62,8 @@ def join_address(value):
 
 
 UPSCALE_ENV = 'ANYPS5_UPSCALE'
+SHARPNESS_ENV = 'ANYPS5_FSR_SHARPNESS'
+FSR_DEFAULT_SHARPNESS = '0.5'
 
 
 def apply_upscale_default(env, render_height):
@@ -75,6 +77,9 @@ def apply_upscale_default(env, render_height):
         env[UPSCALE_ENV] = 'none'
     elif render_height and not value:
         env[UPSCALE_ENV] = 'fsr'
+    # 0.5 tested better than the runtime's 0.2 (less grass and dirt grain, still clearly sharp); a player value wins.
+    if env.get(UPSCALE_ENV) == 'fsr' and not env.get(SHARPNESS_ENV):
+        env[SHARPNESS_ENV] = FSR_DEFAULT_SHARPNESS
 
 
 def game_environment(root, *, local, guarded, playgo_min_package_chunks=None, render_height=0):

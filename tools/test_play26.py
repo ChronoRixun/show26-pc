@@ -434,7 +434,18 @@ class UpscaleDefaultTest(unittest.TestCase):
                     with self.subTest(guarded=guarded, height=height, player_value=player_value):
                         env = self.environment(player_value, height, guarded)
                         self.assertEqual(env.get('ANYPS5_UPSCALE'), expected)
-                        self.assertNotIn('ANYPS5_FSR_SHARPNESS', env)
+                        if expected == 'fsr':
+                            self.assertEqual(env.get('ANYPS5_FSR_SHARPNESS'), '0.5')
+                        else:
+                            self.assertNotIn('ANYPS5_FSR_SHARPNESS', env)
+
+    def test_player_sharpness_wins(self):
+        with (
+            patch.dict(os.environ, {'ANYPS5_FSR_SHARPNESS': '0.2'}, clear=True),
+            patch.object(play26, 'display_work_area', return_value=None),
+        ):
+            env = play26.game_environment(Path(tempfile.gettempdir()), local=False, guarded=False, render_height=720)
+        self.assertEqual((env.get('ANYPS5_UPSCALE'), env.get('ANYPS5_FSR_SHARPNESS')), ('fsr', '0.2'))
 
     def test_full_render_size_leaves_the_upscaler_to_the_player(self):
         for guarded in (False, True):
