@@ -769,3 +769,165 @@ class CapabilitiesTest(unittest.TestCase):
         self.assertEqual(data['schema'], 1)
         self.assertEqual(data['render_sizes'], ['full', '1080p', '900p', '720p'])
         self.assertEqual(data['experimental_render_sizes'], ['900p', '720p'])
+        self.assertEqual(data['shadow_scale'], ['auto', 'on', 'off'])
+        self.assertEqual(data['gpu_info'], 1)
+
+
+REAL_DETECTED_GPU = play26.detected_gpu
+REAL_ANNOUNCE_SHADOW = play26.announce_shadow
+GTX_1660_TI = ('NVIDIA GeForce GTX 1660 Ti', 6144 * 1024 * 1024, 4318, 0)
+BASIC_RENDER = ('Microsoft Basic Render Driver', 0, 5140, play26.DXGI_ADAPTER_FLAG_SOFTWARE)
+INTEL_IGPU = ('Intel(R) UHD Graphics', 128 * 1024 * 1024, 32902, 0)
+
+
+def card(megabytes, name='Test GPU'):
+    return {'adapter': name, 'dedicated_mb': megabytes, 'vendor_id': 4318, 'chosen_by': 'largest-dedicated'}, None
+
+
+class GpuInfoTest(unittest.TestCase):
+    def info(self, adapters, gpu=None):
+        with patch.dict(os.environ, {} if gpu is None else {'ANYPS5_GPU': gpu}, clear=True):
+            return play26.gpu_info(adapters)
+
+    def test_largest_hardware_adapter_wins_and_software_is_skipped(self):
+        big_software = ('Big Software', 64 * 1024 ** 3, 1, play26.DXGI_ADAPTER_FLAG_SOFTWARE)
+        info, reason = self.info([INTEL_IGPU, big_software, GTX_1660_TI, BASIC_RENDER])
+        self.assertIsNone(reason)
+        self.assertEqual(info, {'adapter': 'NVIDIA GeForce GTX 1660 Ti', 'dedicated_mb': 6144, 'vendor_id': 4318,
+                                'chosen_by': 'largest-dedicated'})
+
+    def test_anyps5_gpu_picks_the_first_name_match_in_any_case(self):
+        info, reason = self.info([GTX_1660_TI, INTEL_IGPU], gpu='uhd')
+        self.assertIsNone(reason)
+        self.assertEqual((info['adapter'], info['dedicated_mb'], info['chosen_by']),
+                         ('Intel(R) UHD Graphics', 128, 'ANYPS5_GPU'))
+        second = ('NVIDIA GeForce RTX 3060', 12 * 1024 ** 3, 4318, 0)
+        info, _ = self.info([GTX_1660_TI, second], gpu='NVIDIA')
+        self.assertEqual(info['adapter'], 'NVIDIA GeForce GTX 1660 Ti')
+        self.assertEqual(self.info([GTX_1660_TI, BASIC_RENDER], gpu='basic render'),
+                         (None, 'ANYPS5_GPU matches no graphics adapter'))
+
+    def test_failures_return_none_and_a_reason(self):
+        self.assertEqual(self.info([]), (None, 'no hardware graphics adapter found'))
+        self.assertEqual(self.info([BASIC_RENDER]), (None, 'no hardware graphics adapter found'))
+        with patch.object(play26, 'dxgi_adapters', side_effect=OSError('CreateDXGIFactory1 failed (0x887A0004)')):
+            self.assertEqual(play26.gpu_info(), (None, 'CreateDXGIFactory1 failed (0x887A0004)'))
+        with patch.object(play26, 'dxgi_adapters', side_effect=RuntimeError()):
+            self.assertEqual(play26.gpu_info(), (None, 'RuntimeError'))
+        self.assertEqual(self.info([('broken',)])[0], None)
+
+    def test_detection_is_cached_once_per_process(self):
+        with (
+            patch.object(play26, 'detected_gpu', REAL_DETECTED_GPU),
+            patch.object(play26, '_detected_gpu', None),
+            patch.object(play26, 'gpu_info', return_value=card(6144)) as detect,
+        ):
+            self.assertEqual(play26.detected_gpu(), card(6144))
+            self.assertEqual(play26.detected_gpu(), card(6144))
+            detect.assert_called_once_with()
+
+    def test_gpu_info_json_shape(self):
+        with patch.object(play26, 'gpu_info', return_value=card(6144, 'NVIDIA GeForce GTX 1660 Ti')):
+            self.assertEqual(json.loads(play26.gpu_info_json()),
+                             {'schema': 1, 'adapter': 'NVIDIA GeForce GTX 1660 Ti', 'dedicated_mb': 6144,
+                              'vendor_id': 4318, 'chosen_by': 'largest-dedicated'})
+        with patch.object(play26, 'gpu_info', return_value=(None, 'no hardware graphics adapter found')):
+            self.assertEqual(json.loads(play26.gpu_info_json()), {'schema': 1, 'error': 'no hardware graphics adapter found'})
+
+    def test_gpu_info_option_prints_one_json_line(self):
+        result = subprocess.run([sys.executable, '-B', str(Path(play26.__file__)), '--gpu-info'],
+                                capture_output=True, text=True, check=True)
+        lines = result.stdout.splitlines()
+        self.assertEqual(len(lines), 1, result.stdout)
+        data = json.loads(lines[0])
+        self.assertEqual(data['schema'], 1)
+        if 'error' in data:
+            self.assertEqual(set(data), {'schema', 'error'})
+        else:
+            self.assertEqual(set(data), {'schema', 'adapter', 'dedicated_mb', 'vendor_id', 'chosen_by'})
+            self.assertIsInstance(data['dedicated_mb'], int)
+
+
+class ShadowDefaultTest(unittest.TestCase):
+    def shadow(self, inherited, detected=card(12288)):
+        with (
+            patch.dict(os.environ, inherited, clear=True),
+            patch.object(play26, 'display_work_area', return_value=None),
+            patch.object(play26, 'detected_gpu', return_value=detected) as detect,
+            patch.object(play26, 'announce_shadow') as announce,
+        ):
+            env = play26.game_environment(Path(tempfile.gettempdir()), local=False, guarded=False)
+        return env, announce.call_args.args[0], detect.call_count
+
+    def test_explicit_values_pass_through_normalised_without_detection(self):
+        for value, expected in (('2', '2'), ('on', '2'), ('ON', '2'), (' On ', '2'),
+                                ('0', '0'), ('off', '0'), ('OFF', '0'), (' Off\t', '0')):
+            for detected in (card(4096), card(12288)):
+                with self.subTest(value=value, detected=detected):
+                    env, line, detections = self.shadow({'KYTY_SHADOW_SCALE': value}, detected)
+                    self.assertEqual(env['KYTY_SHADOW_SCALE'], expected)
+                    self.assertEqual(env['KYTY_SHADOW_SCALE_REASON'], 'set by the player or launcher')
+                    self.assertEqual(line, f"Half-size shadows: {'on' if expected == '2' else 'off'} "
+                                           '(set by the player or launcher)')
+                    self.assertEqual(detections, 0)
+
+    def test_launcher_reason_is_kept(self):
+        for value, reason in (('2', 'launcher auto: NVIDIA GeForce GTX 1660 Ti, 6144 MB'), ('0', 'launcher setting: off')):
+            with self.subTest(value=value):
+                env, line, _ = self.shadow({'KYTY_SHADOW_SCALE': value, 'KYTY_SHADOW_SCALE_REASON': reason}, card(6144))
+                self.assertEqual((env['KYTY_SHADOW_SCALE'], env['KYTY_SHADOW_SCALE_REASON']), (value, reason))
+                self.assertIn(reason, line)
+
+    def test_unsupported_value_passes_through_for_the_runtime_warning(self):
+        env, line, detections = self.shadow({'KYTY_SHADOW_SCALE': '3'}, card(4096))
+        self.assertEqual((env['KYTY_SHADOW_SCALE'], detections), ('3', 0))
+        self.assertIn('not supported, off', line)
+
+    def test_auto_by_dedicated_memory(self):
+        for megabytes, expected, sign in ((6144, '2', '<='), (7168, '2', '<='), (8192, '0', '>'), (12288, '0', '>')):
+            for inherited in ({}, {'KYTY_SHADOW_SCALE': ''}, {'KYTY_SHADOW_SCALE': ' ', 'KYTY_SHADOW_SCALE_REASON': 'stale'}):
+                with self.subTest(megabytes=megabytes, inherited=inherited):
+                    env, line, detections = self.shadow(inherited, card(megabytes, 'NVIDIA GeForce GTX 1660 Ti'))
+                    reason = f'auto: NVIDIA GeForce GTX 1660 Ti, {megabytes} MB dedicated {sign} 7168 MB'
+                    self.assertEqual((env['KYTY_SHADOW_SCALE'], env['KYTY_SHADOW_SCALE_REASON']), (expected, reason))
+                    self.assertEqual(line, f"Half-size shadows: {'on' if expected == '2' else 'off'} ({reason})")
+                    self.assertEqual(detections, 1)
+
+    def test_detection_failure_stays_off(self):
+        env, line, _ = self.shadow({}, (None, 'no hardware graphics adapter found'))
+        self.assertEqual((env['KYTY_SHADOW_SCALE'], env['KYTY_SHADOW_SCALE_REASON']),
+                         ('0', 'auto: GPU memory unknown (no hardware graphics adapter found)'))
+        self.assertEqual(line, 'Half-size shadows: off (auto: GPU memory unknown (no hardware graphics adapter found))')
+
+    def test_anyps5_gpu_choice_drives_the_auto_rule(self):
+        adapters = [('NVIDIA GeForce RTX 3060', 12 * 1024 ** 3, 4318, 0), GTX_1660_TI]
+        with (
+            patch.dict(os.environ, {'ANYPS5_GPU': '1660'}, clear=True),
+            patch.object(play26, 'detected_gpu', REAL_DETECTED_GPU),
+            patch.object(play26, '_detected_gpu', None),
+            patch.object(play26, 'dxgi_adapters', return_value=adapters),
+        ):
+            env = {}
+            line = play26.apply_shadow_default(env)
+        self.assertEqual(env['KYTY_SHADOW_SCALE'], '2')
+        self.assertEqual(line, 'Half-size shadows: on (auto: NVIDIA GeForce GTX 1660 Ti, 6144 MB dedicated <= 7168 MB)')
+
+    def test_each_line_is_printed_once(self):
+        with (
+            patch.object(play26, 'announce_shadow', REAL_ANNOUNCE_SHADOW),
+            patch.object(play26, '_shadow_announced', set()),
+            patch('builtins.print') as printed,
+        ):
+            play26.announce_shadow('Half-size shadows: on (x)')
+            play26.announce_shadow('Half-size shadows: on (x)')
+            play26.announce_shadow('Half-size shadows: off (y)')
+        self.assertEqual([call.args[0] for call in printed.call_args_list],
+                         ['Half-size shadows: on (x)', 'Half-size shadows: off (y)'])
+
+
+def setUpModule():
+    # Other tests build game environments too: keep them off the real graphics adapters and quiet.
+    for patcher in (patch.object(play26, 'detected_gpu', return_value=card(12288)),
+                    patch.object(play26, 'announce_shadow')):
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)

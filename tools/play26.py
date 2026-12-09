@@ -82,6 +82,166 @@ def apply_upscale_default(env, render_height):
         env[SHARPNESS_ENV] = FSR_DEFAULT_SHARPNESS
 
 
+GPU_NAME_ENV = 'ANYPS5_GPU'
+SHADOW_SCALE_ENV = 'KYTY_SHADOW_SCALE'
+SHADOW_REASON_ENV = 'KYTY_SHADOW_SCALE_REASON'
+# Half-size shadow maps by default at this much dedicated graphics memory or less. 6 GB cards report about 6 GB
+# through DXGI and 8 GB cards about 8 GB, so 7 GiB splits them with room on both sides.
+SHADOW_AUTO_MAX_MB = 7168
+SHADOW_VALUES = {'2': '2', 'on': '2', '0': '0', 'off': '0'}
+DXGI_ADAPTER_FLAG_SOFTWARE = 2
+DXGI_ERROR_NOT_FOUND = 0x887A0002
+# {770aae78-f26f-4dba-a829-253c83d1b387}
+IID_IDXGIFactory1 = (0x770AAE78, 0xF26F, 0x4DBA, (0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87))
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [('Data1', ctypes.c_uint32), ('Data2', ctypes.c_uint16), ('Data3', ctypes.c_uint16),
+                ('Data4', ctypes.c_ubyte * 8)]
+
+
+class _DXGI_ADAPTER_DESC1(ctypes.Structure):
+    _fields_ = [
+        ('Description', ctypes.c_wchar * 128), ('VendorId', ctypes.c_uint), ('DeviceId', ctypes.c_uint),
+        ('SubSysId', ctypes.c_uint), ('Revision', ctypes.c_uint), ('DedicatedVideoMemory', ctypes.c_size_t),
+        ('DedicatedSystemMemory', ctypes.c_size_t), ('SharedSystemMemory', ctypes.c_size_t),
+        ('AdapterLuidLow', ctypes.c_uint32), ('AdapterLuidHigh', ctypes.c_int32), ('Flags', ctypes.c_uint),
+    ]
+
+
+def _com_method(pointer, index, *argtypes):
+    """Method `index` of the COM interface at `pointer` (a c_void_p), with an HRESULT result kept as an integer."""
+    vtable = ctypes.cast(pointer, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+    prototype = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *argtypes)
+    return prototype(vtable[index])
+
+
+def _com_release(pointer):
+    if pointer:
+        ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(
+            ctypes.cast(pointer, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents[2])(pointer)
+
+
+def dxgi_adapters():
+    """(name, dedicated bytes, vendor id, flags) for each DXGI adapter, in DXGI order. Raises OSError on failure."""
+    if sys.platform != 'win32':
+        raise OSError('DXGI needs Windows')
+    dxgi = ctypes.WinDLL('dxgi')
+    create = dxgi.CreateDXGIFactory1
+    create.restype = ctypes.c_long
+    create.argtypes = (ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p))
+    iid = _GUID(IID_IDXGIFactory1[0], IID_IDXGIFactory1[1], IID_IDXGIFactory1[2], (ctypes.c_ubyte * 8)(*IID_IDXGIFactory1[3]))
+    factory = ctypes.c_void_p()
+    result = create(ctypes.byref(iid), ctypes.byref(factory))
+    if result < 0 or not factory:
+        raise OSError(f'CreateDXGIFactory1 failed (0x{result & 0xFFFFFFFF:08X})')
+    adapters = []
+    try:
+        # IDXGIFactory1::EnumAdapters1 is vtable slot 12; IDXGIAdapter1::GetDesc1 is slot 10.
+        enum_adapters = _com_method(factory, 12, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p))
+        for index in range(64):
+            adapter = ctypes.c_void_p()
+            result = enum_adapters(factory, index, ctypes.byref(adapter))
+            if (result & 0xFFFFFFFF) == DXGI_ERROR_NOT_FOUND:
+                break
+            if result < 0 or not adapter:
+                raise OSError(f'EnumAdapters1({index}) failed (0x{result & 0xFFFFFFFF:08X})')
+            try:
+                desc = _DXGI_ADAPTER_DESC1()
+                result = _com_method(adapter, 10, ctypes.POINTER(_DXGI_ADAPTER_DESC1))(adapter, ctypes.byref(desc))
+                if result < 0:
+                    raise OSError(f'GetDesc1 failed (0x{result & 0xFFFFFFFF:08X})')
+                adapters.append((desc.Description, int(desc.DedicatedVideoMemory), int(desc.VendorId), int(desc.Flags)))
+            finally:
+                _com_release(adapter)
+    finally:
+        _com_release(factory)
+    return adapters
+
+
+def gpu_info(adapters=None):
+    """(info, None) for the graphics card the game will most likely use, or (None, short reason). Never raises.
+
+    info is {'adapter', 'dedicated_mb', 'vendor_id', 'chosen_by'}. Software adapters are skipped. With ANYPS5_GPU set,
+    the first adapter whose name contains it (any case) is chosen, as the runtime chooses its Vulkan device; otherwise
+    the adapter with the most dedicated memory.
+    """
+    try:
+        if adapters is None:
+            adapters = dxgi_adapters()
+        hardware = [adapter for adapter in adapters if not adapter[3] & DXGI_ADAPTER_FLAG_SOFTWARE]
+        if not hardware:
+            return None, 'no hardware graphics adapter found'
+        requested = os.environ.get(GPU_NAME_ENV, '').strip()
+        if requested:
+            matching = [adapter for adapter in hardware if requested.lower() in adapter[0].lower()]
+            if not matching:
+                return None, f'{GPU_NAME_ENV} matches no graphics adapter'
+            chosen, chosen_by = matching[0], GPU_NAME_ENV
+        else:
+            chosen, chosen_by = max(hardware, key=lambda adapter: adapter[1]), 'largest-dedicated'
+        return {
+            'adapter': chosen[0].strip(), 'dedicated_mb': chosen[1] // (1024 * 1024), 'vendor_id': chosen[2],
+            'chosen_by': chosen_by,
+        }, None
+    except Exception as error:  # noqa: BLE001 - detection must never stop a launch
+        return None, (str(error) or type(error).__name__)[:120]
+
+
+_detected_gpu = None
+
+
+def detected_gpu():
+    """gpu_info() once per process."""
+    global _detected_gpu
+    if _detected_gpu is None:
+        _detected_gpu = gpu_info()
+    return _detected_gpu
+
+
+def gpu_info_json():
+    info, reason = gpu_info()
+    return json.dumps({'schema': 1, **info} if info is not None else {'schema': 1, 'error': reason})
+
+
+def apply_shadow_default(env):
+    """Half-size shadow maps (KYTY_SHADOW_SCALE=2) by default on cards with SHADOW_AUTO_MAX_MB or less.
+
+    A value the player or launcher set wins: 2/on and 0/off (any case) are normalised to 2 and 0, and a
+    KYTY_SHADOW_SCALE_REASON they set is kept. Only an unset or empty KYTY_SHADOW_SCALE runs the automatic rule, which
+    always writes both variables. Returns the line play26 prints.
+    """
+    value = env.get(SHADOW_SCALE_ENV, '').strip()
+    if value:
+        normalised = SHADOW_VALUES.get(value.lower())
+        if normalised is not None:
+            env[SHADOW_SCALE_ENV] = normalised
+        if not env.get(SHADOW_REASON_ENV, '').strip():
+            env[SHADOW_REASON_ENV] = 'set by the player or launcher'
+        state = {'2': 'on', '0': 'off'}.get(normalised, f'{SHADOW_SCALE_ENV}={value} is not supported, off')
+        return f'Half-size shadows: {state} ({env[SHADOW_REASON_ENV]})'
+    info, failure = detected_gpu()
+    if info is None:
+        env[SHADOW_SCALE_ENV] = '0'
+        env[SHADOW_REASON_ENV] = f'auto: GPU memory unknown ({failure})'
+    else:
+        small = info['dedicated_mb'] <= SHADOW_AUTO_MAX_MB
+        env[SHADOW_SCALE_ENV] = '2' if small else '0'
+        env[SHADOW_REASON_ENV] = (f"auto: {info['adapter']}, {info['dedicated_mb']} MB dedicated "
+                                  f"{'<=' if small else '>'} {SHADOW_AUTO_MAX_MB} MB")
+    return f"Half-size shadows: {'on' if env[SHADOW_SCALE_ENV] == '2' else 'off'} ({env[SHADOW_REASON_ENV]})"
+
+
+_shadow_announced = set()
+
+
+def announce_shadow(line):
+    """Print each distinct shadow line once per process (a prewarm and the session share one environment rule)."""
+    if line not in _shadow_announced:
+        _shadow_announced.add(line)
+        print(line, flush=True)
+
+
 def game_environment(root, *, local, guarded, playgo_min_package_chunks=None, render_height=0):
     env = {
         key: value for key, value in os.environ.items()
@@ -115,6 +275,7 @@ def game_environment(root, *, local, guarded, playgo_min_package_chunks=None, re
             if size is not None:
                 env['ANYPS5_WINDOW_SIZE'] = f'{size[0]}x{size[1]}'
     apply_upscale_default(env, render_height)
+    announce_shadow(apply_shadow_default(env))
     return env
 
 
@@ -949,12 +1110,18 @@ def control(root, action, side=None, button=None, hold_ms=300):
 
 # Read by launchers to decide which settings this package supports (play26.py --capabilities).
 # Packages before 0.1.9 reject the option, so a launcher falls back to the package version.
-CAPABILITIES = {'schema': 1, 'render_sizes': ['full', '1080p', '900p', '720p'], 'experimental_render_sizes': ['900p', '720p']}
+CAPABILITIES = {
+    'schema': 1, 'render_sizes': ['full', '1080p', '900p', '720p'], 'experimental_render_sizes': ['900p', '720p'],
+    'shadow_scale': ['auto', 'on', 'off'], 'gpu_info': 1,
+}
 
 
 def main():
     if sys.argv[1:] == ['--capabilities']:
         print(json.dumps(CAPABILITIES, sort_keys=True))
+        return 0
+    if sys.argv[1:] == ['--gpu-info']:
+        print(gpu_info_json(), flush=True)
         return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run', type=Path, default=DEFAULT_RUN,
