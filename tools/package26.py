@@ -159,6 +159,12 @@ def describe_patch(path, data=None):
     return json_bytes(manifest)
 
 
+def stamp_revision(value):
+    """Commit hash in a build stamp: a bare hash, or `git describe` output `<tag>-<n>-g<hash>`; None when dirty or unknown."""
+    match = re.fullmatch(r'(?:.+-\d+-g)?([0-9a-f]{7,40})', value)
+    return match.group(1) if match else None
+
+
 def verify_build(source, build, runtime_bin):
     revision = git(source, 'rev-parse', 'refs/heads/show26').decode().strip()
     if (git(source, 'rev-parse', 'HEAD').decode().strip() != revision
@@ -167,12 +173,14 @@ def verify_build(source, build, runtime_bin):
     relinker = build / 'core/relinker/relinker.exe'
     env = dict(os.environ, PATH=str(runtime_bin) + os.pathsep + os.environ.get('PATH', ''))
     version = subprocess.check_output([relinker, '--version'], env=env, text=True).strip().split()[-1]
-    if not re.fullmatch(r'[0-9a-f]{7,40}', version) or not revision.startswith(version):
+    stamped = stamp_revision(version)
+    if stamped is None or not revision.startswith(stamped):
         raise ValueError('rebuild the relinker from the current Show 26 branch')
     for relative in ('core/libs/prx/libc/run_report_generated/RunReportRevision.hpp',
                      'core/libs/prx/libSceAgcDriver/generated/prx/libSceAgcDriver/TraceRevision.hpp'):
         header = (build / relative).read_text(encoding='utf-8')
-        if not any(revision.startswith(value) for value in re.findall(r'"([0-9a-f]{7,40})"', header)):
+        stamps = [stamp_revision(value) for value in re.findall(r'"([^"\n]{7,80})"', header)]
+        if not any(stamp and revision.startswith(stamp) for stamp in stamps):
             raise ValueError(f'rebuild the PRX libraries from the current Show 26 branch ({relative})')
     return revision, relinker
 
