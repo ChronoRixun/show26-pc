@@ -109,6 +109,17 @@ class ProgramProtocolTest(unittest.TestCase):
     def call(self, route, **params):
         return ET.fromstring(self.dd.reply(route, params))
 
+    def test_forever_bat_reward_faces(self):
+        view = self.call('program.view', program_id=programs.FOREVER)
+        bats = {int(row.get('level')): row.find('item').get('texture_name')
+                for row in view.findall("program/rewards/reward[@type_id='2']")}
+        self.assertEqual(bats, {
+            1: 'BATSKIN_COMICPOWERS', 10: 'BATSKIN_CRAYON', 17: 'BATSKIN_IVY',
+            24: 'BATSKIN_DRAGONFIRE', 31: 'BATSKIN_KABOOM', 38: 'BATSKIN_VINTAGEWOOD',
+            45: 'BATSKIN_ICECREAM', 52: 'BATSKIN_BEARATTACK', 59: 'BATSKIN_GOOSE',
+            66: 'BATSKIN_VICTUSWARHAWK',
+        })
+
     def test_program_tabs_and_recorded_rewards(self):
         view = self.call('program.list', program_group_id=10002)
         names = [row.get('name') for row in view.findall('programs/program')]

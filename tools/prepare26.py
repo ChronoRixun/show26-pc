@@ -104,8 +104,36 @@ DUMP_SHA256 = {
 }
 
 
+def plain_path(path):
+    path = os.fspath(path)
+    if sys.platform != 'win32':
+        return Path(path)
+    if path[:8].upper() == '\\\\?\\UNC\\':
+        path = '\\\\' + path[8:]
+    elif path.startswith('\\\\?\\') and path[5:7] == ':\\':
+        path = path[4:]
+    return Path(path)
+
+
+def extended_path(path):
+    """Use absolute, normalized Windows names for filesystem calls."""
+    if sys.platform != 'win32':
+        return Path(path)
+    path = plain_path(path)
+    name = os.path.normpath(path) if path.is_absolute() else os.path.abspath(path)
+    if name.startswith(('\\\\?\\', '\\\\.\\')):
+        return Path(name)
+    return Path('\\\\?\\UNC\\' + name[2:] if name.startswith('\\\\') else '\\\\?\\' + name)
+
+
+def create_junction(target, path):
+    from _winapi import CreateJunction
+
+    CreateJunction(str(plain_path(target)), str(extended_path(path)))
+
+
 def sha256(path):
-    with path.open('rb') as source:
+    with extended_path(path).open('rb') as source:
         return hashlib.file_digest(source, 'sha256').hexdigest()
 
 
@@ -172,6 +200,7 @@ def record_metadata_acceptances(stage, inputs):
 
 
 def verify_dump(dump, *, libc_free=False):
+    dump = extended_path(dump)
     for name in (*ASSET_DIRS, 'FRONTEND', 'FRONTEND/STATS'):
         if not (dump / name).is_dir():
             raise ValueError(f'missing app0 directory {name}')
@@ -267,7 +296,7 @@ def select_libc_mode(dump, *, libc_free=False):
 
 
 def runtime_files(lib_dir, runtime_bin):
-    files = {path.name: path for path in lib_dir.glob('*.prx')}
+    files = {path.name: plain_path(path) for path in extended_path(lib_dir).glob('*.prx')}
     required = ('libc', 'libkernel', 'libSceAgcDriver', 'libSceVideoOut', 'libSceNet', 'libSceNetCtl',
                 'libSceHttp', 'libSceHttp2', 'libSceSsl', 'libSceNpAuth', 'libSceNpManager', 'libSceNpWebApi2')
     if not all(f'{name}.prx' in files for name in required):
@@ -277,12 +306,13 @@ def runtime_files(lib_dir, runtime_bin):
     for name in TOOLCHAIN_DLLS:
         files[name] = runtime_bin / name
     for name, path in files.items():
-        if not path.is_file():
+        if not extended_path(path).is_file():
             raise ValueError(f'missing runtime file {name} in {path.parent}')
     return files
 
 
 def asset_sources(dump):
+    dump = extended_path(dump)
     asset_dirs = (*ASSET_DIRS, *(name for name in OPTIONAL_ASSET_DIRS if (dump / name).is_dir()))
     junctions = {f'app0/{name}': dump / name for name in asset_dirs}
     files = {f'app0/{name}': dump / name for name in ASSET_FILES}
@@ -292,33 +322,42 @@ def asset_sources(dump):
         paths = junctions if source.is_dir() else files
         paths[f'app0/FRONTEND/{source.name}'] = source
     files[f'app0/FRONTEND/{FRONTEND_OVERLAY}'] = SERVER / FRONTEND_OVERLAY
-    return files, junctions
+    return ({name: plain_path(path) for name, path in files.items()},
+            {name: plain_path(target) for name, target in junctions.items()})
 
 
 def stage_assets(dump, run):
-    from _winapi import CreateJunction
-
+    run = extended_path(run)
     files, junctions = asset_sources(dump)
     (run / 'app0/FRONTEND').mkdir(parents=True)
     (run / 'app0/sce_module').mkdir()
     for name, source in junctions.items():
-        CreateJunction(str(source), str(run / name))
+        create_junction(source, run / name)
     for name, source in files.items():
-        shutil.copyfile(source, run / name)
+        shutil.copyfile(extended_path(source), run / name)
     return tuple(files)
 
 
-def create_certificates(certs, scratch, openssl):
+def create_certificates(destination, scratch, openssl):
+    certs = scratch / 'certs'
     certs.mkdir()
     if PACKAGED:
         create_packaged_certificates(certs)
-        return
+    else:
+        create_openssl_certificates(certs, openssl)
+    destination = extended_path(destination)
+    destination.mkdir()
+    for name in CERT_FILES:
+        shutil.copyfile(certs / name, destination / name)
+
+
+def create_openssl_certificates(certs, openssl):
     env = os.environ.copy()
-    config = scratch / 'openssl.cnf'
+    config = certs / 'openssl.cnf'
     config.write_text('[req]\ndistinguished_name = dn\n[dn]\n', encoding='ascii')
-    env['OPENSSL_CONF'] = str(config)
+    env['OPENSSL_CONF'] = config.name
     names = ','.join(('IP:127.0.0.1', 'DNS:localhost', *(f'DNS:{host}' for host in HOSTS)))
-    leaf = scratch / 'server.ext'
+    leaf = certs / 'server.ext'
     leaf.write_text(
         'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n'
         f'extendedKeyUsage=serverAuth\nsubjectAltName={names}\n', encoding='ascii',
@@ -335,12 +374,12 @@ def create_certificates(certs, scratch, openssl):
     run('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-sha256', '-days', '3650',
         '-subj', '/CN=Show 26 Local CA', '-addext', 'basicConstraints=critical,CA:TRUE,pathlen:0',
         '-addext', 'keyUsage=critical,keyCertSign,cRLSign', '-keyout', 'ca.key', '-out', 'ca.pem')
-    csr = scratch / 'server.csr'
+    csr = 'server.csr'
     run('req', '-new', '-newkey', 'rsa:2048', '-nodes', '-sha256', '-subj', '/CN=localhost',
         '-keyout', 'server.key', '-out', csr)
     run('x509', '-req', '-in', csr, '-CA', 'ca.pem', '-CAkey', 'ca.key',
         '-set_serial', f'0x{os.urandom(16).hex()}', '-days', '397', '-sha256',
-        '-extfile', leaf, '-out', 'server.pem')
+        '-extfile', leaf.name, '-out', 'server.pem')
     run('verify', '-purpose', 'sslserver', '-CAfile', 'ca.pem',
         '-verify_ip', '127.0.0.1', 'server.pem')
 
@@ -399,7 +438,7 @@ def recover_manifest(names, elf, merged):
     segments = file_backed_segments(elf)
     with elf.open('rb') as source:
         for name in names:
-            manifest = json.loads(manifest_path(name).read_bytes())
+            manifest = json.loads(extended_path(manifest_path(name)).read_bytes())
             if manifest['format'] != 1:
                 raise ValueError(f'unexpected patch manifest {name}')
             for patch in manifest['patch']:
@@ -426,7 +465,7 @@ def combine_manifests(names, output, elf):
             recover_manifest(names, elf, merged)
             return
         for name in names:
-            content = manifest_path(name).read_text(encoding='utf-8')
+            content = extended_path(manifest_path(name)).read_text(encoding='utf-8')
             lines = content.splitlines()
             if not lines or lines[0] != 'format = 1' or tomllib.loads(content)['format'] != 1:
                 raise ValueError(f'unexpected patch manifest {name}')
@@ -435,6 +474,7 @@ def combine_manifests(names, output, elf):
 
 def relink_images(dump, stage, scratch, relinker, runtime_bin, h2h, *, libc_free=False):
     env = dict(os.environ, PATH=f'{runtime_bin}{os.pathsep}{os.environ.get("PATH", "")}')
+    stage = extended_path(stage)
     logs = stage / 'prepare.log'
     unwrap = RUNTIME / 'tools' / 'unwrap_self.py'
     trust = SERVER / 'prepare_guest.py'
@@ -472,45 +512,52 @@ def relink_images(dump, stage, scratch, relinker, runtime_bin, h2h, *, libc_free
     record_input('eboot.bin', EBOOT_SHA256)
     if not libc_free:
         record_input(f'{DUMP_LIBC} (dump)', sha256(dump / DUMP_LIBC))
-    run('unwrap executable', sys.executable, '-I', unwrap, dump / 'eboot.bin', 'input.elf')
+    run('unwrap executable', sys.executable, '-I', extended_path(unwrap), extended_path(dump / 'eboot.bin'),
+        'input.elf')
     verify_input('input.elf (unwrapped eboot.bin)', scratch / 'input.elf', UNWRAPPED_EBOOT_SHA256,
                  f'unwrapped eboot.bin differs from the supported {TITLE} {VERSION} executable')
     relink = (relinker, '--windows', '--registry')
-    install = (sys.executable, '-I', trust)
+    install = (sys.executable, '-I', extended_path(trust))
     if libc_free:
         relink += ('--skip-sce-module',)
         install += ('--libc-free',)
     else:
         (scratch / 'sce_module').mkdir()
-        run('unwrap libc', sys.executable, '-I', unwrap, dump / DUMP_LIBC, DUMP_LIBC)
+        run('unwrap libc', sys.executable, '-I', extended_path(unwrap), extended_path(dump / DUMP_LIBC), DUMP_LIBC)
         verify_input(
             f'{DUMP_LIBC} (unwrapped)', scratch / DUMP_LIBC, UNWRAPPED_LIBC_SHA256,
             f"your dump's {DUMP_LIBC} differs from the supported dump after unwrapping. "
             f"Re-extract {TITLE} {VERSION} from your own copy",
         )
-    ca = stage / 'certs' / 'ca.pem'
-    base = stage / BASE_IMAGES[0]
+    # Native helpers run in temporary storage with short paths. Copy their
+    # outputs into the install using Python's extended-length paths.
+    images = Path('images')
+    (scratch / images).mkdir()
+    ca = Path('ca.pem')
+    shutil.copyfile(stage / 'certs' / ca, scratch / ca)
+    base = images / BASE_IMAGES[0]
     run('relink plain executable', *relink, 'input.elf', base)
 
-    online_plain = stage / 'online-plain.exe'
+    online_plain = images / 'online-plain.exe'
     patched = [(ONLINE_PATCHES, online_plain)]
     if h2h:
-        patched.extend(((DIRECT_PATCHES, stage / H2H_IMAGES[0]), (MENU_PATCHES, stage / 'menu-plain.exe')))
+        patched.extend(((DIRECT_PATCHES, images / H2H_IMAGES[0]), (MENU_PATCHES, images / 'menu-plain.exe')))
     for names, file in patched:
         manifest = scratch / f'{file.stem}.toml'
         combine_manifests(names, manifest, scratch / 'input.elf')
-        run(f'relink {file.stem}', *relink, '--patches', manifest, 'input.elf', file)
+        run(f'relink {file.stem}', *relink, '--patches', manifest.name, 'input.elf', file)
 
-    run('install local CA', *install, '--online-cache-budget', online_plain, stage / BASE_IMAGES[1], ca)
+    run('install local CA', *install, '--online-cache-budget', online_plain, images / BASE_IMAGES[1], ca)
     intermediate = [online_plain]
     if h2h:
-        menu_plain = stage / 'menu-plain.exe'
-        run('install local CA for menu match', *install, menu_plain, stage / H2H_IMAGES[1], ca)
+        menu_plain = images / 'menu-plain.exe'
+        run('install local CA for menu match', *install, menu_plain, images / H2H_IMAGES[1], ca)
         intermediate.append(menu_plain)
     for image in intermediate:
-        image.unlink()
-        for sidecar in stage.glob(f'{image.stem}.*.json'):
+        (scratch / image).unlink()
+        for sidecar in (scratch / images).glob(f'{image.stem}.*.json'):
             sidecar.unlink()
+    shutil.copytree(scratch / images, stage, dirs_exist_ok=True, copy_function=shutil.copyfile)
 
 
 def render_height_name(image, height):
@@ -575,6 +622,7 @@ def check_existing(output, inputs):
 
 
 def box_score_supported(library):
+    library = extended_path(library)
     return library.is_file() and BOX_SCORE_HOOK in library.read_bytes()
 
 
@@ -591,11 +639,11 @@ def preparation_inputs(dump, build, runtime_bin, h2h, *, render_1080p, box_score
     lib_dir = RUNTIME / 'libs' if PACKAGED else build / 'core' / 'libs' / 'libs'
     files = runtime_files(lib_dir, runtime_bin)
     relinker = RUNTIME / 'relinker.exe' if PACKAGED else build / 'core' / 'relinker' / 'relinker.exe'
-    if not relinker.is_file():
+    if not extended_path(relinker).is_file():
         raise ValueError(f'build the relinker target in {build} first')
     patch_names = ONLINE_PATCHES + (MENU_PATCHES if h2h else ())
     inputs = {
-        'dump': str(dump), 'title': TITLE, 'version': VERSION, 'eboot_sha256': EBOOT_SHA256,
+        'dump': str(plain_path(dump)), 'title': TITLE, 'version': VERSION, 'eboot_sha256': EBOOT_SHA256,
         'relinker_sha256': sha256(relinker), 'h2h': h2h,
         'overlay_sha256': sha256(SERVER / 'servers_local.xml'),
         'patches': {manifest_path(name).name: sha256(manifest_path(name)) for name in patch_names},

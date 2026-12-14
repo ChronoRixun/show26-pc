@@ -49,7 +49,9 @@ class PersistentInstallTest(unittest.TestCase):
         mocks = self.enterContext(ExitStack())
         mocks.enter_context(patch.multiple(prep, ROOT=root, SERVER=self.server, RUNTIME=root, PACKAGED=False))
         self.verify_dump = mocks.enter_context(patch.object(prep, 'verify_dump', return_value={}))
-        mocks.enter_context(patch.object(prep, 'asset_sources', return_value=({'app0/eboot.bin': self.dump / 'eboot.bin'}, {})))
+        self.asset_sources = mocks.enter_context(
+            patch.object(prep, 'asset_sources', return_value=({'app0/eboot.bin': self.dump / 'eboot.bin'}, {}))
+        )
         mocks.enter_context(patch.object(
             prep, 'runtime_files', return_value={
                 'libc.prx': self.library, 'libSceNet.prx': net_library, 'libSceAgcDriver.prx': self.graphics_library,
@@ -57,7 +59,7 @@ class PersistentInstallTest(unittest.TestCase):
         ))
         mocks.enter_context(patch.object(prep, 'create_certificates', side_effect=self.certificates))
         self.relink = mocks.enter_context(patch.object(prep, 'relink_images', side_effect=self.fake_relink))
-        mocks.enter_context(redirect_stdout(io.StringIO()))
+        self.output = mocks.enter_context(redirect_stdout(io.StringIO()))
 
     @staticmethod
     def certificates(certs, *_):
@@ -77,10 +79,30 @@ class PersistentInstallTest(unittest.TestCase):
     def prepare(self, version='0.1.7', **options):
         self.install.prepare(self.build, self.library.parent, None, version, **options)
 
+    def prepare_update(self, version):
+        args = SimpleNamespace(
+            dump=self.dump, output=self.install.run, import_cache=self.install.cache,
+            build=self.build, runtime_bin=self.library.parent, openssl=sys.executable,
+            fetch_cards=False, fetch_card_art=False, h2h=None, render_1080p=None,
+            box_score_names=None, libc_free=None, verify_only=False, update_in_place=True,
+        )
+        prep.setup_run(args, package_version=version)
+
+    def install_at_launcher_length(self, length):
+        from install26 import Install
+
+        root = self.dump.parent
+        launcher = root / ('l' * (length - len(str(root)) - 1))
+        self.assertEqual(len(str(launcher)), length)
+        self.addCleanup(shutil.rmtree, prep.extended_path(launcher), ignore_errors=True)
+        install_root = launcher / 'show-pc/data/games/show26'
+        self.install = Install(install_root / 'run', install_root / 'import-cache', self.dump)
+        return install_root
+
     def snapshot(self):
         return {
             str(path): (path.stat().st_mtime_ns, path.read_bytes())
-            for path in self.install.root.rglob('*') if path.is_file()
+            for path in prep.extended_path(self.install.root).rglob('*') if path.is_file()
         }
 
     def seed_shader_caches(self):
@@ -95,10 +117,218 @@ class PersistentInstallTest(unittest.TestCase):
 
     def test_unchanged_inputs_write_nothing_and_do_not_relink(self):
         self.prepare()
+        key = self.install.selection()['input_key']
+        self.assertRegex(key, r'^[0-9a-f]{64}$')
+        self.assertEqual([path.name for path in self.install.prepared.iterdir()], [key])
+        self.assertNotIn('using short generation name', self.output.getvalue())
         before = self.snapshot()
         self.prepare()
+        self.prepare(verify=True)
         self.assertEqual(before, self.snapshot())
         self.assertEqual(self.relink.call_count, 1)
+
+    def test_prepare_in_long_launcher_paths(self):
+        asset = Path('app0', 'FRONTEND', 'f' * 114 + '.bin')
+        link = Path('app0', 'FRONTEND', 'j' * 119)
+        self.assertEqual(len(str(asset)), 132)
+        (self.dump / 'fixture.bin').write_bytes(b'fixture asset')
+        target = self.dump / 'PS5'
+        target.mkdir()
+        (target / 'fixture.bin').write_bytes(b'junction target')
+        extended = '\\\\?\\'
+        original_asset_sources = (
+            {asset.as_posix(): self.dump / 'fixture.bin'},
+            {link.as_posix(): target},
+        )
+        with patch.object(prep, 'asset_sources', return_value=original_asset_sources):
+            for length in (100, 160):
+                with self.subTest(launcher_length=length):
+                    install_root = self.install_at_launcher_length(length)
+                    self.prepare(h2h=True)
+                    selected = self.install.selection()
+                    key = selected['input_key']
+                    self.assertEqual(len(key), 64)
+                    draft = self.relink.call_args.args[1]
+                    self.assertEqual(draft.name, 'g')
+                    self.assertTrue(draft.parent.name.startswith('.b-'))
+                    self.assertTrue(str(draft).startswith(extended))
+                    generation = self.install.prepared / key[:16]
+                    self.assertTrue(generation.is_dir())
+                    for folder in (install_root / 'run', install_root / 'prepared' / key[:16]):
+                        path = Path(extended + str(folder))
+                        stamp = json.loads((path / prep.STAMP).read_bytes())
+                        self.assertEqual(stamp['input_key'], key)
+                        self.assertEqual(stamp['junctions'][link.as_posix()], str(target))
+                        for side in (path, path / 'peer'):
+                            self.assertEqual((side / asset).read_bytes(), b'fixture asset')
+                            self.assertTrue((side / link).is_junction())
+                            self.assertEqual((side / link).resolve(), Path(extended + str(target)))
+                            self.assertEqual((side / link / 'fixture.bin').read_bytes(), b'junction target')
+                    self.assertGreater(len(str(install_root / 'run' / asset)), 260)
+                    self.prepare(verify=True)
+                    (self.dump / 'fixture.bin').write_bytes(b'updated fixture asset')
+                    self.prepare('0.1.8')
+                    self.prepare('0.1.8', verify=True)
+                    self.assertEqual(
+                        (Path(extended + str(install_root / 'run')) / asset).read_bytes(), b'updated fixture asset',
+                    )
+                    self.assertEqual((target / 'fixture.bin').read_bytes(), b'junction target')
+                    self.assertFalse(self.install.pending.exists())
+                    (self.dump / 'fixture.bin').write_bytes(b'fixture asset')
+        self.assertEqual(self.relink.call_count, 2)
+
+    def test_generation_budget_counts_utf16_units_at_the_boundary(self):
+        from install26 import Install
+
+        for projected in (247, 248):
+            with self.subTest(projected=projected):
+                root = self.dump.parent / f'fit-{projected}'
+                self.install = Install(root / 'run', root / 'import-cache', self.dump)
+                prefix = root / 'prepared' / ('0' * 64) / 'app0' / 'FRONTEND'
+                # A supplementary character takes two UTF-16 units in one filename.
+                name = 'f' * (projected - len(str(prefix)) - 3) + '\U0001f9ea'
+                relative = Path('app0', 'FRONTEND', name)
+                self.asset_sources.return_value = ({relative.as_posix(): self.dump / 'eboot.bin'}, {})
+                self.prepare()
+                selected = self.install.selection()
+                key = selected['input_key']
+                generation, inventory = self.install.current(selected, verify=True)
+                self.assertEqual(generation.name, key if projected == 247 else key[:16])
+                self.assertEqual(inventory['input_key'], key)
+                self.prepare(verify=True)
+        self.assertEqual(self.output.getvalue().count('using short generation name'), 1)
+
+    def test_restores_full_generation_after_short_update_at_100_characters(self):
+        self.install_at_launcher_length(100)
+        target = self.dump / 'PS5'
+        target.mkdir()
+        # This file would exceed the budget if Prepare followed the junction.
+        (target / ('j' * 130 + '.bin')).write_bytes(b'junction contents')
+        assets, _ = self.asset_sources.return_value
+        original = assets, {'app0/PS5': target}
+        self.asset_sources.return_value = original
+        self.prepare(h2h=True)
+        previous = self.install.selection()['input_key']
+        full = self.install.prepared / previous
+        self.assertTrue(full.is_dir())
+        self.prepare(verify=True)
+
+        asset = 'app0/FRONTEND/' + 'f' * 114 + '.bin'
+        self.asset_sources.return_value = {**assets, asset: self.dump / 'eboot.bin'}, original[1]
+        self.prepare_update('0.1.8')
+        current = self.install.selection()['input_key']
+        short = self.install.prepared / current[:16]
+        self.assertTrue(short.is_dir())
+        self.assertTrue((self.install.run / asset).is_file())
+        self.prepare('0.1.8', verify=True)
+
+        self.asset_sources.return_value = original
+        with patch('install26.build_generation', side_effect=AssertionError('restore rebuilt the previous generation')):
+            self.prepare_update('0.1.7')
+        self.assertEqual(self.install.selection()['input_key'], previous)
+        self.assertEqual(self.install.current(self.install.selection(), verify=True)[0], full)
+        self.assertTrue(short.is_dir())
+        self.assertFalse((self.install.run / asset).exists())
+        self.prepare(verify=True)
+
+    def test_legacy_generation_is_verified_and_reused_without_rebuild(self):
+        from install26 import atomic_record
+
+        self.prepare()
+        first = self.install.selection()
+        key = first['input_key']
+        short = self.install.prepared / key[:16]
+        legacy = self.install.prepared / key
+        stamp = json.loads((legacy / prep.STAMP).read_bytes())
+        del stamp['input_key']
+        atomic_record(legacy / prep.STAMP, stamp)
+        atomic_record(self.install.run / prep.STAMP, stamp)
+        first['inventory_sha256'] = prep.sha256(legacy / prep.STAMP)
+        atomic_record(self.install.selection_path, first)
+        before = self.snapshot()
+        self.prepare(verify=True)
+        self.prepare()
+        self.assertEqual(self.snapshot(), before)
+        self.prepare('0.1.8')
+        self.prepare('0.1.8', verify=True)
+        self.assertEqual(self.install.selection()['input_key'], key)
+        self.assertEqual(self.relink.call_count, 1)
+        self.assertTrue(legacy.is_dir())
+        self.assertFalse(short.exists())
+
+    def test_existing_short_generation_is_reused_when_full_name_would_fit(self):
+        self.prepare()
+        selection = self.install.selection()
+        key = selection['input_key']
+        full = self.install.prepared / key
+        short = self.install.prepared / key[:16]
+        full.rename(short)
+        before = self.snapshot()
+        with patch('install26.build_generation', side_effect=AssertionError('reused generation was rebuilt')):
+            self.prepare(verify=True)
+            self.prepare()
+        self.assertEqual(self.install.current(selection, verify=True)[0], short)
+        self.assertEqual(self.snapshot(), before)
+
+        self.graphics_library.write_bytes(b'different runtime')
+        self.prepare_update('0.1.8')
+        updated = self.install.selection()['input_key']
+        self.assertTrue((self.install.prepared / updated).is_dir())
+        self.graphics_library.write_bytes(b'graphics runtime')
+        with patch('install26.build_generation', side_effect=AssertionError('restore rebuilt the short generation')):
+            self.prepare_update('0.1.7')
+        restored = self.install.selection()
+        self.assertEqual(restored['input_key'], key)
+        self.assertEqual(self.install.current(restored, verify=True)[0], short)
+        self.assertFalse(full.exists())
+
+    def test_collision_uses_longer_prefix_even_if_short_slot_later_disappears(self):
+        from install26 import fingerprint
+
+        def colliding_fingerprint(value):
+            return ('c' * 16 + fingerprint(value)[16:]) if isinstance(value, dict) else fingerprint(value)
+
+        self.install_at_launcher_length(160)
+        with patch('install26.fingerprint', side_effect=colliding_fingerprint):
+            self.prepare()
+            first = self.install.selection()['input_key']
+            short = self.install.prepared / first[:16]
+            first_inventory = (short / prep.STAMP).read_bytes()
+            self.graphics_library.write_bytes(b'different runtime')
+            self.prepare('0.1.8')
+            second = self.install.selection()['input_key']
+            longer = self.install.prepared / second[:24]
+            self.assertNotEqual(first, second)
+            self.assertEqual((short / prep.STAMP).read_bytes(), first_inventory)
+            self.assertTrue(longer.is_dir())
+            self.prepare('0.1.8', verify=True)
+            with patch('install26.build_generation', side_effect=AssertionError('collision restore rebuilt a generation')):
+                for data, version, key, generation in (
+                    (b'graphics runtime', '0.1.7', first, short),
+                    (b'different runtime', '0.1.8', second, longer),
+                ):
+                    self.graphics_library.write_bytes(data)
+                    self.prepare_update(version)
+                    selected = self.install.selection()
+                    self.assertEqual(selected['input_key'], key)
+                    self.assertEqual(self.install.current(selected, verify=True)[0], generation)
+                    self.assertEqual((self.install.run / 'libs' / self.graphics_library.name).read_bytes(), data)
+                    self.assertTrue(short.is_dir())
+                    self.assertTrue(longer.is_dir())
+            short.rename(self.install.prepared / first)
+            before = self.snapshot()
+            self.prepare('0.1.8')
+            self.prepare('0.1.8', verify=True)
+            self.assertEqual(self.snapshot(), before)
+            self.assertFalse(short.exists())
+            self.graphics_library.write_bytes(b'graphics runtime')
+            self.prepare('0.1.7')
+            self.assertEqual(self.install.selection()['input_key'], first)
+            self.graphics_library.write_bytes(b'different runtime')
+            self.prepare('0.1.8')
+            self.assertEqual(self.install.current(self.install.selection(), verify=True)[0], longer)
+            self.assertFalse(short.exists())
+            self.assertEqual(self.relink.call_count, 1)
 
     def test_managed_render_height_switches_and_survives_an_update(self):
         with (
@@ -188,7 +418,8 @@ class PersistentInstallTest(unittest.TestCase):
         receipt = json.loads((self.install.run / prep.STAMP).read_bytes())
         self.assertNotEqual(key, original_key)
         self.assertEqual(receipt['inputs']['dump_metadata'], accepted)
-        self.assertIn(line, (self.install.prepared / key / 'prepare.log').read_text(encoding='utf-8'))
+        generation, _ = self.install.current(self.install.selection())
+        self.assertIn(line, (generation / 'prepare.log').read_text(encoding='utf-8'))
         self.assertEqual(self.relink.call_count, 1)
         self.prepare(verify=True)
 
@@ -272,7 +503,7 @@ class PersistentInstallTest(unittest.TestCase):
         self.relinker.write_bytes(b'next relinker')
         self.prepare('0.1.8')
         (cache,) = self.seed_shader_caches()
-        missing = self.install.prepared / self.install.selection()['input_key']
+        missing, _ = self.install.current(self.install.selection())
         shutil.rmtree(missing)
         self.relinker.write_bytes(b'relinker')
         self.prepare()
@@ -444,7 +675,7 @@ class PersistentInstallTest(unittest.TestCase):
                     prep.carry_run(other_args)
             self.assertEqual(prep.carry_run(args), 0)
         self.assertEqual(render.call_count, int(stale_zip))
-        self.assertEqual(validate.call_args.kwargs['imported_path'],
+        self.assertEqual(prep.plain_path(validate.call_args.kwargs['imported_path']),
                          self.install.cache / 'cards' / 'items-mlb_card.json')
         receipt = json.loads((self.install.run / 'carry-over.json').read_bytes())
         if not interrupt:

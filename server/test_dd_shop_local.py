@@ -61,6 +61,20 @@ class LocalShopTest(unittest.TestCase):
         return self.call('inventory.draft_pack_submit_picks', item_draft_pack_id=pack,
                          current_round=index, item_pick_ids=item).find('draft')
 
+    def test_bundle_art_belongs_to_the_offer(self):
+        shelf = self.call('show_shop_product.view')
+        for product, count, bonus in ((520010, 10, economy.SILVER), (520020, 20, economy.GOLD),
+                                      (520050, 50, economy.CHASE32)):
+            with self.subTest(product=product):
+                offer = shelf.find(f"products/product[@id='{product}']")
+                self.assertEqual(offer.get('texture_name'), f'BOX{count}_THESHOW_SHOP')
+                detail = self.call('show_shop_product.view', filter_id=product).find('products/product')
+                self.assertEqual(ET.tostring(offer), ET.tostring(detail))
+                self.assertEqual(economy.SHOP[product].packs, ((economy.SHOW_PACK, count), (bonus, 1)))
+        single = shelf.find(f"products/product[@id='{economy.SHOW_PACK}']")
+        self.assertEqual(single.get('texture_name'), 'PACK_THESHOW')
+        self.assertEqual(economy.PACKS[economy.SHOW_PACK].texture, 'PACK_THESHOW')
+
     def test_shop_shelf_lists_the_recorded_offers_in_order(self):
         offers = self.call('show_shop_product.view').findall('products/product')
         published = [(int(row.get('id')), int(row.get('cost')), int(row.get('purchase_limit')))

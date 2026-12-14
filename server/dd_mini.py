@@ -13,6 +13,19 @@ SUB_MODES = (6, 7)
 RUN_ID = CLASSIC.id
 GOAL_ID = CLASSIC_GOAL
 GAME_LENGTH = 3
+SEASON_COVERS = {
+    34200: 'MINISEASONS_MOONSHOT',
+    34250: 'MINISEASONS_PIPELINE',
+    34300: 'MINISEASONS_TRADEDEADLINE',
+    34350: 'MINISEASONS_HOF',
+    34400: 'MINISEASONS_ASG',
+    34450: 'MINISEASONS_GAUNTLET',
+    34500: 'MINISEASONS_SUMMER',
+    34550: 'MINISEASONS_VINTAGE',
+    34600: 'MINISEASONS_MURAL',
+    34650: 'MINISEASONS_CITYSCAPES',
+    34700: 'MINISEASONS_NEWTHREADS',
+}
 CPU_OWNERS = tuple(range(21001, 21008))
 # The title assigns these club names and logos by fixture slot.
 CPU_CLUB_NAMES = (
@@ -378,7 +391,8 @@ def view_challenges(dd, response, node):
                    start=int(bool(run)), classic=int(season.id == CLASSIC.id), cur_game=wins + losses, max_games=len(DAYS),
                    wins=wins, losses=losses, rank=order.index(0) + 1, seconds_played=0,
                    name=season.name, description=f'{season.description} {season.rules}',
-                   texture='MINISEASONS_CLASSIC', time_left='', time_colour=0, theme_id=season.theme_id,
+                   texture=SEASON_COVERS.get(season.id, 'MINISEASONS_CLASSIC'),
+                   time_left='', time_colour=0, theme_id=season.theme_id,
                    game_length=run.get('game_length', GAME_LENGTH), season_length=len(DAYS),
                    overall=overall, roster_rules=season.rules, provenance=PROVENANCE,
                    **{f'reward_{kind}': value for kind, value in totals.items()})

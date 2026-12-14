@@ -70,14 +70,15 @@ class Product:
     limit: int = 0
     no_sell: bool = False
     description: str = ''
+    texture: str = ''
 
 
 PACKS = {
     SHOW_PACK: Pack('The Show Pack', 'PACK_THESHOW', SHOW_ODDS, description=SHOW_DESCRIPTION),
-    DD_STARTER: Pack('DD Starter Pack', 'PACK_THESHOW', ((80, 1),)),
+    DD_STARTER: Pack('DD Starter Pack', 'PACK_DD_INTROGOLDPITCHER', ((80, 1),)),
     EQUIPMENT: Pack('Equipment Choice Pack', 'CPACK_BATSKINS', choices=(541001, 541002, 541003)),
-    SILVER: Pack('Silver Topper', 'PACK_THESHOW', ((85, 50), (80, 10), (75, 1))),
-    GOLD: Pack('Gold Topper', 'PACK_BALLINHABIT', ((85, 25), (80, 1))),
+    SILVER: Pack('Silver Topper', 'PACK_TOPPERS_SILVER', ((85, 50), (80, 10), (75, 1))),
+    GOLD: Pack('Gold Topper', 'PACK_TOPPERS_GOLD', ((85, 25), (80, 1))),
     CHASE32: Pack('Chase Pack 32', 'CPACK_CHASE_ANY', ((90, 9), (85, 1))),
     BATSKIN: Pack('Batskin Choice Pack', 'CPACK_BATSKINS', ((85, 1),), local_shop.BATSKIN_CHOICES,
                   description='Pick one of six Diamond bat skins from the local selection.'),
@@ -119,12 +120,15 @@ SHOP = {
     BELTRAN_OFFER: Product('Free Carlos Beltran Pack', 0, ((BELTRAN_OFFER, 1),), (), limit=1),
     TOPPS_BATS: Product(PACKS[TOPPS_BATS].name, 0, ((TOPPS_BATS, 1),), (), limit=1, no_sell=True),
     520050: Product('50 The Show Packs Bundle', 75000, ((SHOW_PACK, 50), (CHASE32, 1)), PACKS[CHASE32].odds,
+                    texture='BOX50_THESHOW_SHOP',
                     description='50 The Show Packs and one Chase Pack 32 with an 85+ OVR player. '
                                 'The local Chase draw can yield Spooky Randy Johnson.'),
     SHOW_PACK: Product(PACKS[SHOW_PACK].name, 1500, ((SHOW_PACK, 1),), SHOW_ODDS),
     520010: Product('10 The Show Packs Bundle', 15000, ((SHOW_PACK, 10), (SILVER, 1)), PACKS[SILVER].odds,
+                    texture='BOX10_THESHOW_SHOP',
                     description='10 The Show Packs and one guaranteed 75+ OVR player.'),
     520020: Product('20 The Show Packs Bundle', 30000, ((SHOW_PACK, 20), (GOLD, 1)), PACKS[GOLD].odds,
+                    texture='BOX20_THESHOW_SHOP',
                     description='20 The Show Packs and one guaranteed 80+ OVR player.'),
     LOMBARD_OFFER: Product('Free Pipeline George Lombard Jr.', 0, ((LOMBARD_OFFER, 1),), (), limit=1),
     PIT_CITY: Product(PACKS[PIT_CITY].name, 0, ((PIT_CITY, 1),), (), limit=1, no_sell=True),
@@ -389,7 +393,8 @@ def shelf(dd, node, response, state, params):
             category = {BATSKIN: 'Equipment', AUDIO: 'Unlockable'}.get(identifier, 'OVR')
             description += f' Odds: {odds_text(product.odds, category)}.'
         used, remaining = purchase_usage(state, identifier, product)
-        offer = node(offers, 'product', id=identifier, name=product.name, texture_name=pack.texture,
+        offer = node(offers, 'product', id=identifier, name=product.name,
+                     texture_name=product.texture or pack.texture,
                      cost=product.cost, display_cost=product.cost, time_remaining=0,
                      description=description, odds_valid=0, item_type_id=6 if pack.is_choice else 4,
                      quantity_remaining=remaining, purchase_limit=product.limit, purchase_limit_used=used,

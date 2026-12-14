@@ -702,9 +702,18 @@ FOREVER_CARDS = {
     63: ('Josh Gibson', 'The Negro Leagues', 99), 64: ('Garrett Crochet', 'Milestone', 99),
     65: ('George Brett', 'Milestone', 99),
 }
-FOREVER_BATS = dict(zip((1, *range(10, 67, 7)), ('Comic Powers', 'Crayon', 'Ivy', 'Dragon Fire', 'Kaboom!',
-                                                'Vintage Wood', 'Ice Cream', 'Bear Attack', 'Goose on the Loose',
-                                                'Victus Warhawk')))
+FOREVER_BATS = {
+    1: ('Comic Powers', 'BATSKIN_COMICPOWERS'),
+    10: ('Crayon', 'BATSKIN_CRAYON'),
+    17: ('Ivy', 'BATSKIN_IVY'),
+    24: ('Dragon Fire', 'BATSKIN_DRAGONFIRE'),
+    31: ('Kaboom!', 'BATSKIN_KABOOM'),
+    38: ('Vintage Wood', 'BATSKIN_VINTAGEWOOD'),
+    45: ('Ice Cream', 'BATSKIN_ICECREAM'),
+    52: ('Bear Attack', 'BATSKIN_BEARATTACK'),
+    59: ('Goose on the Loose', 'BATSKIN_GOOSE'),
+    66: ('Victus Warhawk', 'BATSKIN_VICTUSWARHAWK'),
+}
 FOREVER_RECORDED_CLUBS = {
     12: ('CHC', '2021 Cubs All-Star (name unread)'),
     23: ('PHI', '2021 Phillies 2nd Half (name unread)'),
@@ -714,7 +723,8 @@ FOREVER_RECORDED_CLUBS = {
 
 def forever_level(index):
     if index in FOREVER_BATS:
-        return (item(f'{FOREVER_BATS[index]} Bat', 2),)
+        name, texture = FOREVER_BATS[index]
+        return (item(f'{name} Bat', 2, texture),)
     if index not in FOREVER_CARDS:
         return (pack(WS_REWIND),) * (2 if index in (67, 70) else 1)
     club, old_name = FOREVER_RECORDED_CLUBS.get(index, ('', ''))

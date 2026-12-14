@@ -56,6 +56,16 @@ class MiniSeasonCatalogTest(unittest.TestCase):
         self.assertEqual(self.dd.record_cpu_report(report, game_uuid, ACCOUNT_ID, USER_NAME, day), 'accepted')
         return report
 
+    def test_picker_covers_by_theme(self):
+        expected = {
+            0: 'CLASSIC', 34050: 'CLASSIC', 34100: 'CLASSIC', 34150: 'CLASSIC',
+            34200: 'MOONSHOT', 34250: 'PIPELINE', 34300: 'TRADEDEADLINE', 34350: 'HOF',
+            34400: 'ASG', 34450: 'GAUNTLET', 34500: 'SUMMER', 34550: 'VINTAGE',
+            34600: 'MURAL', 34650: 'CITYSCAPES', 34700: 'NEWTHREADS', 34750: 'CLASSIC',
+        }
+        self.assertEqual({int(row.get('theme_id')): row.get('texture') for row in self.challenges()},
+                         {theme: 'MINISEASONS_' + cover for theme, cover in expected.items()})
+
     def test_picker_has_distinct_local_seasons_and_reward_goals(self):
         challenges = self.challenges()
         self.assertEqual(len(challenges), 16)

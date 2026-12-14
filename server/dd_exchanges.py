@@ -20,14 +20,16 @@ GROUPS = (
     (ITEMS, 'Items', 'EXCHANGE_ITEMS'),
 )
 BRONZE, SILVER, GOLD = (
-    programs.product(f'{label} Exchange Pack', f'Contains 1 {label} player.', band=band, series='Live')
+    programs.product(f'{label} Exchange Pack', f'Contains 1 {label} player.',
+                     texture=f'PACK_EXCHANGE_{label.upper()}', band=band, series='Live')
     for label, band in (('Bronze', (65, 74)), ('Silver', (75, 79)), ('Gold', (80, 84)))
 )
 VARIANT_NAMES = programs.SPOOKY_NAMES
 VARIANT_VOUCHERS = tuple(programs.item(f'Spooky {name} Variant Voucher') for name in VARIANT_NAMES)
 VARIANT_PACK = programs.product('Spooky Variant Voucher Pack', 'Contains 1 Spooky Variant Voucher.',
                                 draws=VARIANT_VOUCHERS)
-LIVE91 = programs.product('91+ Live Series Pack', 'Contains 1 player.', series='Live', band=(91, 94))
+LIVE91 = programs.product('91+ Live Series Pack', 'Contains 1 player.', texture='PACK_LIVE_DIAMOND_91',
+                          series='Live', band=(91, 94))
 DEGROM = programs.card('Jacob deGrom', 'Milestone', 99)
 COMMON = 721012
 STARTER_EXCHANGE = 721013

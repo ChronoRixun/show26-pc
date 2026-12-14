@@ -14,6 +14,7 @@ import uuid
 
 import prepare26 as prep
 from carry26 import absolute, empty_destination, pin_path, read_record, source_lock
+from prepare26 import create_junction as junction
 
 if str(prep.SERVER) not in sys.path:
     sys.path.append(str(prep.SERVER))
@@ -24,6 +25,9 @@ INVENTORY = prep.STAMP
 MIGRATION_SOURCE = '.legacy-migration.json'
 PREPARED_FORMAT = 1
 KEY = re.compile(r'[0-9a-f]{64}')
+GENERATION_PREFIXES = range(16, 64, 8)
+# Leave 13 UTF-16 units below Win32 MAX_PATH for the terminator and directory operations.
+GENERATION_PATH_BUDGET = 247
 TRANSACTION = re.compile(r'[0-9a-f]{32}')
 SIDE_CAR = re.compile(r'app(?:-h2h)?(?:\.[a-z0-9.]+)?\.(?:needed|registry)\.json')
 
@@ -55,6 +59,23 @@ def atomic_record(path, value):
 
 def exists(path):
     return os.path.lexists(path)
+
+
+def windows_path_length(path):
+    return len(str(prep.plain_path(path)).encode('utf-16-le', 'surrogatepass')) // 2
+
+
+def longest_generation_path(draft, destination):
+    longest = windows_path_length(destination)
+    directories = [draft]
+    while directories:
+        with os.scandir(directories.pop()) as entries:
+            for item in entries:
+                path = Path(item.path)
+                longest = max(longest, windows_path_length(destination / path.relative_to(draft)))
+                if item.is_dir(follow_symlinks=False) and not item.is_junction():
+                    directories.append(path)
+    return longest
 
 
 def is_reparse(path):
@@ -93,7 +114,8 @@ def file_matches(path, digest):
 
 
 def junction_matches(path, target):
-    return path.is_junction() and path.resolve() == Path(target) and Path(target).is_dir()
+    return (path.is_junction() and prep.plain_path(path.resolve()) == prep.plain_path(target)
+            and prep.extended_path(target).is_dir())
 
 
 def verify_files(folder, inventory):
@@ -131,12 +153,6 @@ def cleanup_inventory(transfer):
     }
 
 
-def junction(target, path):
-    from _winapi import CreateJunction
-
-    CreateJunction(str(target), str(path))
-
-
 def materialize(folder, name, generation, inventory):
     destination = entry(folder, name)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -158,7 +174,7 @@ def package_identity(version):
 def inventory_record(path, key):
     inventory = read_record(path)
     try:
-        if fingerprint(inventory['inputs']) != key:
+        if inventory.get('input_key', key) != key or fingerprint(inventory['inputs']) != key:
             raise ValueError(f'prepared inputs disagree with generation {key}')
         dump = Path(inventory['inputs']['dump'])
         if not all(Path(path).is_relative_to(dump) for path in inventory['junctions'].values()):
@@ -263,7 +279,7 @@ def link_or_copy(source, target):
         shutil.copyfile(source, target)
 
 
-def build_generation(draft, dump, inputs, files, assets, junctions, relinker, runtime_bin, openssl,
+def build_generation(draft, key, dump, inputs, files, assets, junctions, relinker, runtime_bin, openssl,
                      previous, *, link_previous=True):
     old, old_inventory = previous or (None, None)
     old_inputs = old_inventory['inputs'] if old_inventory else {}
@@ -277,7 +293,7 @@ def build_generation(draft, dump, inputs, files, assets, junctions, relinker, ru
         if link_previous and old is not None and old_inventory['files'].get(name) == digest and digest is not None:
             link_or_copy(old / name, path)
         else:
-            shutil.copyfile(source, path)
+            shutil.copyfile(prep.extended_path(source), path)
         tracked[name] = digest if digest is not None else prep.sha256(path)
 
     for name, source in assets.items():
@@ -287,7 +303,7 @@ def build_generation(draft, dump, inputs, files, assets, junctions, relinker, ru
 
     libc_free = inputs.get('libc_free', False)
     (draft / 'app0' / 'sce_module').mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='show26-relink-') as scratch:
+    with tempfile.TemporaryDirectory(prefix='s26-') as scratch:
         scratch = Path(scratch)
         if old_inventory and old_inputs.get('certificate_hosts') == inputs['certificate_hosts']:
             for name in (*('certs/' + name for name in prep.CERT_FILES), 'ssl/cert.pem'):
@@ -324,38 +340,44 @@ def build_generation(draft, dump, inputs, files, assets, junctions, relinker, ru
         (draft / name).mkdir(parents=True, exist_ok=True)
     for name, target in paths.items():
         junction(target, draft / name)
-    inventory = {'inputs': inputs, 'files': tracked, 'junctions': paths, 'directories': dirs}
+    inventory = {'input_key': key, 'inputs': inputs, 'files': tracked, 'junctions': paths, 'directories': dirs}
     atomic_record(draft / INVENTORY, inventory)
     return inventory
 
 
 class Install:
     def __init__(self, run, cache, dump=None):
-        self.run = absolute(run)
-        self.cache = absolute(cache)
-        self.dump = dump
-        self.root = self.run.parent
-        if self.run.name.casefold() != 'run':
+        run = absolute(prep.plain_path(run))
+        cache = absolute(prep.plain_path(cache))
+        dump = prep.plain_path(dump) if dump is not None else None
+        root = run.parent
+        prepared = root / 'prepared'
+        if run.name.casefold() != 'run':
             raise ValueError('a persistent run must be named run inside the install root')
-        self.prepared = self.root / 'prepared'
-        self.pending = self.prepared / '.switch'
-        self.selection_path = self.root / SELECTION
-        for other in (self.run, self.prepared, prep.ROOT, dump):
-            if other is not None and (self.cache.is_relative_to(other) or other.is_relative_to(self.cache)):
+        for other in (run, prepared, prep.ROOT, dump):
+            if other is not None and (cache.is_relative_to(other) or other.is_relative_to(cache)):
                 # A development checkout can host a scratch install under its out/ directory.
-                if other == prep.ROOT and not prep.PACKAGED and self.cache != other and self.cache.is_relative_to(other):
+                if other == prep.ROOT and not prep.PACKAGED and cache != other and cache.is_relative_to(other):
                     continue
                 raise ValueError('import cache must be separate from the run, prepared files, package and dump')
-        if dump is not None and (self.root.is_relative_to(dump) or dump.is_relative_to(self.root)):
+        if dump is not None and (root.is_relative_to(dump) or dump.is_relative_to(root)):
             raise ValueError('persistent install must be separate from the dump')
-        if prep.PACKAGED and (self.root.is_relative_to(prep.ROOT) or prep.ROOT.is_relative_to(self.root)):
+        if prep.PACKAGED and (root.is_relative_to(prep.ROOT) or prep.ROOT.is_relative_to(root)):
             raise ValueError('persistent install must be separate from the extracted package')
+        self.root = root
+        self.run = prep.extended_path(run)
+        self.prepared = prep.extended_path(prepared)
+        self.pending = self.prepared / '.switch'
+        self.selection_path = prep.extended_path(root / SELECTION)
+        self.cache = cache
+        self.dump = dump
 
     @contextmanager
     def locked(self, *, create=False):
         with ExitStack() as pins:
-            pin_path(pins, self.root, create=create)
-            lock = self.root / LOCK
+            root = prep.extended_path(self.root)
+            pin_path(pins, root, create=create)
+            lock = root / LOCK
             if create:
                 try:
                     lock.touch(exist_ok=False)
@@ -363,8 +385,8 @@ class Install:
                     pass
             if not lock.is_file():
                 raise ValueError('persistent install has no install lock')
-            with source_lock(self.root, check=True, lock_name=LOCK):
-                for folder in (self.prepared, self.cache):
+            with source_lock(root, check=True, lock_name=LOCK):
+                for folder in (self.prepared, prep.extended_path(self.cache)):
                     pin_path(pins, folder, allow_absent=True)
                 with ExitStack() as run_pin:
                     pin_path(run_pin, self.run, allow_absent=True)
@@ -389,17 +411,48 @@ class Install:
 
     def current(self, selection, *, verify=False):
         key = selection['input_key']
-        folder = self.prepared / key
         digest = selection['inventory_sha256']
-        if folder.is_dir() and not is_reparse(folder) and file_matches(folder / INVENTORY, digest):
-            inventory = inventory_at(folder, key) if verify else inventory_record(folder / INVENTORY, key)
-            return folder, inventory
+        for name in (key, *(key[:length] for length in GENERATION_PREFIXES)):
+            folder = self.prepared / name
+            if folder.is_dir() and not is_reparse(folder) and file_matches(folder / INVENTORY, digest):
+                inventory = inventory_at(folder, key) if verify else inventory_record(folder / INVENTORY, key)
+                return folder, inventory
         if not verify and file_matches(self.run / INVENTORY, digest):
             return self.run, inventory_record(self.run / INVENTORY, key)
         raise ValueError('selected prepared inventory differs from the selection')
 
+    def existing_generation(self, key):
+        legacy = self.prepared / key
+        if exists(legacy):
+            return legacy
+        # Keep looking for an existing generation even if a shorter slot is now free.
+        for length in GENERATION_PREFIXES:
+            folder = self.prepared / key[:length]
+            if folder.is_dir() and not is_reparse(folder):
+                try:
+                    inventory_record(folder / INVENTORY, key)
+                except (FileNotFoundError, ValueError):
+                    continue
+                return folder
+        return None
+
+    def generation_destination(self, key, draft, inventory):
+        full = self.prepared / key
+        names = (*inventory['files'], *inventory['junctions'], *inventory['directories'], INVENTORY)
+        longest_run = max(windows_path_length(self.run / name) for name in names)
+        if max(longest_generation_path(draft, full), longest_run) <= GENERATION_PATH_BUDGET:
+            return full
+        # Each longer prefix adds length. If the shortest free slot still
+        # exceeds the budget, the extended paths also support that case.
+        for length in GENERATION_PREFIXES:
+            folder = self.prepared / key[:length]
+            if not exists(folder):
+                return folder
+        return full
+
     def check_legacy_cache(self, transfer, *, record=False):
-        marker = self.cache / MIGRATION_SOURCE
+        cache = prep.extended_path(self.cache)
+        marker = cache / MIGRATION_SOURCE
         source = {
             'schema': 1, 'run': str(transfer.source), 'package': str(transfer.source_package),
             'version': transfer.from_version,
@@ -407,7 +460,7 @@ class Install:
         try:
             existing = read_record(marker)
         except FileNotFoundError:
-            if self.cache.is_dir() and any(self.cache.iterdir()):
+            if cache.is_dir() and any(cache.iterdir()):
                 raise ValueError('migration requires an empty import cache or a retry from the same legacy run')
             if record:
                 atomic_record(marker, source)
@@ -426,8 +479,9 @@ class Install:
             raise ValueError('invalid switch recovery transaction')
         selection = self.selection(optional=True)
         if selection is None or transaction != selection['transaction']:
+            root = prep.extended_path(self.root)
             for name, had, put in reversed(record['actions']):
-                target = entry(self.root, name)
+                target = entry(root, name)
                 backup = entry(self.pending / 'old', name)
                 if not target.is_relative_to(self.run):
                     raise ValueError('invalid switch recovery path')
@@ -437,7 +491,7 @@ class Install:
                 elif not had and put and not exists(entry(self.pending / 'new', name)):
                     remove_entry(target)
             for name in reversed(record['directories']):
-                path = entry(self.root, name)
+                path = entry(root, name)
                 if not path.is_relative_to(self.run):
                     raise ValueError('invalid switch recovery directory')
                 if path.is_dir() and not is_reparse(path):
@@ -455,10 +509,11 @@ class Install:
         })
         scratch.rename(self.pending)
         try:
+            root = prep.extended_path(self.root)
             for name in directories:
-                entry(self.root, name).mkdir()
+                entry(root, name).mkdir()
             for name, had, put in actions:
-                destination = entry(self.root, name)
+                destination = entry(root, name)
                 if had:
                     backup = entry(self.pending / 'old', name)
                     backup.parent.mkdir(parents=True, exist_ok=True)
@@ -490,7 +545,7 @@ class Install:
             empty_destination(self.run)
         elif transfer is not None:
             raise ValueError('this persistent install already has a selected run')
-        elif not self.cache.is_dir():
+        elif not prep.extended_path(self.cache).is_dir():
             raise ValueError('the selected import cache is missing')
         if fetch is not None and active is None:
             raise ValueError('prepare the persistent install before fetching cards')
@@ -525,23 +580,25 @@ class Install:
         if (verify or cards_only) and (key != active['input_key'] or package != active['package']):
             raise ValueError('selected run does not match the supplied package or preparation inputs')
 
+        cache = prep.extended_path(self.cache)
         if active is None:
-            self.cache.mkdir(parents=True, exist_ok=True)
+            cache.mkdir(parents=True, exist_ok=True)
         if transfer is not None:
             from carry_cards26 import ITEMS_FILE, import_legacy_cache, verified_catalogue_path
 
             self.check_legacy_cache(transfer, record=True)
-            transfer.card_cache = import_legacy_cache(transfer.source_package, self.cache)
-            cards = self.cache / 'cards'
+            transfer.card_cache = import_legacy_cache(transfer.source_package, cache)
+            cards = cache / 'cards'
             with ExitStack() as handles:
                 transfer.imported_path = verified_catalogue_path(cards, handles) or cards / ITEMS_FILE
         if fetch is not None:
-            card_count = prep.fetch_cards(self.dump, self.run, fetch, import_cache=self.cache)
+            card_count = prep.fetch_cards(self.dump, self.run, fetch, import_cache=cache)
         art_key = self.prepare_art(active, transfer, verify)
-        generation = self.prepared / key
+        generation = (old[0] if old and key == active['input_key'] and old[0] != self.run
+                      else self.existing_generation(key))
         if verify:
             inventory = old[1]
-        elif exists(generation):
+        elif generation is not None:
             inventory = inventory_at(generation, key)
             if old and key == active['input_key'] and inventory != old[1]:
                 raise ValueError('prepared generation inventory differs from the active selection')
@@ -556,14 +613,17 @@ class Install:
                     reusable = (source, old[1])
                     break
             self.prepared.mkdir(exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix='.build-', dir=self.prepared) as scratch:
-                draft = Path(scratch) / key
+            with tempfile.TemporaryDirectory(prefix='.b-', dir=self.prepared) as scratch:
+                draft = Path(scratch) / 'g'
                 draft.mkdir()
-                inventory = build_generation(draft, self.dump, inputs, files, assets, inputs['asset_junctions'],
+                inventory = build_generation(draft, key, self.dump, inputs, files, assets, inputs['asset_junctions'],
                                              relinker, runtime_bin, openssl, reusable,
                                              link_previous=reusable is not None and reusable[0] != self.run)
                 verify_files(draft, inventory)
+                generation = self.generation_destination(key, draft, inventory)
                 draft.rename(generation)
+                if generation.name != key:
+                    print(f'Prepare: using short generation name {generation.name} (path budget)', flush=True)
         desired = {
             'schema': 1, 'input_key': key, 'inventory_sha256': prep.sha256(generation / INVENTORY),
             'art_key': art_key, 'package': package, 'import_cache': str(self.cache),
@@ -572,7 +632,7 @@ class Install:
             verify_files(self.run, inventory)
             if not file_matches(self.run / INVENTORY, desired['inventory_sha256']):
                 raise ValueError('run preparation stamp differs from the selected inventory')
-            print(f'Verified persistent Show 26 run: {self.run}')
+            print(f'Verified persistent Show 26 run: {prep.plain_path(self.run)}')
         else:
             self.publish(generation, inventory, old[1] if old else None, active, desired, transfer)
             if fetch is not None:
@@ -585,7 +645,7 @@ class Install:
         legacy = transfer.source / 'card-art' if transfer is not None else None
         legacy_raw = transfer.source_package / CONTENT / 'card-art' if transfer is not None else None
         key, counts = prepare_textures(
-            self.cache, selected, legacy, legacy_raw=legacy_raw,
+            prep.extended_path(self.cache), selected, legacy, legacy_raw=legacy_raw,
             app_identity=[prep.TITLE, prep.VERSION, prep.EBOOT_SHA256], verify=verify,
         )
         if transfer is not None and transfer.card_cache is not None:
@@ -621,12 +681,12 @@ class Install:
             if not changed and not removed and not directories:
                 if any(active.get(name) != value for name, value in desired.items()):
                     atomic_record(self.selection_path, {**desired, 'transaction': uuid.uuid4().hex})
-                    print(f'Selected persistent Show 26 package: {self.run}')
+                    print(f'Selected persistent Show 26 package: {prep.plain_path(self.run)}')
                 else:
-                    print(f'Already prepared and verified: {self.run}')
+                    print(f'Already prepared and verified: {prep.plain_path(self.run)}')
                 return
-        with tempfile.TemporaryDirectory(prefix='.staging-', dir=self.prepared) as temp:
-            scratch = Path(temp) / 'switch'
+        with tempfile.TemporaryDirectory(prefix='.s-', dir=self.prepared) as temp:
+            scratch = Path(temp) / 's'
             new = scratch / 'new'
             new.mkdir(parents=True)
             if active:
@@ -648,4 +708,4 @@ class Install:
                     transfer.check_unchanged()
                 actions, directories = [('run', empty_destination(self.run), True)], []
             self.switch(scratch, actions, directories, desired)
-        print(f'Selected persistent Show 26 run: {self.run}')
+        print(f'Selected persistent Show 26 run: {prep.plain_path(self.run)}')

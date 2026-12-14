@@ -27,6 +27,33 @@ class CollectionAndExchangeTest(unittest.TestCase):
     def restart(self):
         self.dd = DiamondDynasty(self.path, self.catalogue)
 
+    def test_inventory_pack_faces(self):
+        for product in (economy.SILVER, economy.GOLD, exchange.BRONZE, exchange.SILVER, exchange.GOLD,
+                        exchange.LIVE91):
+            economy.give_packs(self.dd.state, product)
+        packs = self.call('inventory.view_packs').findall('items/item')
+        self.assertEqual({row.get('name'): row.get('texture_name') for row in packs}, {
+            'The Show Pack': 'PACK_THESHOW',
+            'DD Starter Pack': 'PACK_DD_INTROGOLDPITCHER',
+            'Silver Topper': 'PACK_TOPPERS_SILVER',
+            'Gold Topper': 'PACK_TOPPERS_GOLD',
+            'Bronze Exchange Pack': 'PACK_EXCHANGE_BRONZE',
+            'Silver Exchange Pack': 'PACK_EXCHANGE_SILVER',
+            'Gold Exchange Pack': 'PACK_EXCHANGE_GOLD',
+            '91+ Live Series Pack': 'PACK_LIVE_DIAMOND_91',
+        })
+
+    def test_exchange_reward_faces(self):
+        group = self.call('mission.view_group', mission_group_id=exchange.PLAYERS)
+        for mission, tier in ((721010, 'GOLD'), (721011, 'SILVER'), (721012, 'BRONZE')):
+            face = group.find(f"missions/mission[@id='{mission}']/reward/item")
+            self.assertEqual(face.get('texture_name'), 'PACK_EXCHANGE_' + tier)
+
+    def test_winning_vouchers_pack_face(self):
+        view = self.call('collection.view', collection_id=27402)
+        face = view.find("collection/rewards/reward[@qty_required='2']/item")
+        self.assertEqual(face.get('texture_name'), 'PACK_LIVE_DIAMOND_91')
+
     def test_all_saved_collection_and_subcollection_ids_are_unique(self):
         from dd import STARTER_COLLECTION_ID, STARTER_GROUP_ID
         from dd_exchanges import BASE_COLLECTIONS, COLLECTION_GROUPS, COLLECTIONS, PROGRAM_COLLECTIONS

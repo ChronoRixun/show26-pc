@@ -2,6 +2,7 @@ from contextlib import redirect_stderr
 import hashlib
 import io
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -225,6 +226,8 @@ class RelinkInputsTest(unittest.TestCase):
         self.stage = self.root / 'stage'
         for folder in (self.dump, self.scratch, self.stage):
             folder.mkdir(parents=True)
+        (self.stage / 'certs').mkdir()
+        (self.stage / 'certs/ca.pem').write_bytes(b'fixture CA')
         self.eboot = b'unwrapped eboot fixture'
         self.relinker = self.root / 'relinker.exe'
 
@@ -240,14 +243,20 @@ class RelinkInputsTest(unittest.TestCase):
 
     def exercise(self, *, eboot=None, refuse_pe=False, h2h=False, libc_free=True):
         def run(args, *, cwd, stdout, **_kwargs):
-            if args[2:3] == (prepare26.RUNTIME / 'tools/unwrap_self.py',):
+            if args[2:3] == (prepare26.extended_path(prepare26.RUNTIME / 'tools/unwrap_self.py'),):
                 decoded = (self.eboot if eboot is None else eboot) if args[-1] == 'input.elf' else b'changed libc'
                 (cwd / args[-1]).write_bytes(decoded)
-            elif refuse_pe and args[2:3] == (prepare26.SERVER / 'prepare_guest.py',):
-                stdout.write(b'ValueError: simulated executable fingerprint\n')
-                return subprocess.CompletedProcess(args, 1)
+            elif args[2:3] == (prepare26.extended_path(prepare26.SERVER / 'prepare_guest.py'),):
+                if refuse_pe:
+                    stdout.write(b'ValueError: simulated executable fingerprint\n')
+                    return subprocess.CompletedProcess(args, 1)
+                self.assertEqual((cwd / args[-1]).read_bytes(), b'fixture CA')
+                shutil.copyfile(cwd / args[-3], cwd / args[-2])
             elif args[0] == self.relinker:
-                args[-1].touch()
+                self.assertFalse(args[-1].is_absolute())
+                self.assertEqual(cwd, self.scratch)
+                (cwd / args[-1]).write_bytes(b'fixture image')
+                (cwd / args[-1]).with_suffix('.registry.json').write_text('{}', encoding='ascii')
             return subprocess.CompletedProcess(args, 0)
 
         with (patch.object(prepare26, 'UNWRAPPED_EBOOT_SHA256', digest(self.eboot)),
@@ -260,18 +269,38 @@ class RelinkInputsTest(unittest.TestCase):
     def test_relinks_without_reading_dump_libc(self):
         self.exercise(h2h=True)
         commands = [call.args[0] for call in self.runner.call_args_list]
-        unwraps = [args[-1] for args in commands if args[2:3] == (prepare26.RUNTIME / 'tools/unwrap_self.py',)]
+        unwraps = [args[-1] for args in commands
+                   if args[2:3] == (prepare26.extended_path(prepare26.RUNTIME / 'tools/unwrap_self.py'),)]
         self.assertEqual(unwraps, ['input.elf'])
         relinks = [args for args in commands if args[0] == self.relinker]
         self.assertEqual([args[-1].name for args in relinks],
                          ['app.exe', 'online-plain.exe', 'app-h2h.exe', 'menu-plain.exe'])
         self.assertNotIn('--patches', relinks[0])
         self.assertTrue(all('--patches' in args for args in relinks[1:]))
+        self.assertTrue(all(len(Path(args[args.index('--patches') + 1]).parts) == 1 for args in relinks[1:]))
         self.assertTrue(all('--skip-sce-module' in args for args in relinks))
-        installs = [args for args in commands if args[2:3] == (prepare26.SERVER / 'prepare_guest.py',)]
+        installs = [args for args in commands
+                    if args[2:3] == (prepare26.extended_path(prepare26.SERVER / 'prepare_guest.py'),)]
         self.assertIn('--online-cache-budget', installs[0])
         self.assertNotIn('--online-cache-budget', installs[1])
         self.assertFalse((self.stage / 'online-plain.exe').exists())
+        self.assertFalse((self.stage / 'online-plain.registry.json').exists())
+        self.assertTrue((self.stage / 'app.registry.json').is_file())
+        for name in (*prepare26.BASE_IMAGES, *prepare26.H2H_IMAGES):
+            self.assertEqual((self.stage / name).read_bytes(), b'fixture image')
+
+    @unittest.skipUnless(shutil.which('openssl'), 'OpenSSL is required for this check')
+    def test_openssl_certificates_are_copied_to_an_extended_destination(self):
+        # Pad from the stage path so the destination passes 260 however short TEMP is.
+        parent = self.stage / ('d' * max(180, 262 - len(str(self.stage / 'certs'))))
+        output = parent / 'certs'
+        self.assertGreater(len(str(output)), 260)
+        prepare26.extended_path(parent).mkdir()
+        self.addCleanup(shutil.rmtree, prepare26.extended_path(parent))
+        with patch.object(prepare26, 'PACKAGED', False):
+            prepare26.create_certificates(output, self.scratch, shutil.which('openssl'))
+        self.assertEqual({path.name for path in prepare26.extended_path(output).iterdir()},
+                         set(prepare26.CERT_FILES))
 
     def test_unexpected_unwrapped_eboot_is_refused_before_relink(self):
         changed = self.eboot + b'!'
