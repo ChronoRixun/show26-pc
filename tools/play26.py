@@ -1113,6 +1113,7 @@ def control(root, action, side=None, button=None, hold_ms=300):
 CAPABILITIES = {
     'schema': 1, 'render_sizes': ['full', '1080p', '900p', '720p'], 'experimental_render_sizes': ['900p', '720p'],
     'shadow_scale': ['auto', 'on', 'off'], 'gpu_info': 1,
+    'capabilities': ['mod-overlay-v1'],
 }
 
 

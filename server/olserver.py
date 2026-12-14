@@ -15,10 +15,12 @@ import json
 import os
 import re
 import ssl
+import stat
 import struct
 import time
 import zipfile
 from pathlib import Path
+from typing import NamedTuple
 from xml.etree import ElementTree as ET
 
 from challenge import ChallengeBoard
@@ -28,6 +30,13 @@ from dd import DDRequestError, DiamondDynasty, LOCAL_ACCOUNT_ID, load_card_recor
 from dd_showdown_local import cover_textures
 from local_ports import BIND, HTTPS_PORT, PORT, bind_conflict_message, is_port_conflict
 from player_name import LOCAL_NAME_ENV, validated_player_name
+
+if os.name == 'nt':
+    from ctypes import WinDLL, WinError, c_uint32, c_wchar_p, get_last_error
+
+    _overlay_attributes = WinDLL('kernel32', use_last_error=True).GetFileAttributesW
+    _overlay_attributes.argtypes = [c_wchar_p]
+    _overlay_attributes.restype = c_uint32
 
 TITLE = 'PPSA30630'
 ROOT = Path(__file__).resolve().parent
@@ -383,9 +392,206 @@ async def read_frame(reader, plain):
         plain.extend(data)
 
 
-def build_roster(kind, source=ROSTER_SOURCE):
+# Same BBMODS1 limits and source checks as the Show 24 roster server.
+ROSTER_MAX_BYTES = 32 * 1024 * 1024
+ROSTER_PATHS = {f'FRONTEND/STATS/{name}'.encode().lower() for _, names in ROSTERS.values() for name in names}
+
+
+class RosterRule(NamedTuple):
+    guest: bytes
+    root: Path
+    source: bytes
+    directory: bool
+
+
+def overlay_components(path):
+    """Validate BBMODS1 components before passing any of them to the host filesystem."""
+    components = path.split(b'/')
+    for part in components:
+        if (not part or len(part) > 255 or part.endswith((b'.', b' ')) or
+                any(c < 32 or c == 127 or c in b'\\:<>"|?*' for c in part)):
+            raise ValueError('invalid relative path')
+        stem = part.split(b'.', 1)[0].rstrip(b' ').upper()
+        if (stem in (b'CON', b'AUX', b'PRN', b'NUL', b'CONIN$', b'CONOUT$') or
+                stem[:3] in (b'COM', b'LPT') and
+                stem[3:] in (b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9',
+                             b'\xc2\xb9', b'\xc2\xb2', b'\xc2\xb3')):
+            raise ValueError('reserved device name')
+    return [part.decode('utf-8') for part in components]
+
+
+def overlay_directory(path):
+    if os.name == 'nt':
+        # Inspect the reparse entry itself, including tags that lstat may follow.
+        attributes = _overlay_attributes(str(path))
+        if attributes == 0xffffffff:
+            raise WinError(get_last_error())
+        if attributes & (stat.FILE_ATTRIBUTE_REPARSE_POINT | stat.FILE_ATTRIBUTE_DEVICE):
+            raise ValueError('reparse point or device')
+        return bool(attributes & stat.FILE_ATTRIBUTE_DIRECTORY)
+    info = path.lstat()
+    if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+        raise ValueError('link or special file')
+    return stat.S_ISDIR(info.st_mode)
+
+
+def overlay_source(root, relative):
+    if len(os.fsencode(root)) + 1 + len(relative) >= 1024:
+        raise ValueError('host path too long')
+    parts = overlay_components(relative)
+    path = root
+    directory = overlay_directory(path)
+    for part in parts:
+        if not directory:
+            raise NotADirectoryError(str(path))
+        child = path / part
+        try:
+            directory = overlay_directory(child)
+        except FileNotFoundError:
+            if os.name == 'nt':
+                raise
+            # The engine checks exact names first and folds ASCII case only on a miss.
+            match = next((name for name in os.listdir(path)
+                          if os.fsencode(name).lower() == part.encode('utf-8').lower()), None)
+            if match is None:
+                raise
+            child = path / match
+            directory = overlay_directory(child)
+        path = child
+    return path, directory
+
+
+def load_roster_overlay(manifest, app0, log):
+    """Validate the entire BBMODS1 snapshot, including non-roster entries."""
+    if not manifest:
+        return []
+    manifest = Path(manifest)
+    rules = []
+    line_number = 1
+    try:
+        if not overlay_directory(manifest.parent) or overlay_directory(manifest):
+            raise ValueError('manifest is a directory')
+        with manifest.open('rb') as file:
+            if file.readline(965).removesuffix(b'\n').removesuffix(b'\r') != b'BBMODS1':
+                raise ValueError('invalid header')
+            while line := file.readline(965):
+                line_number += 1
+                line = line.removesuffix(b'\n')
+                if len(line) > 964 or len(rules) == 4096:
+                    raise ValueError('overlay limit exceeded')
+                kind, guest, source = line.removesuffix(b'\r').split(b'\t')
+                if kind not in (b'F', b'R') or len(guest) > 480 or len(source) > 480:
+                    raise ValueError('invalid overlay entry')
+                overlay_components(guest)
+                if kind == b'F' and (b'/' not in source or source.startswith(b'.')):
+                    raise ValueError('pack source must start with its installed pack folder')
+                root = manifest.parent if kind == b'F' else Path(app0)
+                _, directory = overlay_source(root, source)
+                if kind == b'F' and directory:
+                    raise ValueError('pack source is a directory')
+                rules.append(RosterRule(guest.lower(), root, source, directory))
+    except (OSError, ValueError) as error:
+        log(f'[mods] rejected: line {line_number} ({error})')
+        return []
+    return rules
+
+
+def read_replacement(requested, rules, log):
+    """Read only the newest matching source. Redirects never follow other rules."""
+    guest = requested.lower()
+    for rule in reversed(rules):
+        if rule.guest.startswith(guest + b'/'):
+            break  # A newer child makes the requested file a virtual directory.
+        if guest != rule.guest and not guest.startswith(rule.guest + b'/'):
+            continue
+        suffix = requested[len(rule.guest):]
+        if suffix and not rule.directory:
+            break
+        try:
+            path, directory = overlay_source(rule.root, rule.source + suffix)
+            if directory or (not suffix and rule.directory):
+                break
+            if guest not in ROSTER_PATHS:
+                return path.read_bytes()
+            # Bound replacement reads even if a file grows after validation.
+            with path.open('rb') as stream:
+                if os.fstat(stream.fileno()).st_size > ROSTER_MAX_BYTES:
+                    raise ValueError('roster table too large')
+                data = stream.read(ROSTER_MAX_BYTES + 1)
+            if len(data) > ROSTER_MAX_BYTES or not data.startswith(b'LE90'):
+                raise ValueError('invalid LE90 roster table')
+            return data
+        except (OSError, ValueError) as error:
+            if not (suffix and isinstance(error, FileNotFoundError)):
+                log(f'[mods] using stock {requested.decode()}: {error}')
+            break
+    return None
+
+
+def read_effective_file(app0, relative, rules, log=print):
+    """Return the effective bytes and their SHA-256 for an app0-relative file."""
+    requested = relative.encode('utf-8')
+    overlay_components(requested)
+    data = read_replacement(requested, rules, log)
+    if data is None:
+        stock, _ = overlay_source(Path(app0), requested)
+        data = stock.read_bytes()
+    return data, hashlib.sha256(data).hexdigest()
+
+
+def read_effective_roster(source, names, rules, log):
+    """Snapshot the three sections and keep legacy IDs for byte-identical tables."""
+    sections = []
+    modified = False
+    for name in names:
+        stock = (source / name).read_bytes()
+        replacement = read_replacement(f'FRONTEND/STATS/{name}'.encode(), rules, log)
+        if replacement is not None and replacement != stock:
+            sections.append(replacement)
+            modified = True
+        else:
+            sections.append(stock)
+    return sections, modified
+
+
+def roster_rules(source, log):
+    manifest = os.environ.get('BB_MODS_MANIFEST')
+    if not manifest:
+        return []
+    app0 = source.parents[1]
+    # Setup junctions the STATS folder and most top-level assets. Validate R
+    # paths from the recorded original app0, without allowing links inside it.
+    if os.name == 'nt' and source.is_junction():
+        try:
+            setup = json.loads((app0.parent / 'preview26.json').read_text(encoding='utf-8'))
+            app0 = Path(setup['inputs']['dump'])
+            if source.resolve(strict=True) != app0 / 'FRONTEND/STATS':
+                raise ValueError('unexpected roster junction')
+        except (KeyError, TypeError, OSError, ValueError) as error:
+            log(f'[mods] rejected: invalid prepared roster source ({error})')
+            return []
+    return load_roster_overlay(manifest, app0, log)
+
+
+def prepare_rosters(source, log):
+    rules = roster_rules(source, log)
+    metadata = {}
+    downloads = {}
+    for kind, (_, names) in ROSTERS.items():
+        sections, modified = None, False
+        if rules:
+            sections, modified = read_effective_roster(source, names, rules, log)
+        archive = build_roster(kind, source, sections=sections)
+        log(f'prepared {kind} in memory ({len(archive)} ZIP bytes)')
+        metadata[kind] = roster_reply(kind, archive, modified=modified)
+        downloads[roster_route(kind)] = archive
+    return metadata, downloads
+
+
+def build_roster(kind, source=ROSTER_SOURCE, *, sections=None):
     member_name, file_names = ROSTERS[kind]
-    sections = [(source / name).read_bytes() for name in file_names]
+    if sections is None:
+        sections = [(source / name).read_bytes() for name in file_names]
     if any(not section.startswith(b'LE90') for section in sections):
         raise ValueError('expected three LE90 roster tables')
     packed = struct.pack('<III', *(len(section) for section in sections)) + b''.join(sections)
@@ -409,9 +615,12 @@ def roster_route(kind):
     return f'/content/{kind}.zip'
 
 
-def roster_reply(kind, data, https_port=HTTPS_PORT):
+def roster_reply(kind, data, https_port=HTTPS_PORT, *, modified=False):
     md5 = hashlib.md5(data, usedforsecurity=False).hexdigest()
     content_id = list(ROSTERS).index(kind) + 1
+    if modified:
+        # Keep stock IDs 1 and 2, and reserve the low bits for the roster kind.
+        content_id |= ((int(hashlib.sha256(data).hexdigest()[:8], 16) % 0x1fffffff) + 1) << 2
     return envelope(
         f'<response><content_update uuid="50626000-0000-4000-8000-{content_id:012d}" '
         'created_at="2026-03-17T00:00:00Z" '
@@ -649,13 +858,8 @@ async def run(dd_save=DD_SAVE, *, roster_source=ROSTER_SOURCE, certs=CERTS, cpu_
     def log(message):
         print(f'{datetime.datetime.now().isoformat(timespec="milliseconds")} {message}', flush=True)
 
-    metadata = {}
-    downloads = {}
-    for kind in ROSTERS:
-        archive = build_roster(kind, roster_source)
-        log(f'prepared {kind} in memory ({len(archive)} ZIP bytes)')
-        metadata[kind] = roster_reply(kind, archive)
-        downloads[roster_route(kind)] = archive
+    metadata, downloads = prepare_rosters(roster_source, log)
+    # DD players, catalogue, clubs, identities and art always use stock.
     players = load_players(roster_source)
     if import_cache is None:
         records = load_card_records()

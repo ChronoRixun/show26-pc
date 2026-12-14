@@ -762,6 +762,33 @@ class PlayLifetimeTest(unittest.TestCase):
 
 
 class CapabilitiesTest(unittest.TestCase):
+    def test_manifest_reaches_both_child_environments_unchanged(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        key = 'BB_MODS_MANIFEST'
+
+        def spawn(command, cwd, env, log):
+            if log.name == 'server.log':
+                log.write_bytes(b'listening on')
+                return Mock(pid=10, **{'poll.return_value': None})
+            return Mock(pid=11, **{'poll.return_value': 0})
+
+        for value in (None, '', str(root / 'Mods é' / '.current')):
+            inherited = {} if value is None else {key: value}
+            with (
+                self.subTest(value=value),
+                patch.dict(os.environ, inherited, clear=True),
+                patch.object(play26, 'clear_server_ports'),
+                patch.object(play26, 'process_handle', return_value=nullcontext()),
+                patch.object(play26, 'process_created', return_value=1),
+                patch.object(play26, 'spawn', side_effect=spawn) as children,
+            ):
+                play26.launch_session(root, ('a',), 'online', 'unused.exe', True, False, None, None)
+                server, game = children.call_args_list
+                self.assertIn(play26.SERVER / 'olserver.py', server.args[0])
+                self.assertEqual(game.args[0], [root / 'unused.exe'])
+                for child in (server, game):
+                    self.assertEqual(child.args[2].get(key), value)
+
     def test_capabilities_print_render_sizes(self):
         result = subprocess.run([sys.executable, '-B', str(Path(play26.__file__)), '--capabilities'],
                                 capture_output=True, text=True, check=True)
@@ -771,6 +798,7 @@ class CapabilitiesTest(unittest.TestCase):
         self.assertEqual(data['experimental_render_sizes'], ['900p', '720p'])
         self.assertEqual(data['shadow_scale'], ['auto', 'on', 'off'])
         self.assertEqual(data['gpu_info'], 1)
+        self.assertEqual(data['capabilities'], ['mod-overlay-v1'])
 
 
 REAL_DETECTED_GPU = play26.detected_gpu
