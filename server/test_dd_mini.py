@@ -9,6 +9,108 @@ from pathlib import Path
 from dd import DiamondDynasty, TEAM_ID, load_clubs, load_players, starter_catalogue
 from olserver import ACCOUNT_ID, ROSTER_SOURCE, USER_NAME
 
+# The card pictured on each season's cover (name, series, OVR), and the last season-specific goal that pays it.
+COVER_PRIZES = {
+    34450: (('Joe Mauer', 'Awards', 96), 34456),
+    34500: (('Jeromy Burnitz', 'Summer', 95), 34505),
+    34550: (('Mitch Garver', 'Vintage', 93), 34555),
+    34600: (('George Springer', 'Mural', 92), 34605),
+    34650: (('Edgar Martinez', 'Cityscapes', 91), 34655),
+    34700: (('Brandon Nimmo', 'New Threads', 89), 34706),
+}
+# Player Cards in the picker's reward summary: stock beta.4, then with the cover card.
+COVER_CARD_TOTALS = {34450: (1, 2), 34500: (0, 1), 34550: (2, 3), 34600: (1, 2), 34650: (2, 3), 34700: (3, 4)}
+PRIOR_REWARDS = {
+    34450: {
+        ('item', 118526): 1,
+        ('pack', 510010): 2,
+        ('pack', 510016): 1,
+        ('pack', 510017): 1,
+        ('pack', 510021): 2,
+        ('pack', 510024): 1,
+        ('pack', 510025): 1,
+        ('pack', 510028): 1,
+        ('stubs', 300): 1,
+        ('stubs', 750): 1,
+        ('stubs', 1250): 1,
+        ('xp', 5000): 1,
+        ('xp', 6500): 1,
+        ('xp', 12000): 1,
+    },
+    34500: {
+        ('pack', 510010): 2,
+        ('pack', 510016): 1,
+        ('pack', 510017): 1,
+        ('pack', 510021): 2,
+        ('pack', 510022): 1,
+        ('pack', 510024): 1,
+        ('stubs', 300): 1,
+        ('stubs', 600): 1,
+        ('stubs', 750): 1,
+        ('stubs', 1250): 1,
+        ('xp', 6500): 1,
+        ('xp', 12000): 1,
+    },
+    34550: {
+        ('item', 114259): 1,
+        ('item', 114687): 1,
+        ('pack', 510010): 2,
+        ('pack', 510016): 1,
+        ('pack', 510017): 1,
+        ('pack', 510021): 1,
+        ('pack', 510023): 1,
+        ('pack', 510024): 1,
+        ('stubs', 300): 1,
+        ('stubs', 750): 1,
+        ('stubs', 1250): 1,
+        ('xp', 6500): 1,
+        ('xp', 12000): 1,
+    },
+    34600: {
+        ('item', 121478): 1,
+        ('pack', 510010): 2,
+        ('pack', 510016): 1,
+        ('pack', 510017): 1,
+        ('pack', 510021): 2,
+        ('pack', 510024): 2,
+        ('stubs', 300): 1,
+        ('stubs', 750): 1,
+        ('stubs', 1250): 1,
+        ('xp', 6500): 1,
+        ('xp', 12000): 1,
+    },
+    34650: {
+        ('item', 115356): 1,
+        ('item', 116577): 1,
+        ('pack', 510010): 2,
+        ('pack', 510016): 1,
+        ('pack', 510017): 1,
+        ('pack', 510021): 2,
+        ('pack', 510024): 1,
+        ('stubs', 300): 1,
+        ('stubs', 750): 1,
+        ('stubs', 1250): 1,
+        ('xp', 6500): 1,
+        ('xp', 12000): 1,
+    },
+    34700: {
+        ('item', 115532): 1,
+        ('item', 116350): 1,
+        ('item', 116488): 1,
+        ('pack', 510010): 2,
+        ('pack', 510016): 1,
+        ('pack', 510017): 1,
+        ('pack', 510021): 1,
+        ('pack', 510024): 1,
+        ('stubs', 300): 1,
+        ('stubs', 750): 1,
+        ('stubs', 1250): 1,
+        ('xp', 5000): 1,
+        ('xp', 6500): 1,
+        ('xp', 12000): 1,
+    },
+}
+
 
 class MiniSeasonCatalogTest(unittest.TestCase):
     @classmethod
@@ -358,6 +460,153 @@ class MiniSeasonCatalogTest(unittest.TestCase):
             self.call('arena_squad.assign_player', mini_run_id=season.id, type='starters',
                       slot=0, item_mlb_player_id=121937)
         self.assertEqual(self.path.read_bytes(), saved)
+
+    def cover_reward(self, season_id):
+        import dd_mini_catalog as catalog
+
+        (name, series, rank), goal_id = COVER_PRIZES[season_id]
+        season = catalog.SEASONS[season_id]
+        goal = next(goal for goal in season.goals if goal.id == goal_id)
+        reward = next(reward for reward in goal.rewards if reward.kind == 'card')
+        self.assertEqual((reward.value.name, reward.value.series, reward.value.rank), (name, series, rank))
+        return season, goal, reward
+
+    def test_cover_cards_join_the_last_season_objective(self):
+        for season_id in COVER_PRIZES:
+            with self.subTest(season=season_id):
+                season, goal, reward = self.cover_reward(season_id)
+                self.assertIs(goal.rewards[0], reward)
+                self.assertEqual(season.goals[season.goals.index(goal) + 1].name, 'October Berth')
+                rewards = Counter((reward.kind, reward.value)
+                                  for goal in season.goals for reward in goal.rewards)
+                self.assertFalse(Counter(PRIOR_REWARDS[season_id]) - rewards)
+                self.assertEqual(rewards - Counter(PRIOR_REWARDS[season_id]),
+                                 Counter({('card', reward.value): 1}))
+
+    def test_picker_shows_the_cover_card_and_counts_it(self):
+        import dd_programs as programs
+
+        for season_id, (_, goal_id) in COVER_PRIZES.items():
+            with self.subTest(season=season_id):
+                _, _, reward = self.cover_reward(season_id)
+                challenge = next(row for row in self.challenges()
+                                 if row.get('mission_id') == str(season_id))
+                goal = challenge.find(f"missions/mission[@id='{goal_id}']")
+                self.assertEqual(goal.get('item_id'), str(programs.resolve(self.dd, reward.value)))
+                self.assertEqual(goal.get('has_item'), '1')
+                self.assertEqual(challenge.find('missions').get('total_player_cards'),
+                                 str(COVER_CARD_TOTALS[season_id][1]))
+
+    def test_cover_card_without_import_is_its_stand_in(self):
+        import dd_economy as economy
+        import dd_programs as programs
+
+        for season_id, ((name, series, rank), _) in COVER_PRIZES.items():
+            with self.subTest(season=season_id):
+                _, _, reward = self.cover_reward(season_id)
+                item = programs.resolve(self.dd, reward.value)
+                self.assertEqual(item, reward.value.standin)
+                face = economy.item_fields(self.dd, item)
+                self.assertEqual((face['name'], face['series'], face['rank']),
+                                 (name, series, rank))
+
+    def test_standin_card_detail_without_a_donor_has_its_own_identity(self):
+        _, _, reward = self.cover_reward(34450)
+        player = self.call('inventory.view_item', item_id=reward.value.standin).find('player')
+        self.assertEqual(player.get('roster_player_id'), '0')
+        self.assertEqual((player.get('name'), player.get('first_name'), player.get('last_name')),
+                         ('Joe Mauer', 'Joe', 'Mauer'))
+        self.assertEqual((player.get('display_position'), player.get('position'), player.get('role')),
+                         ('C', '1', '7'))
+        biography = next(iter(self.dd.cards.values())).biography()
+        self.assertLessEqual(set(biography), set(player.attrib))
+        values = [int(value) for token in player.get('player_attributes').split('|')
+                  for value in token.split(',')]
+        self.assertEqual(values[0], 96)
+        self.assertEqual(set(values[1:]), {0})
+        self.assertEqual((player.get('ovr'), player.get('stat_names'), player.get('remaining_time')),
+                         ('96', 'ENERGY', '0'))
+        self.assertTrue(player.get('appearance_names') and player.get('attribute_names'))
+        self.assertTrue(player.get('player_appearances'))
+
+
+class StandinCardDetailTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        players = load_players(ROSTER_SOURCE)
+        cls.args = starter_catalogue(players.values()), load_clubs(ROSTER_SOURCE, players)
+        cls.identities = load_players(ROSTER_SOURCE, include_non_mlb=True).values()
+
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.dd = DiamondDynasty(Path(folder) / 'state.json', *self.args)
+        self.dd.bind_reward_metadata([], self.identities, {}, {})
+        self.call('arena_team.create', name='Bearcats', location='Arizona', abbreviation='ARI')
+
+    def call(self, route, **params):
+        return ET.fromstring(self.dd.reply(route, params))
+
+    def cover_reward(self, season_id):
+        import dd_mini_catalog as catalog
+
+        (name, series, rank), goal_id = COVER_PRIZES[season_id]
+        season = catalog.SEASONS[season_id]
+        goal = next(goal for goal in season.goals if goal.id == goal_id)
+        reward = next(reward for reward in goal.rewards if reward.kind == 'card')
+        self.assertEqual((reward.value.name, reward.value.series, reward.value.rank), (name, series, rank))
+        return reward
+
+    def test_forever_marte_detail_keeps_reward_identity_and_empty_ratings(self):
+        from dd import RATINGS
+
+        live = self.call('inventory.view_item', item_id=115865).find('player')
+        reward = self.call('inventory.view_item', item_id=768865829).find('player')
+        self.assertEqual(reward.get('roster_player_id'), live.get('roster_player_id'))
+        self.assertEqual(reward.get('roster_player_id'), '15865')
+        for key in ('id', 'item_id', 'item_mlb_player_id'):
+            self.assertEqual(reward.get(key), '768865829')
+        self.assertNotEqual(reward.get('uuid'), live.get('uuid'))
+        self.assertEqual((reward.get('name'), reward.get('display_position'), reward.get('jersey_number')),
+                         ('Ketel Marte', '2B', '4'))
+        self.assertTrue(RATINGS.keys().isdisjoint(reward.attrib))
+        values = reward.get('player_attributes').replace(',', '|').split('|')
+        self.assertEqual(values[0], '85')
+        self.assertEqual(set(values[1:]), {'0'})
+
+    def test_standin_card_detail_borrows_the_same_players_biography(self):
+        import dd_programs as programs
+
+        reward = self.cover_reward(34700)
+        donor = next(iter(self.dd.reward_roster[programs.normalized('Brandon Nimmo')]))
+        biography = donor.biography()
+        player = self.call('inventory.view_item', item_id=reward.value.standin).find('player')
+        self.assertEqual(player.get('roster_player_id'), str(donor.player_id))
+        self.assertEqual((player.get('name'), player.get('first_name'), player.get('last_name')),
+                         ('Brandon Nimmo', 'Brandon', 'Nimmo'))
+        self.assertEqual((player.get('display_position'), player.get('position'), player.get('role')),
+                         ('LF', '6', '7'))
+        for name in ('bat_hand', 'throw_hand', 'jersey_number'):
+            self.assertEqual(player.get(name), str(biography[name]))
+        self.assertEqual(player.get('player_appearances'), donor.game_fields()['player_appearances'])
+        values = [int(value) for token in player.get('player_attributes').split('|')
+                  for value in token.split(',')]
+        self.assertEqual(values[0], 89)
+        self.assertEqual(set(values[1:]), {0})
+        self.assertNotEqual(player.get('player_attributes'),
+                            donor.game_fields()['player_attributes'])
+
+    def test_program_standin_card_detail_gets_a_name_and_a_position(self):
+        import dd_economy as economy
+        import dd_programs as programs
+
+        spec = next(spec for spec in programs.STANDIN_CARDS.values() if spec.name == 'Tom Glavine')
+        self.assertEqual(economy.REWARD_CARDS[spec.standin][0], 'Tom Glavine [local stand-in]')
+        player = self.call('inventory.view_item', item_id=spec.standin).find('player')
+        self.assertEqual((player.get('name'), player.get('first_name'), player.get('last_name')),
+                         ('Tom Glavine', 'Tom', 'Glavine'))
+        self.assertEqual((player.get('display_position'), player.get('position'), player.get('role')),
+                         ('SP', '0', '0'))
+        self.assertEqual(player.get('ovr'), '99')
 
 
 class LocalMiniSeasonTest(unittest.TestCase):

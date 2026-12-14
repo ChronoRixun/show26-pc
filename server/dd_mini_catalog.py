@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 
 import dd_economy as economy
-from dd_programs import Reward, pack, stubs, xp
+from dd_programs import Reward, card, pack, stubs, xp
 
 
 CLASSIC_GOAL = 26401
@@ -230,38 +230,40 @@ SEASONS = {season.id: season for season in (
         wins(7, BALLIN, skill='Veteran'),
         wins(10, player(118526), skill='All-Star'),
         wins(8, (xp(5000), CHASE), skill='Legend'),
-        stat('Keep Grinding', 'pxp', 12000, DELUXE),
+        stat('Keep Grinding', 'pxp', 12000, card('Joe Mauer', 'Awards', 96, 'MIN', position='C'), DELUXE),
     ), cap=84, skill='Veteran'),
     league(34500, 'Local High Summer', 'Baserunning and run production drive this league.',
            (0, 6, 11, 17, 20, 22, 25), (
         stat('On the Run', 'stolen_bases', 8, BALLIN, repeat='cycle'),
         stat('Summer Runs', 'runs', 30, stubs(600)),
-        stat('Sunset Swings', 'extra_base_hits', 20, HEADLINERS),
+        stat('Sunset Swings', 'extra_base_hits', 20, card('Jeromy Burnitz', 'Summer', 95, 'COL', position='RF'),
+             HEADLINERS),
     )),
     league(34550, 'Local Throwback League', 'Win with contact, defense and a working bullpen.',
            (1, 4, 7, 13, 16, 19, 28), (
         stat('Throwback Contact', 'hits', 55, player(114687)),
         stat('Late-Inning Relief', 'pitching_outs', 16, player(114259), selector=RELIEVERS, qualifier='relievers and closers'),
-        stat('Throwback Pitching', 'strikeouts', 55, VAULT),
+        stat('Throwback Pitching', 'strikeouts', 55, card('Mitch Garver', 'Vintage', 93, 'MIN', position='C'), VAULT),
     ), cap=84),
     league(34600, 'Local Paint the Lines', 'Make room for pitchers who miss bats and hitters who find the gaps.',
            (2, 8, 12, 15, 18, 23, 27), (
         stat('Paint the Corner', 'strikeouts', 34, player(121478)),
         stat('Paint the Line', 'extra_base_hits', 21, BALLIN, selector=OUTFIELD, qualifier='outfielders'),
-        stat('Persistent Contact', 'hits', 55, PREMIER),
+        stat('Persistent Contact', 'hits', 55, card('George Springer', 'Mural', 92, 'TOR', position='RF'), PREMIER),
     )),
     league(34650, 'Local Metro League', 'A city circuit built around infield contact and outfield power.',
            (0, 3, 5, 10, 14, 21, 26), (
         stat('Rush Hour', 'on_base', 55, player(115356), selector=INFIELD, qualifier='infielders'),
         stat('Around the City', 'total_bases', 95, player(116577), selector=OUTFIELD, qualifier='outfielders'),
-        stat('Stretch a Single', 'stolen_bases', 15, BALLIN),
+        stat('Stretch a Single', 'stolen_bases', 15, card('Edgar Martinez', 'Cityscapes', 91, 'SEA', position='3B'),
+             BALLIN),
     )),
     league(34700, 'Local New Club League', 'Try a fresh lineup and earn player rewards as the season progresses.',
            (1, 5, 9, 12, 17, 24, 28), (
         stat('New Teammates', 'pxp', 6500, player(115532)),
         stat('First Impressions', 'home_runs', 14, player(116350)),
         stat('Settle Into the Rotation', 'pitching_outs', 22, player(116488), selector=STARTERS, qualifier='starters'),
-        wins(11, xp(5000), skill='All-Star'),
+        wins(11, (card('Brandon Nimmo', 'New Threads', 89, 'TEX', position='LF'), xp(5000)), skill='All-Star'),
     )),
     league(34750, 'Local International League', 'Play a full season of international-flavored challenges.',
            (0, 4, 8, 12, 16, 21, 26), (

@@ -1135,6 +1135,48 @@ class DiamondDynasty:
         return dict(quantity=1 if loaned else quantity,
                     no_sell=int(loaned or item in base or self.state.get('no_sell_items', {}).get(key, 0) > 0))
 
+    def standin_detail(self, spec, rank):
+        key = dd_programs.normalized(spec.name)
+        key = dd_programs.NAME_ALIASES.get(key, key)
+        donor = next(iter(dd_programs.card_index(self).get(key, ())), None)
+        if donor is None:
+            donor = next(iter(self.reward_roster.get(key, ())), None)
+        if donor is not None:
+            biography = donor.biography()
+            appearances = donor.game_fields()['player_appearances']
+        else:
+            biography = dict(
+                first_name_id=0, last_name_id=0, age=0, height=0, weight=0, bat_hand=0,
+                throw_hand=0, ethnicity=0, jersey_number=0, original_jersey_number=0,
+                player_icon=0, has_actionshot='false', birthplace=0, anim_follow_through=0,
+                anim_batting_style=0, anim_home_run_celeb=0, anim_pitching_style=0,
+                anim_homerun_left=0, anim_homerun_right=0, years_pro=0, mlb_service_years=0,
+                mlb_service_days=0, i_am_legend='false',
+                **{f'anim_{name}': 0 for name in ('walkup', 'take_pitch_strike', 'practice_swing',
+                                                  'stride', 'take_pitch', 'miss')},
+                **{f'secondary_pos_{name.lower()}': 'false'
+                   for name in POSITIONS[1:9] + PITCH_POSITIONS})
+            appearances = '|'.join(','.join('0' for _ in range(size))
+                                  for size in (3, 4, *(1,) * 30, 194, 1))
+        if spec.position in PITCH_POSITIONS:
+            position = dict(display_position=spec.position, position=0,
+                            role=PITCH_POSITIONS.index(spec.position))
+        elif spec.position in POSITIONS:
+            position = dict(display_position=spec.position, position=POSITIONS.index(spec.position), role=7)
+        elif donor is not None:
+            donor_fields = donor.fields()
+            position = {name: donor_fields[name] for name in ('display_position', 'position', 'role')
+                        if name in donor_fields}
+        else:
+            position = {}
+        first, _, last = spec.name.partition(' ')
+        attributes = '|'.join((str(rank), *(('0',) * 28), '0,0,0', *(('0',) * 38), '0'))
+        # The biography reader checks roster_player_id before reading either name.
+        return dict(roster_player_id=donor.player_id if donor is not None else 0,
+                    first_name=first, last_name=last, name=spec.name, **position,
+                    player_attributes=attributes, player_appearances=appearances,
+                    player_stats='255', **biography)
+
     def card_detail(self, response, params):
         item = int(params.get('item_id', 0))
         card = self.cards.get(item)
@@ -1144,8 +1186,12 @@ class DiamondDynasty:
             if item in dd_programs.STANDIN_CARDS:
                 fields = dd_economy.item_fields(self, item)
                 fields.setdefault('series_id', 0)
-                fields.update(ovr=fields['rank'],
-                              **self.card_ownership(item, self.base_owned(self.state)))
+                fields.update(self.standin_detail(dd_programs.STANDIN_CARDS[item], fields['rank']),
+                              ovr=fields['rank'])
+                fields.update(self.card_ownership(item, self.base_owned(self.state)))
+                fields.update(appearance_names='|'.join(APPEARANCE_NAMES),
+                              attribute_names='|'.join(('ovr', *NATIVE_ATTRIBUTES, 'bat_prc_c_field')),
+                              stat_names='ENERGY', remaining_time=0)
                 node(response, 'player', **fields)
             return
         fields = card.game_fields()

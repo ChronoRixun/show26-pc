@@ -56,7 +56,7 @@ REWARD_SERIES_IDS = {
     'Rookie': 10001, 'Breakout': 10002, 'All-Star': 10004, 'Awards': 10005, 'Postseason': 10006,
     'Signature': 10009, 'Milestone': 10022, 'World Baseball Classic': 10028,
     'Contributor': 10044, 'Jolt': 10046, 'Spotlight': 10047,
-    'Summer': 10054, '2026 All-Star': 10056, 'The Show Classics': 10061,
+    'New Threads': 10050, 'Summer': 10054, '2026 All-Star': 10056, 'The Show Classics': 10061,
     'Mural': 10064, 'Cityscapes': 10065, 'Vintage': 10066, 'Field of Dreams': 10070, 'Spooky': 10071,
 }
 
