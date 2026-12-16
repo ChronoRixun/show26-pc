@@ -3,6 +3,7 @@
 import argparse
 from pathlib import Path
 
+from notices26 import INSTALLED, REQUIRED, server_notice, source_link, tools_terms
 from parts26 import json_bytes, staged_tree, write_release
 
 
@@ -10,9 +11,19 @@ REPO = 'ChronoRixun/show26-pc'
 VERSIONS = ('0.1.7-fixture', '0.1.7-fixture.1')
 
 
+def fixture_notices(versions):
+    files = {path: b'fixture notice' for path in INSTALLED | REQUIRED['source']}
+    files['licenses/MIT.txt'] = b'Permission is hereby granted (fixture)'
+    files['server/LICENSE.xml'] = server_notice(files['licenses/MIT.txt'])
+    # The loopback feed specifically exercises server-only updates. Both
+    # synthetic source references are known before the first fixture is made.
+    files['README.md'] = b'\n'.join(map(source_link, versions)) + b'\n' + tools_terms(files.__getitem__)
+    return files
+
+
 def fixture_payload():
     return {
-        'README.md': b'Show 26 package test payload\n',
+        **fixture_notices(VERSIONS),
         'runtime/relinker.exe': b'Fixture only: Windows relinker goes here.\n',
         'runtime/libs/libc.prx': b'Fixture only: built runtime libraries go here.\n',
         'runtime/tools/cert_write.exe': b'Fixture only: certificate utility goes here.\n',

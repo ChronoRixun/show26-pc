@@ -14,6 +14,7 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 import zlib
 
 from set26 import set_record
+from notices26 import INSTALLED, check_installed, check_release
 
 
 ROLES = ('runtime', 'server', 'tools', 'python', 'content')
@@ -26,7 +27,7 @@ PREPARE = 'tools/prepare26.py'
 PLAY = 'tools/play26.py'
 CERTGEN = {name: f'runtime/tools/{name}.exe' for name in ('gen_key', 'cert_write')}
 RUNTIME_HELPERS = {*CERTGEN.values(), *(f'runtime/tools/{name}.py' for name in ('launch', 'pad_input', 'unwrap_self'))}
-REQUIRED = {PYTHON_EXE, PREPARE, PLAY, *CERTGEN.values(), 'runtime/relinker.exe', 'server/olserver.py'}
+REQUIRED = {*INSTALLED, PYTHON_EXE, PREPARE, PLAY, *CERTGEN.values(), 'runtime/relinker.exe', 'server/olserver.py'}
 
 MIB = 1024 * 1024
 GIB = 1024 * MIB
@@ -310,6 +311,7 @@ def write_release(output, members, version, channel, *, previous=None):
         write_zip(legacy, {**members, DESCRIPTOR: package_descriptor(version)}, with_inventory=True)
         (stage / 'show26-set.json').write_bytes(json_bytes(set_record(legacy, channel)))
         (stage / SET_NAME).write_bytes(json_bytes(index))
+        check_release(stage)
     return index
 
 
@@ -364,6 +366,7 @@ def assemble(index, output):
         for row in record['parts']:
             extract_part(index.parent / row['name'], row, stage, seen, sums)
         require_files(sums)
+        check_installed(lambda name: (stage / name).read_bytes(), record["version"])
         descriptor = package_descriptor(record['version'])
         (stage / DESCRIPTOR).write_bytes(descriptor)
         sums[DESCRIPTOR] = hashlib.sha256(descriptor).hexdigest()
@@ -378,10 +381,15 @@ def main():
     command = subcommands.add_parser('assemble', help='verify and assemble into a new package directory')
     command.add_argument('index', type=Path, help='schema-2 set.json beside its part ZIPs')
     command.add_argument('output', type=Path, help='new package directory')
+    check = subcommands.add_parser('check', help='check all release ZIPs against the notice manifest')
+    check.add_argument('folder', type=Path)
     args = parser.parse_args()
     try:
+        if args.command == 'check':
+            print('Verified ZIP payload counts', check_release(args.folder))
+            return
         record = assemble(args.index, args.output)
-    except (OSError, ValueError, RecursionError) as error:
+    except (OSError, ValueError, BadZipFile, RecursionError) as error:
         parser.exit(1, f'Assembly failed: {error}\n')
     print(f'Assembled Show 26 {record["version"]} at {args.output.absolute()}')
 

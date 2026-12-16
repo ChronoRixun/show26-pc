@@ -1,2 +1,3 @@
 # RULE SHA256 exact/path # reason
 # Existing reviewed files only. Hashes cover exact Git blob bytes.
+EMAIL 997ae0ea6146eb651bd2922602145038c0525aa140f94067caa04880ab3b6c81 tools/THIRD-PARTY.txt # Published OpenSSL and SSLeay attribution contacts from LibreSSL a_strex.c

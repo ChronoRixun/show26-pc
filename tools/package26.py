@@ -4,6 +4,7 @@ import argparse
 from contextlib import contextmanager
 import gzip
 import hashlib
+import io
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -14,6 +15,8 @@ import tempfile
 import tomllib
 from zipfile import ZipFile
 
+from notices26 import (INSTALLED, MANIFEST, REQUIRED, RUNTIME as NOTICE_ROOT, check_zip,
+                       server_notice, source_link, tools_terms)
 from parts26 import CERTGEN, DESCRIPTOR, json_bytes, package_descriptor, validate_version_channel, write_release, write_zip
 from prepare26 import BUILD, MENU_PATCHES, ONLINE_PATCHES, PATCHES, ROOT, RUNTIME, WINLIBS, runtime_files, sha256
 
@@ -50,7 +53,8 @@ SEALED_PYTHON_PATH = b'python314.zip\n.\n../tools\n../server\n../python-packages
 CERT_PROGRAMS = {'gen_key': 'programs/pkey/gen_key.exe', 'cert_write': 'programs/x509/cert_write.exe'}
 PACKAGE_TOOLS = ('prepare26.py', 'play26.py', 'carry26.py', 'carry_cards26.py', 'uniform_cache26.py', 'lang26.py')
 PROJECT_HELPERS = ('tools/install26.py', 'tools/pkg_metadata26.py', 'tools/prewarm26.py')
-LICENSE_NAMES = ('LICENSE', 'LICENCE', 'COPYING', 'COPYRIGHT', 'NOTICE', 'AUTHORS')
+REBUILD_TOOLS = ('package26.py', 'parts26.py', 'set26.py', 'notices26.py', 'notices26.json',
+                 'THIRD-PARTY.txt', 'rebuild26.py')
 GIT_ENV = dict(os.environ, GIT_ALLOW_PROTOCOL='file', GIT_NO_LAZY_FETCH='1', GIT_OPTIONAL_LOCKS='0')
 
 
@@ -132,17 +136,50 @@ def source_archive(output, repos, ffmpeg_source):
                 destination.addfile(entry, source)
 
 
-def licenses(repos):
-    for path, (repo, commit) in sorted(repos.items()):
-        for kind, oid, name in tree(repo, commit, '-r'):
-            parts = PurePosixPath(name).parts
-            if kind != 'blob':
+def libressl_notices(repo, commit):
+    # OpenBSD keeps these terms in individual source headers. Preserve each
+    # distinct notice verbatim, including the OpenSSL and SSLeay disclaimers.
+    root = 'src/lib/libcrypto/'
+    data = git(repo, 'archive', '--format=tar', commit, root)
+    notices = {}
+    with tarfile.open(fileobj=io.BytesIO(data)) as tree:
+        for member in tree:
+            if not member.isfile() or not member.name.endswith(('.c', '.h', '.S')):
                 continue
-            is_notice = re.match(r'^(?:' + '|'.join(LICENSE_NAMES) + r')(?:[._-]|$)', parts[-1], re.I)
-            kyty_notice = not path and name.startswith('core/kyty/LICENSE')
-            vendored_notice = not path and name.startswith('3rdparty/') and len(parts) <= 3
-            if (is_notice and ((path and len(parts) <= 3) or vendored_notice)) or kyty_notice:
-                yield str(PurePosixPath('licenses/runtime') / path / name), git(repo, 'cat-file', 'blob', oid)
+            for block in re.findall(rb'/\*.*?\*/', tree.extractfile(member).read(), re.S):
+                if re.search(rb'copyright|permission to use|redistribution and use', block, re.I):
+                    notices.setdefault(block, []).append(member.name[len(root):])
+    result = b'OpenBSD src/lib/libcrypto at ' + commit.encode() + b'\n'
+    for block, names in notices.items():
+        result += b'\n' + ', '.join(names).encode() + b'\n' + block + b'\n'
+    if b'THIS SOFTWARE IS PROVIDED BY ERIC YOUNG' not in result or b'OpenSSL PROJECT' not in result:
+        raise ValueError('incomplete LibreSSL notices')
+    return result
+
+
+def licenses(repos):
+    for name in MANIFEST['runtime_git']:
+        prefix = max((p for p in repos if not p or name.startswith(p + '/')), key=len)
+        repo, commit = repos[prefix]
+        relative = name[len(prefix):].lstrip('/')
+        yield NOTICE_ROOT + name, git(repo, 'show', f'{commit}:{relative}')
+    yield NOTICE_ROOT + '3rdparty/libressl-openbsd/NOTICES.txt', libressl_notices(*repos['3rdparty/libressl-openbsd'])
+
+
+def complete_notices(files, version, repos):
+    def read(name):
+        value = files[name]
+        return value.read_bytes() if isinstance(value, Path) else value
+
+    for name, expected in MANIFEST['prebuilt_sha256'].items():
+        if hashlib.sha256(read('runtime/libs/' + name)).hexdigest() != expected:
+            raise ValueError(f'unreviewed prebuilt library: {name}')
+    repo, commit = repos['3rdparty/mimalloc']
+    if git(repo, 'show', f'{commit}:bin/mimalloc-redirect.dll') != read('runtime/libs/mimalloc-redirect.dll'):
+        raise ValueError('redirect DLL differs from pinned mimalloc binary')
+    files['server/LICENSE.xml'] = server_notice(read('licenses/MIT.txt'))
+    files['README.md'] = read('README.md') + b'\n' + source_link(version) + b'\n' + tools_terms(read)
+    files[NOTICE_ROOT + 'THIRD-PARTY.txt'] = read('source/rebuild/tools/THIRD-PARTY.txt')
 
 
 def describe_patch(path, data=None):
@@ -255,6 +292,18 @@ def release_members(args, revision, relinker, repos, missing, source_zip):
         patch = PATCHES / name
         pinned = project_file(f'anykyty/patches/{name}') if project_ref else None
         files[f'patches/{patch.stem}.json'] = describe_patch(patch, pinned)
+    # Keep release machinery alongside the exact player inputs, even when
+    # repackaging an older project or server snapshot.
+    rebuild = {'LICENSE': files['licenses/MIT.txt'], 'anykyty/LICENSE': files['licenses/runtime/GPL-2.0.txt'],
+               'anykyty/scripts/launch.py': files['runtime/tools/launch.py'],
+               'notes/preview-player-readme.md': files['README.md']}
+    rebuild.update((name, item) for name, item in files.items() if name.startswith(('server/', 'tools/')))
+    for name in (*ONLINE_PATCHES, *MENU_PATCHES):
+        key = f'anykyty/patches/{name}'
+        rebuild[key] = project_file(key)
+    for name in REBUILD_TOOLS:
+        rebuild[f'tools/{name}'] = Path(__file__).with_name(name)
+    files.update((f'source/rebuild/{name}', item) for name, item in rebuild.items())
     files.update(licenses(repos))
     files.update(python_members(args.python_zip, args.pillow_wheel))
     for name, relative in CERT_PROGRAMS.items():
@@ -317,6 +366,7 @@ def package(args):
     with tempfile.TemporaryDirectory(prefix='show26-source-') as scratch:
         source_zip = Path(scratch) / Path(RUNTIME_SOURCE_MEMBER).name
         files = release_members(args, revision, relinker, repos, missing, source_zip)
+        complete_notices(files, args.version, repos)
         print(f'Archiving runtime source at {revision} and {len(repos) - 1} pinned submodules.', flush=True)
         source_archive(source_zip, repos, args.ffmpeg_source)
         if args.channel:
@@ -328,6 +378,7 @@ def package(args):
             args.output.mkdir(parents=True, exist_ok=True)
             with temporary_zip(output) as temp:
                 write_zip(temp, files, with_inventory=True)
+                check_zip(temp, INSTALLED | REQUIRED['source'], args.version)
     if missing:
         print(f'Source gitlink unavailable offline: {", ".join(missing)}')
     print(f'Wrote {output.resolve()} ({output.stat().st_size:,} bytes)')

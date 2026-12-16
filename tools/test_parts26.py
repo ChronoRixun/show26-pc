@@ -12,7 +12,9 @@ from zipfile import ZipFile, ZipInfo
 
 
 def tiny_payload():
+    from fixture26 import fixture_notices
     return {
+        **fixture_notices(('0.1.7', '0.1.8')),
         'runtime/relinker.exe': b'fixture runtime',
         'runtime/libs/libc.prx': b'fixture PRX',
         'server/olserver.py': b'fixture server',
@@ -64,7 +66,7 @@ class Multipart(unittest.TestCase):
         self.assertEqual({p.name: p.read_bytes() for p in first.iterdir()},
                          {p.name: p.read_bytes() for p in second.iterdir()})
         with ZipFile(first / 'show26-runtime-0.1.7.zip') as archive:
-            self.assertEqual(archive.namelist(), ['runtime/libs/libc.prx', 'runtime/relinker.exe'])
+            self.assertEqual([name for name in archive.namelist() if name.startswith('runtime/')], ['runtime/libs/libc.prx', 'runtime/relinker.exe'])
             self.assertEqual({entry.date_time for entry in archive.infolist()}, {(1980, 1, 1, 0, 0, 0)})
 
     def test_server_only_update_reuses_prior_rows_and_assembles_set_version(self):
@@ -112,11 +114,54 @@ class Multipart(unittest.TestCase):
                              zip_record(output / row['name']))
         with ZipFile(full) as legacy, ZipFile(output / 'show26-source-0.1.7.zip') as source:
             self.assertEqual(set(legacy.namelist()), set(self.files) | {'show26-package.json', 'SHA256SUMS.txt'})
-            self.assertEqual(set(source.namelist()), {'source/AnyKyty-26.tar.gz', 'source/build-info.json',
-                                                      'SHA256SUMS.txt'})
+            self.assertEqual(set(source.namelist()), {name for name in self.files if name.startswith('source/')}
+                             | {'SHA256SUMS.txt'})
             self.assertEqual(source.read('source/AnyKyty-26.tar.gz'), legacy.read('source/AnyKyty-26.tar.gz'))
             self.assertEqual(json.loads(legacy.read('show26-package.json'))['version'], '0.1.7')
             self.assertIn(b'  source/AnyKyty-26.tar.gz\n', legacy.read('SHA256SUMS.txt'))
+
+    def test_gate_refuses_missing_notices_and_source_before_publish(self):
+        for name in ('server/LICENSE.xml', 'licenses/MIT.txt', 'licenses/runtime/GPL-2.0.txt',
+                     'licenses/runtime/3rdparty/Vulkan-Headers/LICENSES/Apache-2.0.txt',
+                     'licenses/runtime/3rdparty/libressl-openbsd/NOTICES.txt',
+                     'python/LICENSE.txt', 'source/rebuild/tools/rebuild26.py', 'source/AnyKyty-26.tar.gz'):
+            with self.subTest(name=name):
+                self.files = tiny_payload()
+                del self.files[name]
+                with self.assertRaisesRegex(ValueError, 'missing required'):
+                    self.release()
+                self.assertFalse((self.root / 'first').exists())
+
+    def test_gate_rejects_stale_reference_and_wrong_terms(self):
+        from notices26 import source_link
+        for name, old, error in (
+                ('README.md', source_link('0.1.7'), 'source asset'),
+                ('README.md', b'### GPL-2.0.txt', 'GPLv2'),
+                ('README.md', b'### 3rdparty/mbedtls/LICENSE', 'Mbed TLS'),
+                ('server/LICENSE.xml', b'Permission', 'server MIT')):
+            with self.subTest(name=name, old=old):
+                self.files = tiny_payload()
+                self.files[name] = self.files[name].replace(old, b'wrong')
+                with self.assertRaisesRegex(ValueError, error):
+                    self.release()
+                self.assertFalse((self.root / 'first').exists())
+
+    def test_gate_checks_actual_source_asset_and_payload(self):
+        from notices26 import check_release
+        folder = self.release()
+        source = folder / 'show26-source-0.1.7.zip'
+        with ZipFile(source, 'a') as archive:
+            archive.writestr('source/extra', b'changed')
+        with self.assertRaisesRegex(ValueError, 'payloads differ'):
+            check_release(folder)
+        source.unlink()
+        with self.assertRaisesRegex(ValueError, 'missing matching source'):
+            check_release(folder)
+
+    def test_assembler_requires_notices_with_good_outer_digest(self):
+        index = self.release() / 'set.json'
+        self.rewrite_role(index, 'server', ['server/olserver.py'])
+        self.assert_refused(index, 'missing.*server/LICENSE.xml')
 
     def rewrite_role(self, index, role, entries):
         data = json.loads(index.read_text())

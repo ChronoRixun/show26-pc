@@ -1,0 +1,55 @@
+Show 26 PC runtime and tools
+
+For the corresponding runtime source and rebuild scripts, use the
+show26-source-<set version>.zip asset beside set.json on this release.
+The full package includes the same source directory. The version in
+set.json identifies the release even when a part is reused.
+
+The runtime uses GPL version 2. See GPL-2.0.txt and core/kyty/LICENSES
+for the original Kyty MIT notice. See source/rebuild/tools/notices26.json
+for the notice inventory, pinned DLL hashes and paths relative to this
+directory. See source/build-info.json for dependency revisions.
+
+Vulkan-Headers
+Copyright 2014-2025 The Khronos Group Inc.
+Copyright 2015-2023 LunarG, Inc.
+Copyright 2015-2023 The Khronos Group Inc.
+Copyright 2015-2023 Valve Corporation
+Copyright 2015-2025 The Khronos Group Inc.
+Copyright 2021-2025 The Khronos Group Inc.
+Use MIT where offered. Apache-2.0-only files including vulkan_core.h
+retain their terms. Both texts are in 3rdparty/Vulkan-Headers/LICENSES.
+
+FreeType
+We select GNU GPL version 2. See 3rdparty/freetype/docs/GPLv2.TXT and
+3rdparty/freetype/LICENSE.TXT. The BDF and PCF notices are included.
+
+LibreSSL (OpenBSD libcrypto)
+This product includes software developed by the OpenSSL Project
+for use in the OpenSSL Toolkit (http://www.OpenSSL.org/)
+This product includes cryptographic software written by Eric Young
+(eay@cryptsoft.com). This product includes software written by Tim
+Hudson (tjh@cryptsoft.com).
+See 3rdparty/libressl-openbsd/NOTICES.txt for the original OpenSSL,
+SSLeay and other copyright, permission and disclaimer notices.
+
+This software is based in part on the work of the Independent JPEG Group.
+See 3rdparty/libjpeg-turbo/README.ijg.
+
+mimalloc-redirect.dll
+The unmodified x64 prebuilt binary is supplied by Microsoft mimalloc,
+under the MIT terms in 3rdparty/mimalloc/LICENSE. The original binary is
+in the source archive at 3rdparty/mimalloc/bin/mimalloc-redirect.dll.
+https://github.com/microsoft/mimalloc/tree/f8401befa675adb13b98decababd7fdc59572477/bin
+
+Windows compiler libraries
+libgcc_s_seh-1.dll and libstdc++-6.dll come from WinLibs GCC 15.2.0
+x86_64 POSIX SEH UCRT r7, with libwinpthread-1.dll from MinGW-w64
+14.0.0 in that distribution. See ../toolchain/version_info.txt,
+../toolchain/gcc and ../toolchain/winpthreads for the build details,
+licences and GCC Runtime Library Exception. Upstream source locations
+and the distributor's release and build recipes follow.
+https://ftp.gnu.org/gnu/gcc/gcc-15.2.0/gcc-15.2.0.tar.xz
+https://sourceforge.net/projects/mingw-w64/files/mingw-w64/mingw-w64-release/
+https://github.com/brechtsanders/winlibs_mingw/releases/tag/15.2.0posix-14.0.0-ucrt-r7
+https://github.com/brechtsanders/winlibs_recipes
