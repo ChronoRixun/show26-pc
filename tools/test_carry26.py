@@ -413,14 +413,37 @@ except (OSError, ValueError):
         self.assertEqual(status, 1)
         self.assertIn('versions disagree', receipt['reason'])
 
+    def test_standalone_pipeline_is_tracked_and_verified(self):
+        package = self.output.parent
+        source = self.put(package, prepare26.PIPELINE_MEMBER, b'pipeline')
+        digest = prepare26.sha256(source)
+        self.put(package, 'SHA256SUMS.txt', f'{digest}  {prepare26.PIPELINE_MEMBER}\n'.encode())
+        self.put(package, 'relinker.exe', b'fixture')
+        with patch.multiple(prepare26, PACKAGED=True, ROOT=package, RUNTIME=package,
+                            PIPELINE_SHA256=digest, ONLINE_PATCHES=()):
+            def prepare():
+                prepare26.prepare(self.dump, self.output, self.args.build, package, None, False, box_score_names=False)
+
+            prepare()
+            prepare()
+            stamp = json.loads((self.output / prepare26.STAMP).read_text())
+            self.assertEqual(stamp['files'][prepare26.PIPELINE_ASSET], digest)
+            asset = self.output / prepare26.PIPELINE_ASSET
+            self.assertEqual(asset.read_bytes(), source.read_bytes())
+            asset.unlink()
+            with self.assertRaisesRegex(ValueError, 'differs or is missing'):
+                prepare()
+
     def test_release_members_advertise_and_ship_transfer(self):
         args = SimpleNamespace(
             version='0.1.5', build=self.root, runtime_bin=self.root, server_ref='HEAD',
             source=self.root, python_zip=None, pillow_wheel=None, cert_build=self.root,
-            ffmpeg_notices=self.root, toolchain_notices=self.root,
+            ffmpeg_notices=self.root, toolchain_notices=self.root, pipeline_manifest=self.root / 'private.kpm',
         )
         for relative in package26.CERT_PROGRAMS.values():
             self.put(self.root, relative, b'MZ')
+        args.pipeline_manifest.write_bytes(b'pipeline fixture')
+        self.start_patch('package26.PIPELINE_SHA256', new=prepare26.sha256(args.pipeline_manifest))
         self.start_patch('package26.EXPECTED_PRXS', new=0)
         self.start_patch('package26.runtime_files', return_value={})
         self.start_patch('package26.git', return_value=b'fixture')
@@ -428,6 +451,7 @@ except (OSError, ValueError):
         self.start_patch('package26.licenses', return_value={})
         self.start_patch('package26.python_members', return_value={})
         files = package26.release_members(args, 'fixture', self.root / 'relinker.exe', {}, [], self.root)
+        self.assertEqual(files[prepare26.PIPELINE_MEMBER], b'pipeline fixture')
         manifest = json.loads(files['show26-package.json'])
         self.assertEqual(manifest['format'], 1)
         self.assertEqual(manifest['version'], '0.1.5')

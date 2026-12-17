@@ -34,6 +34,12 @@ WINLIBS = Path(os.environ.get('SHOW26_WINLIBS', ROOT / 'toolchain' / 'winlibs' /
 TITLE = 'PPSA30630'
 VERSION = '01.018.000'
 EBOOT_SHA256 = 'ccdda27a7f925de7da216c440b9eb2fbbd1b76f841b4d2a947a71148e5590f2e'
+PIPELINE_TITLE = 'PPSA30630'
+PIPELINE_VERSION = '01.018.000'
+PIPELINE_NAME = f'{PIPELINE_TITLE}_{PIPELINE_VERSION}.kpm'
+PIPELINE_MEMBER = f'content/{PIPELINE_TITLE}/pipelines/{PIPELINE_NAME}'
+PIPELINE_ASSET = f'assets/pipelines/{PIPELINE_NAME}'
+PIPELINE_SHA256 = '1e59c397e34752513e2bcaf388f378c54698271d60cb897dfb0fc9ebd7e03c49'
 UNWRAPPED_EBOOT_SHA256 = '9a5adad30c5b7af4e90bde05a28b46cfaebf6697d94bf64d757559e6baeea0e7'
 UNWRAPPED_LIBC_SHA256 = '1f440564a488e0c735c87e6513c71c3ada6d1a23809df9f581c797ceb7463faa'
 DUMP_LIBC = 'sce_module/libc.prx'
@@ -309,6 +315,23 @@ def runtime_files(lib_dir, runtime_bin):
         if not extended_path(path).is_file():
             raise ValueError(f'missing runtime file {name} in {path.parent}')
     return files
+
+
+def packaged_pipeline(inputs):
+    if not PACKAGED or (inputs['title'], inputs['version']) != (PIPELINE_TITLE, PIPELINE_VERSION):
+        return None
+    source = extended_path(ROOT / PIPELINE_MEMBER)
+    inventory = extended_path(ROOT / 'SHA256SUMS.txt')
+    rows = []
+    if inventory.is_file():
+        with inventory.open(encoding='utf-8') as stream:
+            suffix = '  ' + PIPELINE_MEMBER.casefold()
+            rows = [line.rstrip() for line in stream if line.rstrip().casefold().endswith(suffix)]
+    if not rows and not source.exists():
+        return None
+    if rows != [f'{PIPELINE_SHA256}  {PIPELINE_MEMBER}'] or not source.is_file() or sha256(source) != PIPELINE_SHA256:
+        raise ValueError(f'missing or invalid pipeline manifest or inventory entry for {PIPELINE_MEMBER}')
+    return source
 
 
 def asset_sources(dump):
@@ -649,6 +672,8 @@ def preparation_inputs(dump, build, runtime_bin, h2h, *, render_1080p, box_score
         'patches': {manifest_path(name).name: sha256(manifest_path(name)) for name in patch_names},
         'runtime': {name: sha256(path) for name, path in sorted(files.items())},
     }
+    if packaged_pipeline(inputs) is not None:
+        inputs['pipeline_sha256'] = PIPELINE_SHA256
     if render_1080p:
         inputs['render_1080p'] = True
     elif render_height:
@@ -720,6 +745,14 @@ def prepare(dump, requested, build, runtime_bin, openssl, h2h, *, render_1080p=F
             if h2h:
                 stage_peer(dump, stage, files, peer_images, libc_free=libc_free)
 
+        if 'pipeline_sha256' in inputs:
+            for run in ((stage, stage / 'peer') if h2h else (stage,)):
+                destination = extended_path(run / PIPELINE_ASSET)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(extended_path(ROOT / PIPELINE_MEMBER), destination)
+                if sha256(destination) != inputs['pipeline_sha256']:
+                    raise ValueError('pipeline manifest changed during setup')
+            assets = (*assets, PIPELINE_ASSET)
         runtime_paths = [f'libs/{name}' for name in files]
         support = (*RUN_SUPPORT, *(name for name in assets if name not in RUN_SUPPORT))
         if not libc_free:

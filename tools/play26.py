@@ -20,7 +20,8 @@ import time
 from pkg_metadata26 import PLAYGO, PLAYGO_CHUNK_COUNT, PLAYGO_MIN_PACKAGE_CHUNKS_ENV
 from prepare26 import (
     BASE_IMAGES, DEFAULT_RUN, H2H_IMAGES, HOSTS, PACKAGED, ROOT, RUNTIME, SERVER, STAMP, TITLE, VERSION,
-    box_score_supported, check_existing, prepared_render_height, render_height_name, RENDER_SIZES,
+    PIPELINE_ASSET, PIPELINE_SHA256, RENDER_SIZES, box_score_supported, check_existing, prepared_render_height,
+    render_height_name,
 )
 from uniform_cache26 import (
     COMPRESSOR_HASHES, READBACK_SWITCH, SHADER_SELECTION, readback_forced, readback_requested, repair_blank_uniforms,
@@ -873,6 +874,12 @@ def play_selected(root, mode, guarded, seconds, address, dry, render_height, unl
         image = render_height_name(image, render_height)
     for side in sides:
         check_lane(root, side, image, guarded)
+        if 'pipeline_sha256' in setup:
+            from install26 import entry, file_matches
+
+            if (setup['pipeline_sha256'] != PIPELINE_SHA256
+                    or not file_matches(entry(lane(root, side), PIPELINE_ASSET), PIPELINE_SHA256)):
+                raise ValueError('run Prepare again to repair the packaged pipeline manifest')
     show_box_names = mode == 'online' and online_box_score_names(root, setup, box_score_names)
     if dry:
         dry_run(root, sides, 'offline' if mode == 'prewarm' else mode, image, local, guarded, seconds, address,
@@ -894,7 +901,11 @@ def play_selected(root, mode, guarded, seconds, address, dry, render_height, unl
                 print('Custom uniform read-back is not in this runtime; prepare again to get it.', flush=True)
                 os.environ[READBACK_SWITCH] = '0'
         playgo = setup.get('dump_metadata', {}).get(PLAYGO, {})
-        if prewarm or mode == 'prewarm':
+        if (prewarm or mode == 'prewarm') and 'pipeline_sha256' in setup:
+            print('Shader prewarm skipped because the packaged pipeline manifest is staged.', flush=True)
+            if mode == 'prewarm':
+                return
+        elif prewarm or mode == 'prewarm':
             offline = render_height_name(BASE_IMAGES[0], render_height) if render_height else BASE_IMAGES[0]
             try:
                 prewarm_shaders(root, offline, Path(setup['dump']), playgo.get('min_package_chunks'), render_height)

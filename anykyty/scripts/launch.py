@@ -224,8 +224,13 @@ def monitor_input_run(proc, run_dir, log_path, started, max_s, minimized, self_t
                     raise RuntimeError(reason)
                 samples += 1
                 for hwnd in windows:
-                    if hwnd not in seen or u32.IsWindowEnabled(hwnd):
+                    # The game can reset its extended style (dropping WS_EX_NOACTIVATE) while the window stays
+                    # disabled; then Windows may activate it when the user's foreground window closes. Re-apply.
+                    restyle = hwnd in seen and not u32.GetWindowLongW(hwnd, -20) & 0x08000000
+                    if hwnd not in seen or u32.IsWindowEnabled(hwnd) or restyle:
                         move_guarded_window(hwnd)
+                        if restyle:
+                            print(f"window 0x{hwnd:x}: no-activate style re-applied", flush=True)
                     if hwnd not in seen:
                         seen.add(hwnd)
                         if minimized:

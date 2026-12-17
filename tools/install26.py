@@ -559,6 +559,8 @@ class Install:
         options['render_height'] = render_height
         inputs, files, relinker = prep.preparation_inputs(self.dump, build, runtime_bin, **options)
         assets, junctions = prep.asset_sources(self.dump)
+        if 'pipeline_sha256' in inputs:
+            assets = {**assets, prep.PIPELINE_ASSET: prep.ROOT / prep.PIPELINE_MEMBER}
         inputs.update(
             prepared_format=PREPARED_FORMAT, certificate_hosts=list(prep.HOSTS),
             assets={name: prep.sha256(path) for name, path in assets.items()},
@@ -570,6 +572,8 @@ class Install:
                 **{name: inputs['runtime'][name] for name in prep.TOOLCHAIN_DLLS if name in inputs['runtime']},
             },
         )
+        if 'pipeline_sha256' in inputs and inputs['assets'][prep.PIPELINE_ASSET] != inputs['pipeline_sha256']:
+            raise ValueError('pipeline manifest changed during setup')
         height = prep.prepared_render_height(inputs)
         if height:
             inputs['render_table'] = fingerprint([

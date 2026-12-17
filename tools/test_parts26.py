@@ -55,6 +55,33 @@ class Multipart(unittest.TestCase):
         assemble(index, target)
         return target
 
+    def test_pipeline_content_is_pinned_in_both_inventories_and_excluded_from_source(self):
+        from unittest.mock import patch
+        import package26
+        import prepare26 as prep
+
+        source = self.root / 'private.kpm'
+        source.write_bytes(b'fixture')
+        with self.assertRaisesRegex(ValueError, 'pinned pipeline'):
+            package26.pipeline_content(source)
+        digest = prep.sha256(source)
+        with patch.object(package26, 'PIPELINE_SHA256', digest):
+            self.files.update(package26.pipeline_content(source))
+        source.write_bytes(b'changed after validation')
+        release = self.release()
+        tree = self.assemble(release / 'set.json')
+        row = f'{digest}  {prep.PIPELINE_MEMBER}'
+        self.assertIn(row, (tree / 'SHA256SUMS.txt').read_text().splitlines())
+        self.assertEqual((tree / prep.PIPELINE_MEMBER).read_bytes(), b'fixture')
+        with ZipFile(release / 'show26-content-0.1.7.zip') as content:
+            self.assertEqual(content.namelist(), [prep.PIPELINE_MEMBER])
+        with ZipFile(release / 'show26-source-0.1.7.zip') as archive:
+            self.assertFalse(any(name.endswith('.kpm') for name in archive.namelist()))
+            self.assertNotIn(b'.kpm', archive.read('SHA256SUMS.txt'))
+        with ZipFile(release / 'show26-pc-0.1.7.zip') as legacy:
+            self.assertIn(row, legacy.read('SHA256SUMS.txt').decode().splitlines())
+            self.assertEqual(legacy.read(prep.PIPELINE_MEMBER), b'fixture')
+
     def test_same_inputs_produce_same_archives_and_records(self):
         member = self.root / 'test-library'
         member.write_bytes(self.files['runtime/libs/libc.prx'])

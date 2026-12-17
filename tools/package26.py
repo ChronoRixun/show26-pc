@@ -18,7 +18,10 @@ from zipfile import ZipFile
 from notices26 import (INSTALLED, MANIFEST, REQUIRED, RUNTIME as NOTICE_ROOT, check_zip,
                        server_notice, source_link, tools_terms)
 from parts26 import CERTGEN, DESCRIPTOR, json_bytes, package_descriptor, validate_version_channel, write_release, write_zip
-from prepare26 import BUILD, MENU_PATCHES, ONLINE_PATCHES, PATCHES, ROOT, RUNTIME, WINLIBS, runtime_files, sha256
+from prepare26 import (
+    BUILD, MENU_PATCHES, ONLINE_PATCHES, PATCHES, PIPELINE_NAME, PIPELINE_MEMBER, PIPELINE_SHA256,
+    ROOT, RUNTIME, WINLIBS, runtime_files, sha256,
+)
 
 SERVER_FILES = (
     'card_art26.py', 'card_art_runtime.py', 'card_import26.py', 'challenge.py', 'dd.py',
@@ -240,6 +243,13 @@ def python_members(python_zip, pillow_wheel):
     return members
 
 
+def pipeline_content(source):
+    data = source.read_bytes()
+    if hashlib.sha256(data).hexdigest() != PIPELINE_SHA256:
+        raise ValueError(f'expected pinned pipeline manifest at {source} (SHA-256 {PIPELINE_SHA256})')
+    return {PIPELINE_MEMBER: data}
+
+
 def release_members(args, revision, relinker, repos, missing, source_zip):
     project_ref = getattr(args, 'project_ref', None)
 
@@ -257,6 +267,7 @@ def release_members(args, revision, relinker, repos, missing, source_zip):
     server_tree = git(ROOT, 'rev-parse', f'{args.server_ref}:server').decode().strip()
     files = {f'runtime/libs/{name}': path for name, path in runtime.items()}
     files.update({
+        **pipeline_content(args.pipeline_manifest),
         'README.md': project_file('notes/preview-player-readme.md'),
         'licenses/MIT.txt': project_file('LICENSE'),
         'licenses/runtime/GPL-2.0.txt': git(args.source, 'show', f'{revision}:LICENSE'),
@@ -402,6 +413,9 @@ def main():
                         help='local copy of the pinned FFmpeg corresponding source archive')
     parser.add_argument('--python-zip', type=Path, default=DOWNLOAD_CACHE / f'python-{PYTHON_RELEASE}' / PYTHON_ZIP)
     parser.add_argument('--pillow-wheel', type=Path, default=DOWNLOAD_CACHE / f'pillow-{PILLOW_RELEASE}' / PILLOW_WHEEL)
+    parser.add_argument('--pipeline-manifest', type=Path,
+                        default=ROOT / 'out/union-pre4' / PIPELINE_NAME,
+                        help='private input for the pinned optional pipeline content part')
     parser.add_argument('--cert-build', type=Path, default=ROOT / 'out/package-build/mbedtls')
     git_exe = shutil.which('git')
     git_notices = next((parent / 'mingw64/share/licenses' for parent in Path(git_exe).parents

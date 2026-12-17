@@ -90,36 +90,78 @@ class PrewarmTest(unittest.TestCase):
         self.assertTrue(screens.poll(b'StadiumSelect'))
         self.assertFalse(screens.poll(b'TeamSelect'))
 
-    def run_recipe(self, *, scorebar, fresh=False):
+    def run_recipe(self, *, scorebar, fresh=False, after_network=None):
         from prewarm26 import field_route
 
         title = ('TitleLoadingScreen->TitleLoadingScreen (0)',)
         login = 'TitleLoadingScreen->ol_OnlineEntry (0)'
         modal = 'Selection Box 2->Selection Box 2 (0)'
+        explorer = ('TitleLoadingScreen->BootFlowConfig (8)', modal)
         if fresh:
-            title += ('TitleLoadingScreen->BootFlowConfig (1)', login, 'TitleLoadingScreen->BootFlowConfig (8)',
-                      modal, 'TitleLoadingScreen->GameModesMain (0)')
+            title += ('TitleLoadingScreen->BootFlowConfig (1)', login,
+                      'Online Icons->Online Icons (0)', 'Online Icons->Online Icons (0)')
+            title += ('TitleLoadingScreen->BootFlowConfig (4)',) if after_network else explorer
         else:
             title += (login, 'TitleLoadingScreen->GameModesMain (60)', modal)
-        timeline = title + ('TitleLoadingScreen->TeamSelect (0)', 'TitleLoadingScreen->StadiumSelect (0)')
+        timeline = ('TitleLoadingScreen->TeamSelect (0)', 'TitleLoadingScreen->StadiumSelect (0)')
         if fresh:
             timeline += ('TitleLoadingScreen->SelectStarter (0)', 'TitleLoadingScreen->PreGameLineup (0)')
         timeline += ('LaunchGame->StartingLineup (0)', 'PresSkip->PresSkip (0)')
         if scorebar:
             timeline += ('Scorebar->Scorebar (0)',)
         path = self.sandbox / 'game.log'
-        path.write_text(''.join(f'uiEngine: Entering screen: [{event}]\n' for event in timeline), encoding='ascii')
+
+        def emit(events):
+            with path.open('a', encoding='ascii') as log:
+                for event in events:
+                    log.write(f'uiEngine: Entering screen: [{event}]\n')
+
+        emit(title if fresh else title + timeline)
         now = 0
+        dialog_at = None
 
         def sleep(seconds):
-            nonlocal now
+            nonlocal now, dialog_at
             now += seconds
+            if dialog_at is not None and now >= dialog_at:
+                emit((modal,))
+                dialog_at = None
 
         progress = []
         buttons = []
+
+        def press(button, _):
+            nonlocal dialog_at
+            buttons.append(button)
+            if not fresh or len(buttons) < 7:
+                return
+            if len(buttons) > 8:
+                if isinstance(after_network, tuple):
+                    self.fail('sent input after entering the tutorial')
+                decline = 11 if after_network == 'explorer' else 10
+                if after_network not in ('main', 'superseded') and len(buttons) == decline:
+                    self.assertEqual(buttons[-2:], ['down', 'cross'])
+                    emit(('TitleLoadingScreen->GameModesMain (0)',) + timeline)
+                return
+            if not after_network:
+                return
+            if len(buttons) == 7:
+                # The network error can arrive later than the old six-second retry.
+                dialog_at = now + (8 if after_network == 'main' else .2)
+            elif len(buttons) == 8:
+                self.assertIsNone(dialog_at, 'confirmed before the dialog appeared')
+                self.assertEqual(button, 'cross')
+                if after_network == 'main':
+                    emit(('TitleLoadingScreen->GameModesMain (59)', 'TitleLoadingScreen->GameModesMain (60)') + timeline)
+                elif after_network == 'explorer':
+                    emit(explorer)
+                elif after_network == 'superseded':
+                    emit((explorer[0], 'TitleLoadingScreen->GameModesMain (0)') + timeline)
+                elif isinstance(after_network, tuple):
+                    emit(after_network)
+
         with patch('prewarm26.time.monotonic', side_effect=lambda: now), patch('prewarm26.time.sleep', side_effect=sleep):
-            field_route(path, lambda: None, lambda button, _: buttons.append(button),
-                        lambda message: progress.append((now, message)))
+            field_route(path, lambda: None, press, lambda message: progress.append((now, message)))
         return progress, now, buttons
 
     def test_waits_two_minutes_on_the_field(self):
@@ -136,6 +178,37 @@ class PrewarmTest(unittest.TestCase):
         self.assertEqual(buttons[:10], ['cross', 'down', 'down', 'down', 'down', 'down', 'cross',
                                        'cross', 'down', 'cross'])
         self.assertIn('first two minutes', progress[-1][1])
+
+    def test_fresh_profile_dismisses_network_dialog_before_options_explorer(self):
+        progress, _, buttons = self.run_recipe(scorebar=True, fresh=True, after_network='explorer')
+        self.assertEqual(buttons[7:14], ['cross', 'cross', 'down', 'cross', 'down', 'down', 'cross'])
+        self.assertIn('first two minutes', progress[-1][1])
+
+    def test_network_dialog_can_go_straight_to_main_menu(self):
+        _, _, buttons = self.run_recipe(scorebar=True, fresh=True, after_network='main')
+        self.assertEqual(buttons[7:11], ['cross', 'down', 'down', 'cross'])
+
+    def test_declines_options_explorer_under_network_error_without_reentry(self):
+        progress, _, buttons = self.run_recipe(scorebar=True, fresh=True, after_network='unchanged')
+        self.assertEqual(buttons[7:13], ['cross', 'down', 'cross', 'down', 'down', 'cross'])
+        self.assertIn('first two minutes', progress[-1][1])
+
+    def test_already_open_main_menu_supersedes_explorer(self):
+        _, _, buttons = self.run_recipe(scorebar=True, fresh=True, after_network='superseded')
+        self.assertEqual(buttons[7:11], ['cross', 'down', 'down', 'cross'])
+
+    def test_unexpected_tutorial_stops_without_more_input(self):
+        # Both traces start practice at StadiumSelect 11. Also catch a partial
+        # log beginning at either OnRamp panel, before the repeating modal.
+        for events in (
+            ('TitleLoadingScreen->StadiumSelect (11)', 'LaunchGame->LaunchGame (0)',
+             'LaunchGame->StartingLineup (0)'),
+            ('PM_Main_Alternate->PM_Main_Alternate (27)', 'PM_Main_Alternate->OnRamp_Panels (1)'),
+            ('PM_Main_Alternate->BootFlowConfig (0)', 'PM_Main_Alternate->OnRamp_Panels (0)',
+             'Selection Box 2->Selection Box 2 (0)'),
+        ):
+            with self.subTest(events=events), self.assertRaisesRegex(ValueError, 'Options Explorer tutorial'):
+                self.run_recipe(scorebar=True, fresh=True, after_network=events)
 
     def load_guard(self):
         spec = importlib.util.spec_from_file_location('prewarm_guard', ROOT / 'anykyty/scripts/launch.py')

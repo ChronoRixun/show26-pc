@@ -55,9 +55,11 @@ SDLButton:b = Cross
 
 On the left, use the controller button by its Xbox position: `a`, `b`, `x`, `y`, `leftshoulder`, `rightshoulder`, `leftstick`, `rightstick`, `back`, `start`, `dpup`, `dpdown`, `dpleft` or `dpright`. On the right, put the PlayStation button it should press: `Cross`, `Circle`, `Triangle`, `Square`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, `Options`, `Up`, `Down`, `Left`, `Right`, or `NONE` to turn it off. Keyboard keys can be rebound the same way, for example `Square = F`. Press F1 in the game to reload the file. The triggers can't be swapped this way. The game's own controller settings work as well.
 
-## Optional shader prewarm
+## Automatic shader preparation
 
-Add `--prewarm` before `offline` or `online` in your Play command to warm an empty cache before the normal title menu opens. Keep your usual `--run`, `--import-cache` and render options. Play runs an isolated offline Exhibition using your prepared installation, with progress in the terminal. Allow several minutes and at least 16 GiB of free RAM. The warm-up saves its cache locally after it reaches the field and spends two minutes there. Stadiums, lighting and modes outside that session can still compile new shaders. On a brand-new save the warm-up can stop at the first-boot setup screens; play past them once, then use `--prewarm`.
+On the first start with the optional pipeline manifest, the runtime prepares shaders automatically from your own game files. The manifest is for PPSA30630 version 01.018.000. It holds shader fingerprints and pipeline settings only, no game code or assets. Coverage was tested on the 720p Exhibition route. Other stadiums, lighting and modes can still compile new shaders.
+
+Play skips the guarded offline warm-up when this manifest is staged. For packages without it, add `--prewarm` before `offline` or `online` in your Play command to warm an empty cache before the normal title menu opens. Keep your usual `--run`, `--import-cache` and render options. Play runs an isolated offline Exhibition using your prepared installation, with progress in the terminal. Allow several minutes and at least 16 GiB of free RAM. The warm-up saves its cache locally after it reaches the field and spends two minutes there. Stadiums, lighting and modes outside that session can still compile new shaders. On a brand-new save the warm-up can stop at the first-boot setup screens; play past them once, then use `--prewarm`.
 
 ## Optional Diamond Dynasty cards
 

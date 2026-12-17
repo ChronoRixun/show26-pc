@@ -76,7 +76,11 @@ class ScreenLog:
         lines, newline, _ = data.rpartition(b'\n')
         if newline:
             self.offset += len(lines) + 1
-            self.events.extend(SCREEN_EVENT.findall(lines))
+            for found, current_state in SCREEN_EVENT.findall(lines):
+                if found == b'OnRamp_Panels' or (found, current_state) == (b'StadiumSelect', b'11'):
+                    raise ValueError('prewarm entered the Options Explorer tutorial '
+                                     f'({found.decode()} state {current_state.decode()})')
+                self.events.append((found, current_state))
             self.events = self.events[-256:]
         for index, (found, current_state) in enumerate(self.events):
             if (found, None) in choices or (found, current_state) in choices:
@@ -94,7 +98,7 @@ def field_route(game_log, check, press, progress):
         while time.monotonic() < deadline:
             check()
             if event := screens.take((screen, state), *also):
-                return event[0]
+                return event
             if advance and time.monotonic() >= next_press:
                 press('cross', 600)
                 next_press = time.monotonic() + advance
@@ -113,15 +117,29 @@ def field_route(game_log, check, press, progress):
 
     progress('Opening Exhibition Classic')
     wait_for(b'TitleLoadingScreen', 240, advance=5)
-    first = wait_for(b'ol_OnlineEntry', 110, b'0', also=((b'BootFlowConfig', b'1'),), advance=7)
+    setup = (b'BootFlowConfig', b'1')
+    # State 4 is Options Explorer underneath the offline network error.
+    # Dismissing the overlay need not re-enter the screen as state 8.
+    network = (b'BootFlowConfig', b'4')
+    explorer = (b'BootFlowConfig', b'8')
+    dialog = (b'Selection Box 2', b'0')
+    main = (b'GameModesMain', None)
+    menus = (main, explorer)
+    first = wait_for(b'ol_OnlineEntry', 110, b'0', also=(setup, network, *menus), advance=7)
 
-    def dismiss_dialog():
+    def dismiss_dialog(*interrupts):
         wait(3)
-        if screens.poll(b'Selection Box 2'):
-            press('cross', 350)
-            wait(4)
+        event = screens.take(dialog, *interrupts)
+        if event != dialog:
+            return event
+        if interrupts and (menu := screens.take(*interrupts)):
+            return menu
+        press('cross', 350)
+        wait(4)
+        if interrupts:
+            return screens.take(*interrupts)
 
-    if first == b'BootFlowConfig':
+    if first == setup:
         wait(2)
         press('cross', 180)
         wait(3)
@@ -129,16 +147,32 @@ def field_route(game_log, check, press, progress):
             press('down', 180)
             wait(1)
         press('cross', 180)
-        wait_for(b'ol_OnlineEntry', 90, b'0')
-        menu = wait_for(b'GameModesMain', 90, b'60', also=((b'GameModesMain', b'0'), (b'BootFlowConfig', b'8')))
-        if menu == b'BootFlowConfig':
-            dismiss_dialog()
-            press('down', 180)
-            wait(1)
+        first = wait_for(b'ol_OnlineEntry', 90, b'0', also=(network, *menus))
+    menu = first
+    if menu[0] == b'ol_OnlineEntry':
+        menu = wait_for(b'GameModesMain', 90, also=(explorer, network))
+    if menu == network:
+        menu = wait_for(dialog[0], 90, dialog[1], also=menus)
+        if menu == dialog:
+            wait(3)
+            menu = screens.take(*menus)
+            if menu is None:
+                press('cross', 350)
+                wait(4)
+                # No re-entry means the same Explorer screen is still open.
+                # Never dismiss the state 4 overlay twice.
+                menu = screens.take(*menus)
+    if menu == explorer:
+        menu = dismiss_dialog(main)
+    if menu is None:
+        press('down', 180)
+        wait(1)
+        menu = screens.take(main)
+        if menu is None:
             press('cross', 180)
-            wait_for(b'GameModesMain', 45, b'0', also=((b'GameModesMain', b'60'),))
-    else:
-        wait_for(b'GameModesMain', 45, b'60')
+    # A transitional menu (e.g. 59) stops setup input before it is navigable.
+    if menu is None or menu[1] not in (b'0', b'60'):
+        wait_for(b'GameModesMain', 45, b'0', also=((b'GameModesMain', b'60'),))
     dismiss_dialog()
     for _ in range(2):
         press('down', 180)
@@ -165,7 +199,7 @@ def field_route(game_log, check, press, progress):
     confirm = ((b'SelectStarter', None), (b'PreGameLineup', None))
     panel = wait_for(b'StartingLineup', 140, also=confirm)
     for index, (screen, _) in enumerate(confirm):
-        if panel == screen:
+        if panel[0] == screen:
             wait(3)
             press('cross', 350)
             panel = wait_for(b'StartingLineup', 140, also=confirm[index + 1:])

@@ -115,6 +115,70 @@ class PersistentInstallTest(unittest.TestCase):
             (cache / 'PPSA30630.bin').write_bytes(b'warm cache')
         return caches
 
+    def pipeline_package(self):
+        root = self.dump.parent
+        (root / 'show26-package.json').write_text('{}')
+        shutil.copyfile(self.relinker, root / 'relinker.exe')
+        source = root / prep.PIPELINE_MEMBER
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b'pipeline fixture')
+        digest = prep.sha256(source)
+        self.enterContext(patch.multiple(prep, PACKAGED=True, PIPELINE_SHA256=digest,
+                                         ONLINE_PATCHES=(), MENU_PATCHES=()))
+        sums = root / 'SHA256SUMS.txt'
+        sums.write_text(f'{digest}  {prep.PIPELINE_MEMBER}\n', encoding='ascii')
+        return source, sums
+
+    def test_pipeline_install_repair_peer_and_upgrade(self):
+        source, sums = self.pipeline_package()
+        self.prepare(h2h=True)
+        self.prepare(verify=True)
+        run = self.install.run
+        paths = [run / prep.PIPELINE_ASSET, run / 'peer' / prep.PIPELINE_ASSET]
+        stamp = json.loads((run / prep.STAMP).read_text())
+        self.assertEqual(stamp['inputs']['pipeline_sha256'], prep.PIPELINE_SHA256)
+        for path in paths:
+            self.assertEqual(stamp['files'][path.relative_to(run).as_posix()], prep.PIPELINE_SHA256)
+            self.assertEqual(path.read_bytes(), source.read_bytes())
+        caches = self.seed_shader_caches()
+        paths[0].unlink()
+        paths[1].write_bytes(b'damaged')
+        with self.assertRaisesRegex(ValueError, 'pipeline'):
+            self.prepare(verify=True)
+        self.prepare()
+        self.prepare(verify=True)
+        self.assertTrue(all(path.read_bytes() == source.read_bytes() for path in paths))
+        source.unlink()
+        sums.write_text('')
+        self.prepare('0.1.8')
+        self.prepare('0.1.8', verify=True)
+        self.assertTrue(all(not path.exists() for path in paths))
+        self.assertTrue(all((cache / 'PPSA30630.bin').read_bytes() == b'warm cache' for cache in caches))
+        self.assertEqual(self.relink.call_count, 1)
+
+    def test_pipeline_requires_exact_dump_and_packaged_inventory(self):
+        source, sums = self.pipeline_package()
+        for title, version in (('OTHER', prep.VERSION), (prep.TITLE, '01.017.000')):
+            with self.subTest(title=title, version=version):
+                self.assertIsNone(prep.packaged_pipeline(dict(title=title, version=version)))
+        row = sums.read_text()
+        for text in ('', row * 2, '0' * 64 + row[64:]):
+            sums.write_text(text)
+            with self.assertRaisesRegex(ValueError, 'inventory'):
+                self.prepare()
+        sums.write_text(row)
+        source.write_bytes(b'wrong bytes')
+        with self.assertRaisesRegex(ValueError, 'inventory'):
+            self.prepare()
+        sums.write_text(f'{prep.sha256(source)}  {prep.PIPELINE_MEMBER}\n')
+        with self.assertRaisesRegex(ValueError, 'inventory'):
+            self.prepare()
+        sums.write_text(row)
+        source.unlink()
+        with self.assertRaisesRegex(ValueError, 'inventory'):
+            self.prepare()
+        self.relink.assert_not_called()
+
     def test_unchanged_inputs_write_nothing_and_do_not_relink(self):
         self.prepare()
         key = self.install.selection()['input_key']

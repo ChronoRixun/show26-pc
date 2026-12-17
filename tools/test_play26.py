@@ -454,6 +454,35 @@ class UpscaleDefaultTest(unittest.TestCase):
                 self.assertEqual(self.environment('rcas', 0, guarded)['ANYPS5_UPSCALE'], 'rcas')
                 self.assertEqual(self.environment('None', 0, guarded)['ANYPS5_UPSCALE'], 'none')
 
+    def test_pinned_pipeline_skips_both_prewarm_modes_and_checks_staged_bytes(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / play26.PIPELINE_ASSET
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b'fixture')
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        with (
+            patch.object(play26, 'PIPELINE_SHA256', digest),
+            patch.object(play26, 'read_setup', return_value={'dump': str(root), 'pipeline_sha256': digest}),
+            patch.object(play26, 'check_lane'),
+            patch.object(play26, 'lock_lane', return_value=nullcontext()),
+            patch.object(play26, 'bind_play_lifetime'),
+            patch.object(play26, 'readback_requested', return_value=False),
+            patch.object(play26, 'prewarm_shaders') as prewarm,
+            patch.object(play26, 'launch_session') as launch,
+        ):
+            args = (True, None, None, False, 0, None, None, None, None)
+            play26.play_selected(root, 'prewarm', *args)
+            launch.assert_not_called()
+            play26.play_selected(root, 'offline', *args, prewarm=True)
+            play26.play_selected(root, 'online', *args, prewarm=True)
+            play26.play_selected(root, 'offline', *args)
+            self.assertEqual(launch.call_count, 3)
+            prewarm.assert_not_called()
+            path.write_bytes(b'wrong bytes')
+            with self.assertRaisesRegex(ValueError, 'repair'):
+                play26.play_selected(root, 'offline', *args)
+            self.assertEqual(launch.call_count, 3)
+
     def test_sessions_and_prewarm_get_the_render_size(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         game = Mock(**{'poll.return_value': 0})
