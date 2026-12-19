@@ -1,0 +1,100 @@
+diff --git a/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index dbf13fd2752c429c17c46e31c7199409f3611098..bee7d5dc5009796569d6e2ca83a9282ba2cdbf54 100644
+--- a/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -3112,10 +3112,17 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc,
+ 	}
+ 	switch (desc.type) {
+ 		case BindingType::Texture: break;
+-		case BindingType::Storage:
++		case BindingType::Storage: {
+ 			CommitGpuWrite(image);
+-			TrackImageDownload(id, image);
++			const auto& info = image.info;
++			if (info.tile_mode == Prospero::TileMode::kStandard256B && info.data.size >= LazyReadbackBytes &&
++			    info.resources.levels == 1 && info.resources.layers == 1 && !info.IsBlock() && CanDownload(image)) {
++				ArmLazyReadback(image);
++			} else {
++				TrackImageDownload(id, image);
++			}
+ 			break;
++		}
+ 		default: EXIT("TextureCache: invalid texture binding\n");
+ 	}
+ 	return image.FindView(desc.view_info, caller);
+diff --git a/core/libs/prx/libSceAgcDriver/KytyShim/tests/ImageWriteBackAlias.cpp b/core/libs/prx/libSceAgcDriver/KytyShim/tests/ImageWriteBackAlias.cpp
+index 010abc2bb435efde1a5be9d45e20b4bb9cd6bbf3..bf6f2f2dc974b7de9fb679d2b3b3d61e15323805 100644
+--- a/core/libs/prx/libSceAgcDriver/KytyShim/tests/ImageWriteBackAlias.cpp
++++ b/core/libs/prx/libSceAgcDriver/KytyShim/tests/ImageWriteBackAlias.cpp
+@@ -27,6 +27,13 @@ struct BufferCacheTestAccess {
+ };
+ 
+ struct TextureCacheTestAccess {
++	static bool ReadFault(TextureCache& cache, ImageId id, uint64_t address) {
++		const auto& image = cache.GetImage(id);
++		if (!cache.ReadbackArmedIn(image, address, 1)) return false;
++		cache.FlushLazyImages(std::array {std::pair {id, image.serial}});
++		return !cache.ReadbackArmedIn(image, address, 1);
++	}
++
+ 	static ImageId Create(TextureCache& cache, const ImageInfo& info) {
+ 		Common::ScopedLock lock {cache.m_lock};
+ 		return cache.InsertImage(info);
+@@ -550,6 +557,47 @@ const char* CheckSharedBackingFill(GraphicContext& graphics) {
+ 	return failure;
+ }
+ 
++const char* CheckTiledStorageReadback(GraphicContext& graphics, uint64_t address) {
++	RenderContext renderer(graphics);
++	CommandProcessor producer(renderer, 0);
++	producer.Reset();
++	auto& scheduler = renderer.GetCommandScheduler();
++	auto& textures = renderer.GetTextureCache();
++	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
++
++	TextureCache::ImageDesc desc;
++	auto& info = desc.info;
++	info.data.address = address;
++	info.pixel_format = vk::Format::eR8G8B8A8Unorm;
++	info.guest_format = Prospero::BufferFormat::k8_8_8_8UNorm;
++	info.extent = vk::Extent3D {512, 256, 1};
++	info.tile_mode = Prospero::TileMode::kStandard256B;
++	info.UpdateSize();
++	desc.type = TextureCache::BindingType::Storage;
++	desc.view_info.format = info.pixel_format;
++	desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
++	const auto id = textures.FindImage(desc);
++	if (!id || !textures.FindTexture(id, desc)) return "could not bind tiled storage";
++	auto& image = textures.GetImage(id);
++	const auto native = scheduler.Current().Handle();
++	image.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {}, native);
++	const vk::ClearColorValue clear {std::array<float, 4> {1.f, 0.f, 1.f, 1.f}};
++	const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
++	native.clearColorImage(image.backing.image, vk::ImageLayout::eTransferDstOptimal, &clear, 1, &range);
++	const auto tick = scheduler.CurrentTick();
++	scheduler.Wait(tick);
++	scheduler.WaitPriorityOperations(tick);
++	const auto last = info.data.End() - sizeof(uint32_t);
++	if (!TextureCacheTestAccess::ReadFault(textures, id, last)) {
++		return "retained tiled storage write did not arm and service a guest read";
++	}
++	uint32_t value = 0;
++	if (!Libs::LibKernel::Memory::TryReadBacking(last, &value, sizeof(value)) || value != 0xffff00ffu) {
++		return "guest backing did not receive the tiled storage write";
++	}
++	return nullptr;
++}
++
+ const char* CheckWriteBackOrder(GraphicContext& graphics, uint64_t address) {
+ 	RenderContext renderer(graphics);
+ 	CommandProcessor producer(renderer, 0);
+@@ -1181,6 +1229,9 @@ extern "C" int RunKytyImageWriteBackAliasTest() {
+ 			const auto aligned = (mapped + MultisampleAlignment - 1) & ~(MultisampleAlignment - 1);
+ 			failure = CheckLargerRequestOverInvalidatedWrites(graphics, aligned, MultisampleGuestBytes,
+ 			                                                  SwappedBytes, Bytes, 4);
++			if (failure == nullptr) {
++				failure = CheckTiledStorageReadback(graphics, aligned + 256);
++			}
+ 			if (sceKernelMunmap(mapped, Mapped) != 0 && failure == nullptr) {
+ 				failure = "could not unmap the multisample backing";
+ 			}

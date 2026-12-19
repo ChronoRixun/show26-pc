@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 import play26
 from play26 import online_box_score_names
-from prepare26 import BOX_SCORE_HOOK
+from prepare26 import BOX_SCORE_HOOK, FILE_LIST, STAMP, START_FILE, damaged_game_files, listed_game_files, missing_at_start
 
 
 class PreparedAssetsTest(unittest.TestCase):
@@ -21,6 +21,7 @@ class PreparedAssetsTest(unittest.TestCase):
         with (
             patch.object(play26, 'read_setup', return_value={'render_height': 900}),
             patch.object(play26, 'check_lane') as preflight,
+            patch.object(play26, 'check_game_start'),
             patch.object(play26, 'dry_run') as dry_run,
         ):
             root = Path(tempfile.gettempdir()).resolve()
@@ -46,6 +47,179 @@ class PreparedAssetsTest(unittest.TestCase):
             play26.check_lane(root, 'a', image, False)
 
 
+class GameFilesTest(unittest.TestCase):
+    SHADER = 'PS5/SHADERS/BANK_STANDARD/BLOOM.FXBPS5'
+    OTHER = 'CROSS/AI/TABLE.BIN'
+    MODULE = 'PS5/SCE_MODULE/LIBC.PRX'
+
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='Show 26 é '))).resolve()
+        self.dump, self.run = self.tmp / 'dump', self.tmp / 'run'
+        self.names = [START_FILE, self.SHADER, self.OTHER, self.MODULE, 'sce_sys/param.json', 'CHANGELIST.TXT']
+        for name in self.names:
+            file = self.dump / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(name.encode() * 3)
+        self.list = self.run / 'app0' / FILE_LIST
+        self.list.parent.mkdir(parents=True)
+        self.list.write_bytes(self.listing({name: len(name) * 3 for name in self.names}))
+        self.setup = {'dump': str(self.dump)}
+        self.targets = [self.dump / 'PS5', self.dump / 'CROSS']
+        (self.run / STAMP).write_text(json.dumps({'junctions': {p.name: str(p) for p in self.targets}}), encoding='utf-8')
+
+    @staticmethod
+    def listing(files):
+        return b'%d\0%d\0' % (len(files), 133) + b''.join(
+            (b'\r' if i else b'') + name.encode() + b'\0%d\0' % size for i, (name, size) in enumerate(files.items())) + b'\r'
+
+    def play_after_exit(self, code):
+        process = Mock(pid=1, returncode=code, **{'poll.return_value': code})
+        with (patch.object(play26, 'read_setup', return_value=self.setup), patch.object(play26, 'check_lane'),
+              patch.object(play26, 'lock_lane', return_value=nullcontext()), patch.object(play26, 'bind_play_lifetime'),
+              patch.object(play26, 'readback_requested', return_value=False), patch.object(play26, 'stop_process'),
+              patch.object(play26, 'start_game', return_value=process) as started):
+            try:
+                play26.play(self.run, 'offline')
+            finally:
+                self.started = started.called
+
+    def test_complete_folder_is_accepted(self):
+        self.assertEqual(missing_at_start(self.dump, self.targets), [])
+        self.assertEqual(damaged_game_files(self.dump, listed_game_files(self.list)), [])
+        self.play_after_exit(0)
+        self.assertTrue(self.started)
+
+    def test_missing_start_file_stops_play_and_is_named(self):
+        (self.dump / START_FILE).unlink()
+        with self.assertRaises(ValueError) as raised:
+            self.play_after_exit(0)
+        self.assertFalse(self.started)
+        self.assertIn(f'{START_FILE} (missing)', str(raised.exception))
+        self.assertIn(str(self.dump), str(raised.exception))
+        self.assertIn('press Play again', str(raised.exception))
+
+    def test_empty_or_unreadable_start_file_stops_play(self):
+        (self.dump / START_FILE).write_bytes(b'')
+        self.assertEqual(missing_at_start(self.dump, self.targets), [(START_FILE, 'cannot be read')])
+        with patch.object(Path, 'open', side_effect=PermissionError):
+            self.assertEqual(missing_at_start(self.dump, self.targets), [(START_FILE, 'cannot be read')])
+
+    def test_wrong_size_start_file_stops_play(self):
+        original = (self.dump / START_FILE).read_bytes()
+        for content in (original[:-1], original + b'x'):
+            with self.subTest(size=len(content)):
+                (self.dump / START_FILE).write_bytes(content)
+                with self.assertRaises(ValueError) as raised:
+                    self.play_after_exit(0)
+                self.assertFalse(self.started)
+                self.assertIn(f'{START_FILE} (wrong size)', str(raised.exception))
+        (self.dump / START_FILE).write_bytes(original)
+        self.play_after_exit(0)
+        self.assertTrue(self.started)
+
+    def test_unreadable_list_does_not_stop_play(self):
+        self.list.write_bytes(b'not a list')
+        self.play_after_exit(0)
+        self.assertTrue(self.started)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows junctions')
+    def test_lost_folder_behind_a_junction_stops_play(self):
+        link = self.run / 'app0' / 'PS5'
+        subprocess.run(['cmd', '/c', 'mklink', '/J', link, self.targets[0]], check=True, capture_output=True)
+        (self.dump / 'PS5').rename(self.dump / 'moved')
+        self.assertEqual(link.resolve(), self.targets[0])  # why the junction check alone does not notice
+        with self.assertRaisesRegex(ValueError, r'PS5 \(folder missing or cannot be opened\)'):
+            self.play_after_exit(0)
+        self.assertFalse(self.started)
+
+    def test_crash_names_damaged_files_and_keeps_the_code(self):
+        (self.dump / self.OTHER).unlink()
+        (self.dump / self.SHADER).write_bytes(b'short')
+        with self.assertRaises(ValueError) as raised:
+            self.play_after_exit(3221225477)
+        message = str(raised.exception)
+        self.assertIn(f'{self.OTHER} (missing)', message)
+        self.assertIn(f'{self.SHADER} (wrong size)', message)
+        self.assertIn('side a exited with code 3221225477', message)
+
+    def test_crash_with_complete_files_keeps_the_original_error(self):
+        with patch('builtins.print') as printed, self.assertRaisesRegex(ValueError, '^side a exited with code 5'):
+            self.play_after_exit(5)
+        self.assertTrue(any('none are missing' in str(call) for call in printed.call_args_list))
+
+    def test_a_failed_check_never_hides_the_crash(self):
+        for content in (b'', b'not a list', b'2\x00133\0A/B\x001\0\r', b'1\x00133\0A/B\0x\0\r'):
+            with self.subTest(content=content):
+                self.list.write_bytes(content)
+                with self.assertRaisesRegex(ValueError, '^side a exited with code 5'):
+                    self.play_after_exit(5)
+
+    def test_files_that_differ_between_dump_tools_are_ignored(self):
+        for name in (self.MODULE, 'sce_sys/param.json', 'CHANGELIST.TXT'):
+            (self.dump / name).write_bytes(b'decrypted')
+        self.assertEqual(damaged_game_files(self.dump, listed_game_files(self.list)), [])
+
+    def test_unreadable_shader_is_reported_after_a_crash(self):
+        with patch('prepare26.read_problem', side_effect=lambda path: 'cannot be read' if path.name == 'BLOOM.FXBPS5' else None):
+            self.assertEqual(damaged_game_files(self.dump, listed_game_files(self.list)), [(self.SHADER, 'cannot be read')])
+
+    def warning(self):
+        with patch('builtins.print') as printed, patch.object(play26, 'damaged_game_files',
+                                                              side_effect=play26.damaged_game_files) as scan:
+            self.play_after_exit(0)
+        self.assertTrue(self.started)
+        lines = [call.args[0] for call in printed.call_args_list if call.args]
+        return [line for line in lines if line.startswith('Warning: ')], scan.call_count
+
+    def test_missing_or_wrong_size_files_warn_and_play_continues(self):
+        (self.dump / self.OTHER).unlink()
+        (self.dump / self.SHADER).write_bytes(b'short')
+        for _ in range(2):  # an unfixed folder is checked and reported every time
+            (line,), scans = self.warning()
+            self.assertEqual(scans, 1)
+            self.assertIn(f'{self.OTHER} (missing)', line)
+            self.assertIn(f'{self.SHADER} (wrong size)', line)
+            self.assertIn(str(self.dump), line)
+
+    def test_clean_result_is_reused_until_a_file_disappears(self):
+        self.assertEqual(self.warning(), ([], 1))
+        self.assertEqual(self.warning(), ([], 0))
+        (self.dump / self.OTHER).unlink()
+        lines, scans = self.warning()
+        self.assertEqual((len(lines), scans), (1, 1))
+        (self.dump / self.OTHER).write_bytes(self.OTHER.encode() * 3)
+        self.assertEqual(self.warning(), ([], 1))
+        self.assertEqual(self.warning(), ([], 0))
+
+    def test_clean_result_expires_and_a_damaged_record_is_ignored(self):
+        self.warning()
+        record = self.run / play26.GAME_FILES_CHECKED
+        for text in ('', '[]', '{}', json.dumps({**json.loads(record.read_text()), 'checked': time.time() - 8 * 86400}),
+                     json.dumps({**json.loads(record.read_text()), 'checked': time.time() + 86400})):
+            with self.subTest(text=text[:12]):
+                record.write_text(text, encoding='utf-8')
+                self.assertEqual(self.warning(), ([], 1))
+
+    def test_a_locked_record_never_stops_play(self):
+        self.warning()
+        (self.dump / self.OTHER).unlink()
+        with patch.object(Path, 'unlink', side_effect=PermissionError):
+            lines, _ = self.warning()
+        self.assertEqual(len(lines), 1)
+        (self.dump / self.OTHER).write_bytes(self.OTHER.encode() * 3)
+        with patch.object(Path, 'write_text', side_effect=PermissionError):
+            self.assertEqual(self.warning()[0], [])
+
+    def test_a_failed_warning_check_never_stops_play(self):
+        self.list.write_bytes(b'not a list')
+        self.assertEqual(self.warning(), ([], 0))
+
+    def test_long_lists_are_shortened(self):
+        text = play26.file_problems([(f'A/{i}', 'missing') for i in range(8)])
+        self.assertIn('A/4 (missing), and 3 more', text)
+        self.assertNotIn('A/5', text)
+
+
 class ReadyReceiptTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -57,8 +231,11 @@ class ReadyReceiptTest(unittest.TestCase):
         (self.tmp / 'show26-package.json').write_bytes(self.manifest)
         (self.tmp / 'SHA256SUMS.txt').write_bytes(self.sums)
         self.enterContext(patch.object(play26, 'ROOT', self.tmp))
-        self.enterContext(patch.object(play26, 'read_setup', return_value={'h2h': True}))
+        self.enterContext(patch.object(play26, 'read_setup',
+                                        return_value={'h2h': True, 'dump': str(self.tmp / 'dump')}))
         self.enterContext(patch.object(play26, 'check_lane'))
+        self.enterContext(patch.object(play26, 'check_game_start'))
+        self.enterContext(patch.object(play26, 'warn_about_game_files'))
         self.enterContext(patch.object(play26, 'lock_lane', return_value=nullcontext()))
         self.enterContext(patch.object(play26, 'bind_play_lifetime'))
         self.enterContext(patch.object(play26, 'readback_requested', return_value=False))
@@ -363,6 +540,8 @@ class PlayGoEnvironmentTest(unittest.TestCase):
                 patch.dict(os.environ, {variable: '1000'}),
                 patch.object(play26, 'read_setup', return_value={'dump_metadata': metadata}),
                 patch.object(play26, 'check_lane'),
+                patch.object(play26, 'check_game_start'),
+                patch.object(play26, 'warn_about_game_files'),
                 patch.object(play26, 'lock_lane', return_value=nullcontext()),
                 patch.object(play26, 'bind_play_lifetime'),
                 patch.object(play26, 'readback_requested', return_value=False),
@@ -464,6 +643,8 @@ class UpscaleDefaultTest(unittest.TestCase):
             patch.object(play26, 'PIPELINE_SHA256', digest),
             patch.object(play26, 'read_setup', return_value={'dump': str(root), 'pipeline_sha256': digest}),
             patch.object(play26, 'check_lane'),
+            patch.object(play26, 'check_game_start'),
+            patch.object(play26, 'warn_about_game_files'),
             patch.object(play26, 'lock_lane', return_value=nullcontext()),
             patch.object(play26, 'bind_play_lifetime'),
             patch.object(play26, 'readback_requested', return_value=False),
@@ -493,6 +674,8 @@ class UpscaleDefaultTest(unittest.TestCase):
                 patch.object(play26, 'read_setup', return_value={}),
                 patch.object(play26, 'prepared_render_height', return_value=height),
                 patch.object(play26, 'check_lane'),
+                patch.object(play26, 'check_game_start'),
+                patch.object(play26, 'warn_about_game_files'),
                 patch.object(play26, 'lock_lane', return_value=nullcontext()),
                 patch.object(play26, 'bind_play_lifetime'),
                 patch.object(play26, 'readback_requested', return_value=False),
@@ -508,6 +691,8 @@ class UpscaleDefaultTest(unittest.TestCase):
                 patch.object(play26, 'read_setup', return_value={}),
                 patch.object(play26, 'prepared_render_height', return_value=height),
                 patch.object(play26, 'check_lane'),
+                patch.object(play26, 'check_game_start'),
+                patch.object(play26, 'warn_about_game_files'),
                 patch.object(play26, 'lock_lane', return_value=nullcontext()),
                 patch.object(play26, 'bind_play_lifetime'),
                 patch.object(play26, 'readback_requested', return_value=False),
@@ -520,6 +705,8 @@ class UpscaleDefaultTest(unittest.TestCase):
             patch.object(play26, 'read_setup', return_value={'dump': str(root)}),
             patch.object(play26, 'prepared_render_height', return_value=720),
             patch.object(play26, 'check_lane'),
+            patch.object(play26, 'check_game_start'),
+            patch.object(play26, 'warn_about_game_files'),
             patch.object(play26, 'lock_lane', return_value=nullcontext()),
             patch.object(play26, 'bind_play_lifetime'),
             patch.object(play26, 'readback_requested', return_value=False),
@@ -639,6 +826,8 @@ play26.HTTPS_PORT = int(sys.argv[4])
 play26.SERVER = root
 play26.read_setup = lambda _: {}
 play26.check_lane = lambda *_: None
+play26.check_game_start = lambda *_: None
+play26.warn_about_game_files = lambda *_: None
 play26.pad = lambda *_: None
 play26.game_command = lambda *_: [sys.executable, '-B', root / ('fake-guard.py' if guarded else 'fake-game.py')]
 play26.play(root, 'online', guarded=guarded, seconds=90)

@@ -19,9 +19,9 @@ import time
 
 from pkg_metadata26 import PLAYGO, PLAYGO_CHUNK_COUNT, PLAYGO_MIN_PACKAGE_CHUNKS_ENV
 from prepare26 import (
-    BASE_IMAGES, DEFAULT_RUN, H2H_IMAGES, HOSTS, PACKAGED, ROOT, RUNTIME, SERVER, STAMP, TITLE, VERSION,
-    PIPELINE_ASSET, PIPELINE_SHA256, RENDER_SIZES, box_score_supported, check_existing, prepared_render_height,
-    render_height_name,
+    BASE_IMAGES, DEFAULT_RUN, FILE_LIST, H2H_IMAGES, HOSTS, PACKAGED, ROOT, RUNTIME, SERVER, STAMP, TITLE, VERSION,
+    PIPELINE_ASSET, PIPELINE_SHA256, RENDER_SIZES, box_score_supported, check_existing, damaged_game_files,
+    START_FILE, game_folder_state, listed_game_files, missing_at_start, prepared_render_height, render_height_name,
 )
 from uniform_cache26 import (
     COMPRESSOR_HASHES, READBACK_SWITCH, SHADER_SELECTION, readback_forced, readback_requested, repair_blank_uniforms,
@@ -38,6 +38,8 @@ from player_name import LOCAL_NAME_ENV, validated_player_name
 LAUNCHER = (RUNTIME / 'tools' if PACKAGED else RUNTIME.parent / 'scripts') / 'launch.py'
 PAD = RUNTIME / 'tools' / 'pad_input.py'
 TEST_ACTIVE = '.test-active.json'
+GAME_FILES_CHECKED = 'logs/game-files-checked.json'
+GAME_FILES_DAYS = 7
 SERVER_PID = '.olserver.pid'
 MENU_SETTLE_SECONDS = 1.0
 MENU_EVENTS = re.compile(
@@ -373,6 +375,71 @@ def read_setup(root):
     except (OSError, KeyError, TypeError, json.JSONDecodeError):
         raise ValueError(f'run prepare26.py first for {root}') from None
     return setup
+
+
+class GameExited(ValueError):
+    """The game process ended with an error code."""
+
+
+def file_problems(problems):
+    shown = ', '.join(f'{name} ({problem})' for name, problem in problems[:5])
+    return shown + (f', and {len(problems) - 5} more' if len(problems) > 5 else '')
+
+
+def check_game_start(root, side, setup):
+    junctions = json.loads((root / STAMP).read_text(encoding='utf-8'))['junctions'].values()
+    dump = Path(setup['dump'])
+    try:
+        size = dict(listed_game_files(lane(root, side) / 'app0' / FILE_LIST)).get(START_FILE)
+    except (OSError, ValueError):
+        size = None  # the warning reports an unreadable list
+    if problems := missing_at_start(dump, junctions, size):
+        raise ValueError(f'The game files are incomplete or damaged: {file_problems(problems)}. Check that the drive is connected, '
+                         f'or copy your complete PS5 app0 folder back to {dump}, then press Play again.')
+
+
+def warn_about_game_files(root, side, setup):
+    """Warn before Play without stopping it. A clean result is reused until a game folder changes or a week passes."""
+    dump = Path(setup['dump'])
+    record = root / GAME_FILES_CHECKED
+    try:
+        files = listed_game_files(lane(root, side) / 'app0' / FILE_LIST)
+        state = game_folder_state(dump, files)
+        now = time.time()
+        try:
+            last = json.loads(record.read_text(encoding='utf-8'))
+            if last['state'] == state and 0 <= now - last['checked'] < GAME_FILES_DAYS * 86400:
+                return
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        problems = damaged_game_files(dump, files, read_shaders=False)
+        if not problems:
+            record.parent.mkdir(exist_ok=True)
+            record.write_text(json.dumps({'state': state, 'checked': now}), encoding='utf-8')
+            print(f'Checked {len(files):,} game files: none are missing or have the wrong size.', flush=True)
+            return
+    except (OSError, ValueError) as reason:
+        print(f'The game files could not be checked: {reason}', file=sys.stderr, flush=True)
+        return
+    with suppress(OSError):
+        record.unlink(missing_ok=True)
+    print(f'Warning: some game files are missing or have the wrong size: {file_problems(problems)}. Parts of the game may '
+          f'look wrong, or it may close. To fix this, copy your complete PS5 app0 folder back to {dump}.', flush=True)
+
+
+def explain_game_exit(root, side, setup, error):
+    """Name damaged game files after a crash. A failed check must not hide the original error."""
+    dump = Path(setup['dump'])
+    try:
+        problems = damaged_game_files(dump, listed_game_files(lane(root, side) / 'app0' / FILE_LIST))
+    except (OSError, ValueError) as reason:
+        print(f'The game files could not be checked: {reason}', file=sys.stderr, flush=True)
+        return error
+    if not problems:
+        print('Checked the game files after the error: none are missing or have the wrong size.', flush=True)
+        return error
+    return GameExited(f'Some game files are missing or damaged, which can make the game close: {file_problems(problems)}. '
+                      f'Copy your complete PS5 app0 folder back to {dump}, then press Play again. ({error})')
 
 
 def lane(root, side):
@@ -880,6 +947,7 @@ def play_selected(root, mode, guarded, seconds, address, dry, render_height, unl
             if (setup['pipeline_sha256'] != PIPELINE_SHA256
                     or not file_matches(entry(lane(root, side), PIPELINE_ASSET), PIPELINE_SHA256)):
                 raise ValueError('run Prepare again to repair the packaged pipeline manifest')
+    check_game_start(root, sides[0], setup)
     show_box_names = mode == 'online' and online_box_score_names(root, setup, box_score_names)
     if dry:
         dry_run(root, sides, 'offline' if mode == 'prewarm' else mode, image, local, guarded, seconds, address,
@@ -889,6 +957,7 @@ def play_selected(root, mode, guarded, seconds, address, dry, render_height, unl
         for side in sides:
             locks.enter_context(lock_lane(lane(root, side)))
         bind_play_lifetime()
+        warn_about_game_files(root, sides[0], setup)
         if readback_requested():
             folders = [lane(root, side) for side in sides]
             if all(readback_supported(folder) for folder in folders):
@@ -915,10 +984,13 @@ def play_selected(root, mode, guarded, seconds, address, dry, render_height, unl
                 print(f'Shader prewarm skipped: {error}', file=sys.stderr, flush=True)
             if mode == 'prewarm':
                 return
-        launch_session(root, sides, mode, image, local, guarded, seconds, address,
-                       unlock_all_cards=unlock_all_cards, show_box_names=show_box_names,
-                       import_cache=import_cache, art_key=art_key, receipt=receipt,
-                       playgo_min_package_chunks=playgo.get('min_package_chunks'), render_height=render_height)
+        try:
+            launch_session(root, sides, mode, image, local, guarded, seconds, address,
+                           unlock_all_cards=unlock_all_cards, show_box_names=show_box_names,
+                           import_cache=import_cache, art_key=art_key, receipt=receipt,
+                           playgo_min_package_chunks=playgo.get('min_package_chunks'), render_height=render_height)
+        except GameExited as error:
+            raise explain_game_exit(root, sides[0], setup, error) from None
 
 
 def require_free_test_port():
@@ -1068,7 +1140,7 @@ def launch_session(root, sides, mode, image, local, guarded, seconds, address, *
                 raise ValueError(f'local server exited. See {logs / "server.log"}')
             for side, process in active:
                 if process.poll() not in (None, 0):
-                    raise ValueError(f'side {side} exited with code {process.returncode}. See {logs}')
+                    raise GameExited(f'side {side} exited with code {process.returncode}. See {logs}')
             if all(process.poll() == 0 for _, process in active):
                 return
             if receipt is not None:

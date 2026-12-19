@@ -1,7 +1,7 @@
 """Prepare a local Windows run from an extracted Show 26 app0."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -64,6 +64,9 @@ OPTIONAL_ASSET_DIRS = ('_DUPLEX_', 'fakelib')
 ASSET_FILES = (AMPR_INDEX, 'eboot.bin', 'FILELIST_PS5.BIN')
 FRONTEND_OVERLAY = 'servers_local.xml'
 CERT_FILES = ('ca.pem', 'ca.key', 'server.pem', 'server.key')
+# The game loads this shader bank first and crashes without a message when it is not there.
+START_FILE = 'PS5/SHADERS/BANK_STANDARD/ENGINESHADERS.FXBPS5'
+FILE_LIST = 'FILELIST_PS5.BIN'
 RUN_SUPPORT = ('ssl/cert.pem', 'app0/FRONTEND/servers_local.xml')
 TOOLCHAIN_DLLS = ('libgcc_s_seh-1.dll', 'libstdc++-6.dll', 'libwinpthread-1.dll')
 RUNTIME_DLLS = ('mimalloc.dll', 'mimalloc-redirect.dll')
@@ -642,6 +645,95 @@ def check_existing(output, inputs):
                 raise ValueError(f'choose a new output folder because prepared junction {name} differs or is missing')
     except (KeyError, TypeError, OSError, json.JSONDecodeError):
         raise ValueError('choose a new output folder because the existing setup manifest is invalid') from None
+
+
+def read_problem(path):
+    """Say why a game file cannot be read in full, or return None."""
+    try:
+        with path.open('rb') as source:
+            size = os.fstat(source.fileno()).st_size
+            count = 0
+            while chunk := source.read(1024 * 1024):
+                count += len(chunk)
+    except FileNotFoundError:
+        return 'missing'
+    except OSError:
+        return 'cannot be read'
+    return None if size and count == size else 'cannot be read'
+
+
+def missing_at_start(dump, junctions, start_size=None):
+    """Find lost folders and problems with the file the game cannot start without. A junction can outlive its target."""
+    problems = []
+    for target in junctions:
+        try:
+            with os.scandir(extended_path(target)):
+                pass
+        except OSError:
+            name = Path(target).relative_to(dump).as_posix() if Path(target).is_relative_to(dump) else str(target)
+            problems.append((name, 'folder missing or cannot be opened'))
+    if not problems:
+        start = extended_path(dump / START_FILE)
+        problem = read_problem(start)
+        if not problem and start_size is not None and start.stat().st_size != start_size:
+            problem = 'wrong size'
+        if problem:
+            problems.append((START_FILE, problem))
+    return problems
+
+
+def listed_game_files(file_list):
+    """Read the game's own list of paths and sizes, leaving out files that may differ."""
+    fields = file_list.read_bytes().split(b'\0')
+    # NUL-separated: the record count, one more number, then a path and a decimal size for each file.
+    records = list(zip(fields[2::2], fields[3::2]))
+    if not fields[0].isdigit() or len(records) != int(fields[0]) or not all(size.isdigit() for _, size in records):
+        raise ValueError('the game file list is not in the expected format')
+    # Modules and title metadata differ between dump tools, and Prepare checks the ones that matter.
+    return [(name, int(size)) for raw, size in records if '/' in (name := raw.lstrip(b'\r\n').decode('utf-8'))
+            and not name.startswith(('sce_sys/', 'sce_module/')) and not name.upper().endswith('.PRX')]
+
+
+def game_folder_state(dump, files):
+    """Identify the folders by change time: Windows updates it when a file is added, removed or renamed."""
+    state = hashlib.sha256(f'{dump}\n{len(files)}\n'.encode('utf-8'))
+    for folder in sorted({name.rpartition('/')[0] for name, _ in files}):
+        try:
+            changed = extended_path(dump / folder).stat().st_mtime_ns
+        except OSError:
+            changed = None
+        state.update(f'{folder} {changed}\n'.encode('utf-8'))
+    return state.hexdigest()
+
+
+def damaged_game_files(dump, files, *, read_shaders=True):
+    """Compare the folder with the listed names and sizes, and optionally read the compiled shaders."""
+    found, problems = {}, []
+
+    def scan(folder):
+        if folder not in found:
+            found[folder] = {}
+            with suppress(OSError), os.scandir(extended_path(dump / folder)) as entries:
+                found[folder] = {entry.name.upper(): entry for entry in entries}
+        return found[folder]
+
+    for name, size in files:
+        folder, _, file = name.rpartition('/')
+        entry = scan(folder).get(file.upper())
+        if entry is None:
+            problems.append((name, 'missing'))
+            continue
+        try:
+            actual = entry.stat().st_size
+        except OSError:
+            problems.append((name, 'cannot be read'))
+            continue
+        if actual != size:
+            problems.append((name, 'wrong size'))
+        elif (read_shaders and name.startswith('PS5/SHADERS/') and name.endswith('.FXBPS5')
+              and (problem := read_problem(Path(entry.path)))):
+            problems.append((name, problem))
+    return problems
 
 
 def box_score_supported(library):
