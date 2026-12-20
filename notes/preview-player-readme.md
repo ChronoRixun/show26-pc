@@ -39,6 +39,20 @@ Use a launcher with the **Show 26 Mods** page. Follow the launcher's [pack.json 
 
 Roster packs target six tables under `FRONTEND/STATS/`. Default uses `PLAYERS.BIN`, `ROSTERS.BIN` and `STATS.BIN`. Live uses `PLAYERS_LIVE.BIN`, `ROSTERS_LIVE.BIN` and `STATS_LIVE.BIN`. Diamond Dynasty keeps the original tables. Share only files you authored or redirects to the player's own copy.
 
+### Korean translation (experimental)
+
+If you already have the Korean PS5 community translation (통합 한글패치 066, `MLB26_KR_066_FINAL.zip`), this package can turn it into a mod on your PC. Your game folder isn't changed and the scripts in the ZIP aren't run. You need an original, unpatched game folder and about 3 GB of free space. Nothing from the translation is included here.
+
+Open PowerShell in the folder where you extracted this package. Replace the example paths with your own.
+
+```powershell
+.\python\python.exe -B tools\korean26.py "C:\Downloads\MLB26_KR_066_FINAL.zip" "D:\My Dumps\Show 26\app0" "D:\Show 26 mods\korean-066"
+```
+
+Move the finished `korean-066` folder into `data\games\show26\data\mods` in the launcher's data folder, then turn it on in the **Mods** page of the Show 26 tile. The launcher can't import this ZIP directly yet. Commentary captions aren't included, and four small labels on the attributes screen are blank. The pack contains parts of the game, so please don't share it.
+
+Translation by a Korean PS5 community. Korean font: Galmuri by Lee Minseo, SIL Open Font License 1.1. The importer copies the font's licence into the pack.
+
 ## Controls
 
 Xbox controllers, DualShock 4 and DualSense work over USB or Bluetooth. The game shows PlayStation button prompts. A keyboard also works: Enter or Space = Cross, Esc = Options, WASD = left stick, arrow keys = d-pad.

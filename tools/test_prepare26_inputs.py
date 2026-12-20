@@ -166,10 +166,12 @@ class DumpInputsTest(unittest.TestCase):
         lines = stderr.getvalue().splitlines()
         self.assertEqual(lines[-1], (
             "Prepare failed: Your game folder doesn't match the expected unmodified PPSA30630 "
-            '01.018.000 copy (sce_module/libc.prx and 2 others). Try a fresh dump of 01.018.000. '
+            '01.018.000 copy (sce_module/libc.prx and 2 others). Files: 3 changed. '
+            'A differing libc.prx can use the runtime fallback when the other checks pass. '
             f'Affected files are sce_module/libc.prx (found {digest(changed["sce_module/libc.prx"])[:12]}), '
             f'FRONTEND/FACE.DAT (found {digest(changed["FRONTEND/FACE.DAT"])[:12]}), '
-            f'FRONTEND/STATS/PLAYERS_LIVE.BIN (found {digest(changed["FRONTEND/STATS/PLAYERS_LIVE.BIN"])[:12]}).'
+            f'FRONTEND/STATS/PLAYERS_LIVE.BIN (found {digest(changed["FRONTEND/STATS/PLAYERS_LIVE.BIN"])[:12]}). '
+            'Copy them again from your original game copy, or remove any mods from the game folder, then try again.'
         ))
         details = '\n'.join(lines[:-1])
         for name, data in changed.items():
@@ -193,13 +195,27 @@ class DumpInputsTest(unittest.TestCase):
         with self.assertRaises(prepare26.DumpMismatch) as rejected:
             prepare26.verify_dump(self.dump)
         message = str(rejected.exception)
-        self.assertTrue(message.endswith(', and 2 more.'))
+        self.assertIn(', and 2 more. Copy them again', message)
         self.assertEqual(message.count(' (found '), 6)
         for index, (name, observed) in enumerate(files.items()):
             item = f'{name} (found {observed[:12]})'
             self.assertEqual(item in message, index < 6)
             self.assertIn(f'{name}: expected SHA-256 {digest(b"original fixture")}, found SHA-256 {observed}',
                           rejected.exception.details)
+
+    def test_advice_fits_the_problem(self):
+        shutil.rmtree(self.dump / 'FLUX')
+        with self.assertRaises(prepare26.DumpMismatch) as rejected:
+            prepare26.verify_dump(self.dump)
+        self.assertIn('Check that the whole game folder was copied', str(rejected.exception))
+        self.assertNotIn('Files:', str(rejected.exception))
+        (self.dump / 'FLUX').mkdir()
+        data = self.files['sce_sys/param.json'].replace(b'01.018.000', b'01.017.000')
+        (self.dump / 'sce_sys/param.json').write_bytes(data)
+        prepare26.DUMP_SHA256['sce_sys/param.json'] = digest(data)
+        with self.assertRaises(prepare26.DumpMismatch) as rejected:
+            prepare26.verify_dump(self.dump)
+        self.assertTrue(str(rejected.exception).endswith('Choose a copy of PPSA30630 with update 01.018.000.'))
 
     def test_unpinned_modules_and_frontend_copies_are_refused(self):
         for name in ('sce_module/EXTRA.PRX', 'FRONTEND/EXTRA.DAT'):

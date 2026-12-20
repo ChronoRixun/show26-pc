@@ -1,6 +1,7 @@
 """Prepare a local Windows run from an extracted Show 26 app0."""
 
 import argparse
+import atexit
 from contextlib import ExitStack, suppress
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import ssl
+import stat
 import struct
 import subprocess
 import sys
@@ -19,8 +21,10 @@ if __name__ == '__main__':
     sys.dont_write_bytecode = True
     sys.modules['prepare26'] = sys.modules[__name__]
 
+import filelist26
 from pkg_metadata26 import (
-    AMPR_INDEX, METADATA_LIMITS, PARAM, PLAYGO, PLAYGO_CHUNK_COUNT, UNREAD_METADATA, VALIDATORS, playgo_chunk_count,
+    AMPR_INDEX, METADATA_LIMITS, PARAM, PLAYGO, PLAYGO_CHUNK_COUNT, UNREAD_METADATA, VALIDATORS,
+    ParamError, param_identity, playgo_chunk_count,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -113,6 +117,34 @@ DUMP_SHA256 = {
 }
 
 
+DIAGNOSTIC_FILES = tuple(DUMP_SHA256)
+REQUIRED_DUMP_DIRS = (*ASSET_DIRS, 'FRONTEND', 'FRONTEND/STATS')
+DIAGNOSTIC_DIRS = (*REQUIRED_DUMP_DIRS, 'sce_module')
+DIAGNOSTIC_PREFIX = 'SHOW26_SETUP_DIAGNOSTIC '
+DIAGNOSTIC_FLAG = '--diagnose-dump-json'
+
+
+def param_summary(problem):
+    status = {
+        'missing': 'file missing',
+        'unreadable': 'file unreadable',
+        'malformed': 'malformed metadata',
+        'oversized': 'metadata exceeds the size limit',
+        'invalid_fields': 'invalid required metadata fields',
+        'identity_mismatch': 'title or version mismatch',
+    }[problem['status']]
+    messages = [f'{PARAM}: {status}.']
+    identity = problem['identity']
+    if identity:
+        for field, label in (('title_id', 'Title ID'), ('content_version', 'Content version'),
+                             ('app_version', 'App version')):
+            if identity[field] == 'mismatch':
+                messages.append(f'{label} differs from the supported copy.')
+        if identity['version_conflict']:
+            messages.append('Content version and app version disagree.')
+    return ' '.join(messages)
+
+
 def plain_path(path):
     path = os.fspath(path)
     if sys.platform != 'win32':
@@ -162,15 +194,31 @@ def owned_stage(stage, parent):
 
 
 class DumpMismatch(ValueError):
-    def __init__(self, changed, missing, *, changed_hashes, accepted=None, metadata_errors=()):
-        problems = changed + missing
+    def __init__(self, changed, missing, *, changed_hashes, accepted=None, metadata_errors=(),
+                 unreadable=(), directories=None, param=None):
+        self.directories = directories or {}
+        self.param = param
+        self.changed = tuple(changed)
+        self.missing = tuple(missing)
+        self.unreadable = tuple(unreadable)
+        self.changed_hashes = changed_hashes
+        self.accepted = accepted or {}
+        self.counts = {
+            'changed': len(changed_hashes), 'missing': len(missing), 'unreadable': len(unreadable),
+            'unexpected': len(changed) - len(changed_hashes),
+        }
+        unexpected = [(name, detail) for name, detail in changed if name not in changed_hashes]
+        problems = [*((name, detail) for name, detail in changed if name in changed_hashes), *missing, *unreadable]
         names = [name for name, _ in problems]
-        summary = names[0]
-        others = len(names) - 1
-        if others:
-            summary += f' and {others} {"other" if others == 1 else "others"}'
-        if changed:
+        extra_metadata = [(name, detail) for name, detail in metadata_errors if name not in names]
+        names.extend(name for name, _ in extra_metadata + unexpected)
+        first = names[0] if names else next(iter(self.directories))
+        others = len(names) + len(self.directories) - 1
+        summary = first + (f' and {others} {"other" if others == 1 else "others"}' if others else '')
+        if changed or extra_metadata:
             reason = f"Your game folder doesn't match the expected unmodified {TITLE} {VERSION} copy"
+        elif unreadable or 'unreadable' in self.directories.values():
+            reason = 'Your game folder has unreadable inputs'
         else:
             reason = 'Your game folder is missing required files'
         visible = [
@@ -179,14 +227,35 @@ class DumpMismatch(ValueError):
         ]
         if len(names) > len(visible):
             visible.append(f'and {len(names) - len(visible)} more')
-        message = f'{reason} ({summary}). Try a fresh dump of {VERSION}. Affected files are {", ".join(visible)}.'
+        counts = ', '.join(f'{count} {status}' for status, count in self.counts.items() if count)
+        message = f'{reason} ({summary}).' + (f' Files: {counts}.' if counts else '')
+        if self.directories:
+            message += ' Directories: ' + ', '.join(f'{name} ({status})' for name, status in self.directories.items()) + '.'
+        if param:
+            message += ' ' + param_summary(param)
         if metadata_errors:
             message += ' ' + ' '.join(f'{name}: {detail}.' for name, detail in metadata_errors)
-        self.accepted = accepted or {}
-        self.changed = tuple(changed)
-        self.missing = tuple(missing)
-        self.details = '\n'.join([*(f'{name}: {detail}' for name, detail in problems),
-                                  *metadata_acceptances(self.accepted, full_hash=True)])
+        if DUMP_LIBC in changed_hashes:
+            message += ' A differing libc.prx can use the runtime fallback when the other checks pass.'
+        if visible:
+            message += f' Affected files are {", ".join(visible)}.'
+        if param and param['status'] == 'identity_mismatch':
+            message += f' Choose a copy of {TITLE} with update {VERSION}.'
+        elif names:
+            message += ' Copy them again from your original game copy, or remove any mods from the game folder, then try again.'
+        else:
+            message += ' Check that the whole game folder was copied, then try again.'
+        # Keep the receipt text for existing callers. Refusal rows omit the
+        # arbitrary package keys that the param.json receipt can contain.
+        safe_acceptances = self.accepted.copy()
+        if PARAM in safe_acceptances:
+            observed = safe_acceptances[PARAM]['sha256']
+            safe_acceptances[PARAM] = {
+                'sha256': observed, 'acceptance': f'accepted: {PARAM} has compatible metadata (found {observed[:12]})',
+            }
+        details = [*unexpected, *problems, *extra_metadata, *self.directories.items()]
+        self.details = '\n'.join([*(f'{name}: {detail}' for name, detail in details),
+                                  *metadata_acceptances(safe_acceptances, full_hash=True)])
         super().__init__(message)
 
 
@@ -208,39 +277,79 @@ def record_metadata_acceptances(stage, inputs):
             log.write(('\n'.join(lines) + '\n').encode('utf-8'))
 
 
+def read_dump_metadata(path, limit):
+    with path.open('rb') as source:
+        data = source.read(limit + 1)
+        digest = hashlib.sha256(data)
+        if len(data) > limit:
+            for chunk in iter(lambda: source.read(1024 * 1024), b''):
+                digest.update(chunk)
+    return data, digest.hexdigest()
+
+
+def legacy_param_error(data):
+    # A matching pin still uses the original, narrower identity check.
+    try:
+        metadata = json.loads(data.decode('utf-8'))
+    except (ValueError, RecursionError):
+        return ParamError('malformed', 'invalid runtime JSON')
+    if not isinstance(metadata, dict):
+        return ParamError('invalid_fields', 'JSON root must be an object')
+    if metadata.get('titleId') != TITLE or metadata.get('contentVersion') != VERSION:
+        identity = param_identity(metadata)
+        invalid = any(identity[field] in ('missing', 'invalid') for field in ('title_id', 'content_version'))
+        status = 'invalid_fields' if invalid else 'identity_mismatch'
+        return ParamError(status, f'expected title {TITLE} version {VERSION}', identity)
+    return None
+
+
+def dump_entry_is(path, kind):
+    try:
+        return kind(path.stat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
 def verify_dump(dump, *, libc_free=False):
     dump = extended_path(dump)
-    for name in (*ASSET_DIRS, 'FRONTEND', 'FRONTEND/STATS'):
-        if not (dump / name).is_dir():
-            raise ValueError(f'missing app0 directory {name}')
-
+    directories = {}
+    for name in REQUIRED_DUMP_DIRS:
+        try:
+            if not dump_entry_is(dump / name, stat.S_ISDIR):
+                directories[name] = 'missing'
+        except OSError:
+            directories[name] = 'unreadable'
     changed = []
     changed_hashes = {}
     missing = []
+    unreadable = []
     accepted = {}
     metadata_errors = []
     param_data = None
+    param = None
     for name, expected in DUMP_SHA256.items():
         if libc_free and name == DUMP_LIBC:
             continue
         path = dump / name
-        if not path.is_file():
-            missing.append((name, f'expected SHA-256 {expected}, file missing'))
-            continue
         validator = VALIDATORS.get(name)
-        if validator is None:
-            observed = sha256(path)
-        else:
-            limit = METADATA_LIMITS[name]
-            with path.open('rb') as source:
-                data = source.read(limit + 1)
-                digest = hashlib.sha256(data)
-                if len(data) > limit:
-                    for chunk in iter(lambda: source.read(1024 * 1024), b''):
-                        digest.update(chunk)
-            observed = digest.hexdigest()
+        try:
+            if not dump_entry_is(path, stat.S_ISREG):
+                missing.append((name, f'expected SHA-256 {expected}, file missing'))
+                if name == PARAM:
+                    param = {'status': 'missing', 'identity': None}
+                continue
+            if validator is None:
+                observed = sha256(path)
+            else:
+                limit = METADATA_LIMITS[name]
+                data, observed = read_dump_metadata(path, limit)
+                if name == PARAM:
+                    param_data = data
+        except OSError:
+            unreadable.append((name, f'expected SHA-256 {expected}, file unreadable'))
             if name == PARAM:
-                param_data = data
+                param = {'status': 'unreadable', 'identity': None}
+            continue
 
         if observed == expected:
             continue
@@ -248,12 +357,20 @@ def verify_dump(dump, *, libc_free=False):
         acceptance = None
         if name in UNREAD_METADATA:
             acceptance = f'differs ({UNREAD_METADATA[name]})'
+        elif name == FILE_LIST:
+            rows = filelist26.game_files(dump)
+            if filelist26.rebuild(rows, expected):
+                acceptance = 'differs, using the original list rebuilt from your game files'
+            else:
+                metadata_errors.append((name, filelist26.describe(rows, path.read_bytes())))
         elif validator is not None:
             try:
                 if len(data) > limit:
-                    raise ValueError(f'file exceeds {limit} bytes')
+                    raise ParamError('oversized', f'file exceeds {limit} bytes')
                 acceptance = validator(data)
             except ValueError as error:
+                if name == PARAM:
+                    param = {'status': error.status, 'identity': error.identity}
                 metadata_errors.append((name, str(error)))
                 detail = f'{error} ({detail})'
         if acceptance is None:
@@ -268,23 +385,28 @@ def verify_dump(dump, *, libc_free=False):
                 accepted[name]['min_package_chunks'] = PLAYGO_CHUNK_COUNT
 
     known = {name.casefold() for name in DUMP_SHA256}
-    frontend = (path for path in (dump / 'FRONTEND').iterdir()
-                if not path.is_dir() and path.name.casefold() != FRONTEND_OVERLAY)
-    modules = (dump / 'sce_module').glob('*.prx', case_sensitive=False)
-    for path in sorted((*frontend, *modules)):
-        name = path.relative_to(dump).as_posix()
-        if name.casefold() not in known:
-            changed.append((name, 'unexpected file for this version'))
-    if changed or missing:
+    for directory in ('FRONTEND', 'sce_module'):
+        if directory in directories:
+            continue
+        try:
+            folder = dump / directory
+            entries = ((path for path in folder.iterdir()
+                        if not path.is_dir() and path.name.casefold() != FRONTEND_OVERLAY)
+                       if directory == 'FRONTEND' else folder.glob('*.prx', case_sensitive=False))
+            for path in sorted(entries):
+                name = path.relative_to(dump).as_posix()
+                if name.casefold() not in known:
+                    changed.append((name, 'unexpected file for this version'))
+        except OSError:
+            directories[directory] = 'unreadable'
+    if param is None and param_data is not None:
+        error = legacy_param_error(param_data)
+        if error:
+            param = {'status': error.status, 'identity': error.identity}
+            metadata_errors.append((PARAM, str(error)))
+    if changed or missing or unreadable or directories or param:
         raise DumpMismatch(changed, missing, changed_hashes=changed_hashes, accepted=accepted,
-                           metadata_errors=metadata_errors)
-
-    try:
-        metadata = json.loads(param_data.decode('utf-8'))
-    except (OSError, ValueError):
-        raise ValueError('could not read app0/sce_sys/param.json') from None
-    if not isinstance(metadata, dict) or metadata.get('titleId') != TITLE or metadata.get('contentVersion') != VERSION:
-        raise ValueError(f'expected title {TITLE} version {VERSION} in app0/sce_sys/param.json')
+                           metadata_errors=metadata_errors, unreadable=unreadable, directories=directories, param=param)
     return accepted
 
 
@@ -294,7 +416,8 @@ def verified_dump_inputs(dump, *, libc_free=False):
     try:
         return False, verify_dump(dump)
     except DumpMismatch as error:
-        if error.missing or [name for name, _ in error.changed] != [DUMP_LIBC]:
+        if (error.missing or error.unreadable or error.directories or error.param
+                or [name for name, _ in error.changed] != [DUMP_LIBC]):
             raise
         return True, verify_dump(dump, libc_free=True)
 
@@ -302,6 +425,41 @@ def verified_dump_inputs(dump, *, libc_free=False):
 def select_libc_mode(dump, *, libc_free=False):
     mode, _ = verified_dump_inputs(dump, libc_free=libc_free)
     return mode
+
+
+def diagnose_dump(dump, *, libc_free=False):
+    """Return only the data intended for the explicit diagnostic preview."""
+    report = {
+        'schema': 1, 'result': 'matches', 'libc_mode': None,
+        'counts': dict.fromkeys(('changed', 'missing', 'unreadable', 'unexpected'), 0),
+        'files': {}, 'directories': {}, 'param': None,
+    }
+    try:
+        runtime_libc, _ = verified_dump_inputs(dump, libc_free=libc_free)
+    except DumpMismatch as error:
+        report['result'] = 'refused'
+        report['counts'] = {status: min(count, 2_147_483_647) for status, count in error.counts.items()}
+        affected = dict.fromkeys(error.changed_hashes, 'changed')
+        affected.update((name, 'missing') for name, _ in error.missing)
+        affected.update((name, 'unreadable') for name, _ in error.unreadable)
+        report['files'] = {name: affected[name] for name in DIAGNOSTIC_FILES if name in affected}
+        report['directories'] = {name: error.directories[name] for name in DIAGNOSTIC_DIRS
+                                 if name in error.directories}
+        report['param'] = error.param
+    except (OSError, ValueError):
+        report['result'] = 'unavailable'
+    else:
+        report['libc_mode'] = 'runtime' if runtime_libc else 'pinned'
+    return report
+
+
+def diagnose_dump_command(argv):
+    if len(argv) != 1 and not (len(argv) == 2 and argv[1] == '--libc-free'):
+        print(f'Usage: prepare26.py {DIAGNOSTIC_FLAG} <app0> [--libc-free]', file=sys.stderr)
+        return 2
+    report = diagnose_dump(Path(argv[0]), libc_free=len(argv) == 2)
+    print(DIAGNOSTIC_PREFIX + json.dumps(report, ensure_ascii=True, separators=(',', ':')))
+    return 0 if report['result'] == 'matches' else 1
 
 
 def runtime_files(lib_dir, runtime_bin):
@@ -337,11 +495,33 @@ def packaged_pipeline(inputs):
     return source
 
 
+_rebuilt = None
+
+
+def file_list_source(dump):
+    """The player's own list when it is the original one, otherwise a rebuilt copy. The game folder is never changed."""
+    global _rebuilt
+    path = dump / FILE_LIST
+    expected = DUMP_SHA256[FILE_LIST]
+    if sha256(path) == expected:
+        return path
+    data = filelist26.rebuild(filelist26.game_files(dump), expected)
+    if data is None:
+        raise ValueError(f'{FILE_LIST} cannot be rebuilt from this game folder')
+    if _rebuilt is None:
+        folder = tempfile.TemporaryDirectory(prefix='show26-list-')
+        atexit.register(folder.cleanup)
+        _rebuilt = Path(folder.name) / FILE_LIST
+    _rebuilt.write_bytes(data)
+    return _rebuilt
+
+
 def asset_sources(dump):
     dump = extended_path(dump)
     asset_dirs = (*ASSET_DIRS, *(name for name in OPTIONAL_ASSET_DIRS if (dump / name).is_dir()))
     junctions = {f'app0/{name}': dump / name for name in asset_dirs}
     files = {f'app0/{name}': dump / name for name in ASSET_FILES}
+    files[f'app0/{FILE_LIST}'] = file_list_source(dump)
     for source in (dump / 'FRONTEND').iterdir():
         if source.name.casefold() == FRONTEND_OVERLAY:
             continue
@@ -1100,7 +1280,10 @@ def carry_run(args):
 
 
 def main():
+    if sys.argv[1:2] == [DIAGNOSTIC_FLAG]:
+        return diagnose_dump_command(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.epilog = f'Read-only diagnostic: prepare26.py {DIAGNOSTIC_FLAG} <app0> [--libc-free]'
     parser.add_argument('dump', type=Path, help='path to the extracted app0 directory')
     parser.add_argument('output', type=Path, nargs='?', default=DEFAULT_RUN,
                         help=f'new or previously prepared run directory (default {DEFAULT_RUN.relative_to(ROOT)})')
