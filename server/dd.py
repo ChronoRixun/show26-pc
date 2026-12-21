@@ -26,7 +26,7 @@ import dd_quest
 import dd_showdown
 from dd_economy import DDRequestError, GURRIEL, rarity
 from dd_moments import OPPONENT as MOMENT_OPPONENT, reply as moment_reply
-from dd_shop_local import LOCAL_TURNER, LOCAL_TURNER_ITEM, LOCAL_TURNER_ROSTER_ITEM, LOCAL_TURNER_UUID
+from dd_shop_local import LOCAL_EDITION_ITEMS
 
 TEAM_ID = 10001
 LOCAL_ACCOUNT_ID = 0x0123456789abcdef
@@ -495,7 +495,7 @@ class DiamondDynasty:
     def bind_card_art(self, bindings, roster_bindings=None):
         roster_bindings = roster_bindings or {}
         for item, card in self.cards.items():
-            if card.imported is None or card.imported['uuid'] == LOCAL_TURNER_UUID:
+            if card.imported is None or card.item in LOCAL_EDITION_ITEMS:
                 binding = roster_bindings.get(card.player_id)
             else:
                 binding = bindings.get(card.imported['uuid'])
@@ -1180,8 +1180,9 @@ class DiamondDynasty:
     def card_detail(self, response, params):
         item = int(params.get('item_id', 0))
         card = self.cards.get(item)
-        if card is None and item == LOCAL_TURNER_ITEM:
-            card = self.make_local_shop_card(LOCAL_TURNER_ROSTER_ITEM, LOCAL_TURNER)
+        if card is None and item in LOCAL_EDITION_ITEMS:
+            edition = LOCAL_EDITION_ITEMS[item]
+            card = self.make_local_shop_card(edition.roster_item, edition.record)
         if card is None:
             if item in dd_programs.STANDIN_CARDS:
                 fields = dd_economy.item_fields(self, item)
@@ -1196,7 +1197,7 @@ class DiamondDynasty:
             return
         fields = card.game_fields()
         if card.imported is not None and card.art is None:
-            name = f'{card.first} {card.last}' if card.item == LOCAL_TURNER_ITEM else fields['name']
+            name = f'{card.first} {card.last}' if card.item in LOCAL_EDITION_ITEMS else fields['name']
             fields.update(self.reward_art_fields(name, fields['series'],
                                                  fields['team_short_name'], item))
         fields.setdefault('series_id', 0)

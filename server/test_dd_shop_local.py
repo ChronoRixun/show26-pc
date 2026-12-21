@@ -23,6 +23,7 @@ class LocalShopTest(unittest.TestCase):
         native = next(card for card in cards.values() if card.imported is None)
         for uuid, name, series, club, full_club, rank in (
             ('605f2fb785790ebee42abf95949dcca3', 'Trea Turner', 'Milestone', 'PHI', 'Phillies', 99),
+            ('1a18ac753846ab290b1631297e2c44d7', 'Ronald Acuna Jr.', 'Milestone', 'ATL', 'Braves', 99),
             ('c7cebbe61badeb22540175ae682d8110', 'Carlos Beltran', 'All-Star', 'NYM', 'Mets', 85),
             ('6cf0039d077f7a54b124292dd4938566', 'George Lombard Jr.', 'Pipeline', 'NYY', 'Yankees', 99),
             ('d65d49940d286531a8dc19b84a93581d', 'Bobby Witt Jr.', '2026 Topps Update Series Baseball',
@@ -80,12 +81,13 @@ class LocalShopTest(unittest.TestCase):
         published = [(int(row.get('id')), int(row.get('cost')), int(row.get('purchase_limit')))
                      for row in offers]
         self.assertEqual(published, [
-            (510032, 0, 1), (510030, 0, 1), (510033, 0, 1), (520050, 75000, 0),
+            (510037, 0, 1), (510032, 0, 1), (510030, 0, 1), (510033, 0, 1), (520050, 75000, 0),
             (510010, 1500, 0), (520010, 15000, 0), (520020, 30000, 0), (510031, 0, 1),
             (510034, 0, 1), (510035, 0, 1), (510036, 0, 6), (510016, 5000, 0), (510017, 5000, 10),
         ])
-        self.assertEqual(offers[0].find('item_exclusives/item_exclusive').get('name'), 'Trea Turner')
-        self.assertEqual(offers[3].find('item_exclusives/item_exclusive').get('name'), 'Randy Johnson')
+        self.assertEqual(offers[0].find('item_exclusives/item_exclusive').get('name'), 'Ronald Acuna Jr.')
+        self.assertEqual(offers[1].find('item_exclusives/item_exclusive').get('name'), 'Trea Turner')
+        self.assertEqual(offers[4].find('item_exclusives/item_exclusive').get('name'), 'Randy Johnson')
 
     def test_no_catalogue_still_offers_local_turkey_once(self):
         self.dd = DiamondDynasty(self.profile, self.base_catalogue)
@@ -124,6 +126,85 @@ class LocalShopTest(unittest.TestCase):
         with self.assertRaises(economy.DDRequestError):
             self.call('show_shop_product.buy', product_id=510032)
         self.assertEqual(self.profile.read_bytes(), state)
+
+    HOLIDAY_EXTRAS = [
+        ('Happy Holidays!', '2', '4', 'BATSKIN_HAPPYHOLIDAYS'),
+        ('Holiday Sweater', '2', '4', 'BATSKIN_CHRISTMASSWEATER'),
+        ('Happy New Year!', '2', '4', 'BATSKIN_HAPPYNEWYEAR'),
+        ('Ho-Ho-Home Plate Icon', '7', '4', 'ICON_COACH_CATCHER_LG'),
+        ('Snowman Icon', '7', '4', 'ICON_SNOWMAN_LG'),
+        ('Coach Caught Stealing Icon', '7', '4', 'ICON_COACH_COOKIES_LG'),
+        ('Holiday Sweater Banner', '7', '3', 'PROFILEBANNER_HOLIDAYSWEATER_SM'),
+        ('Winter Wonderland Banner', '7', '3', 'PROFILEBANNER_WINTER_SM'),
+    ]
+
+    @staticmethod
+    def extra_row(row):
+        art = row.get('texture_name_lg') or row.get('texture_name_sm') or row.get('texture_name')
+        return row.get('name'), row.get('type_id'), row.get('rarity_id'), art
+
+    def test_holiday_bundle_grants_milestone_acuna_and_eight_holiday_items_once(self):
+        offer = self.call('show_shop_product.view', filter_id=510037).find('products/product')
+        self.assertEqual((offer.get('name'), offer.get('cost'), offer.get('purchase_limit'),
+                          offer.get('quantity_remaining')), ('Holiday Bundle', '0', '1', '1'))
+        self.assertEqual(offer.get('description'),
+                         'Contains Milestone Ronald Acuna Jr. plus holiday-themed bat-skin items and unlockable items.')
+        preview = offer.find('item_exclusives/item_exclusive')
+        self.assertEqual((preview.get('name'), preview.get('uuid'), preview.get('rank')),
+                         ('Ronald Acuna Jr.', '1a18ac753846ab290b1631297e2c44d7', '99'))
+
+        pack, receipt = self.buy_pack(510037)
+        self.restart()
+        self.call('show_shop_product.purchase_complete', purchase_uuid=receipt)
+        saved = self.profile.read_bytes()
+        with self.assertRaises(economy.DDRequestError):
+            self.call('show_shop_product.buy', product_id=510037)
+        self.assertEqual(self.profile.read_bytes(), saved)
+
+        opened = self.call('inventory.open_pack', item_id=pack).findall('items/item')
+        card, *extras = opened
+        self.assertEqual((card.get('type_id'), card.get('name'), card.get('uuid'), card.get('rank')),
+                         ('0', 'Ronald Acuna Jr.', '1a18ac753846ab290b1631297e2c44d7', '99'))
+        self.assertEqual([self.extra_row(row) for row in extras], self.HOLIDAY_EXTRAS)
+        self.assertTrue(all(row.get('no_sell') == '1' for row in opened))
+        saved = self.profile.read_bytes()
+        self.restart()
+        replay = self.call('inventory.open_pack', item_id=pack).findall('items/item')
+        self.assertEqual([row.attrib for row in replay], [row.attrib for row in opened])
+        self.assertEqual(self.profile.read_bytes(), saved)
+        self.assertEqual(economy.wallet(self.dd.state), 5000)
+
+    def test_no_catalogue_still_offers_local_holiday_acuna_once(self):
+        self.dd = DiamondDynasty(self.profile, self.base_catalogue)
+        saved = self.profile.read_bytes()
+        offer = self.call('show_shop_product.view', filter_id=510037).find('products/product')
+        self.assertIn('Local Ronald Acuna Jr.', offer.get('description'))
+        preview = offer.find('item_exclusives/item_exclusive')
+        self.assertEqual((preview.get('name'), preview.get('rank'), preview.get('roster_player_id')),
+                         ('Local Ronald Acuna Jr.', '99', '16644'))
+        self.assertNotEqual(preview.get('uuid'), '1a18ac753846ab290b1631297e2c44d7')
+        self.assertEqual(self.profile.read_bytes(), saved)
+        detail = self.call('inventory.view_item', item_id=preview.get('id')).find('player')
+        self.assertEqual((detail.get('name'), detail.get('rank'), detail.get('quantity')),
+                         ('Local Ronald Acuna Jr.', '99', '0'))
+        self.assertNotIn(int(preview.get('id')), self.dd.cards)
+
+        pack, receipt = self.buy_pack(510037)
+        self.dd = DiamondDynasty(self.profile, self.base_catalogue)
+        self.call('show_shop_product.purchase_complete', purchase_uuid=receipt)
+        owned_pack = self.call('inventory.view_packs').find(f"items/item[@id='{pack}']")
+        self.assertIn('Local Ronald Acuna Jr.', owned_pack.get('description'))
+        card, *extras = self.call('inventory.open_pack', item_id=pack).findall('items/item')
+        self.assertEqual((card.get('name'), card.get('uuid')), ('Local Ronald Acuna Jr.', preview.get('uuid')))
+        self.assertEqual([self.extra_row(row) for row in extras], self.HOLIDAY_EXTRAS)
+        playable = self.dd.cards[int(card.get('id'))].game_fields()
+        self.assertEqual((playable['roster_player_id'], playable['ovr'], playable['display_position']),
+                         (16644, 99, 'RF'))
+        self.restart()
+        self.dd = DiamondDynasty(self.profile, self.base_catalogue)
+        self.assertIn(int(card.get('id')), self.dd.cards)
+        turkey = self.call('show_shop_product.view', filter_id=510032).find('products/product')
+        self.assertIn('Local Trea Turner', turkey.get('description'))
 
     def test_carried_profile_keeps_turkey_claim_after_catalogue_upgrade(self):
         self.dd = DiamondDynasty(self.profile, self.base_catalogue)
@@ -344,7 +425,7 @@ class LocalShopTest(unittest.TestCase):
                          ('Randy Johnson', '902c6d7bcbf36b07cf43562eb3d62a2b', '99'))
 
     def test_dd_home_tiles_match_the_free_shop_offers(self):
-        order = ['510032', '510030', '510033', '510031']
+        order = ['510037', '510032', '510030', '510033', '510031']
         before = self.profile.read_bytes()
         offers = {row.get('id'): row for row in self.call('show_shop_product.view').findall('products/product')}
         response = ET.fromstring(service_reply('dynamic_tiles.view', '{}', dd=self.dd))
@@ -368,10 +449,10 @@ class LocalShopTest(unittest.TestCase):
     def test_dd_home_keeps_only_offers_backed_by_the_local_catalogue(self):
         self.dd = DiamondDynasty(self.profile, self.base_catalogue)
         tiles = self.call('dynamic_tiles.view').findall('dd/Tiles')
-        self.assertEqual([tile.get('id') for tile in tiles], ['510032', '510033'])
+        self.assertEqual([tile.get('id') for tile in tiles], ['510037', '510032', '510033'])
 
     def test_reading_home_and_shop_does_not_reset_free_pack_limits(self):
-        for product in (510032, 510030, 510033, 510031):
+        for product in (510037, 510032, 510030, 510033, 510031):
             with self.subTest(product=product):
                 _, receipt = self.buy_pack(product)
                 self.restart()
