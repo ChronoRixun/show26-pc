@@ -171,6 +171,25 @@ def package_identity(version):
     return {'version': version, 'path': str(prep.ROOT)}
 
 
+def has_portable_tail(path, tail):
+    return (path.is_absolute() and '..' not in path.parts
+            and Path(*path.parts[-len(tail.parts):]) == tail)
+
+
+def package_matches(selected, current):
+    if selected == current:
+        return True
+    path = selected.get('path')
+    version = current['version']
+    if (not prep.PACKAGED or not isinstance(path, str) or not isinstance(version, str)
+            or not version or Path(version).name != version
+            or {**selected, 'path': current['path']} != current):
+        return False
+    tail = Path('packages/show26-sets') / version
+    return (has_portable_tail(prep.plain_path(path), tail)
+            and has_portable_tail(prep.plain_path(current['path']), tail))
+
+
 def inventory_record(path, key):
     inventory = read_record(path)
     try:
@@ -404,10 +423,31 @@ class Install:
                 or not TRANSACTION.fullmatch(str(value.get('transaction')))
                 or not isinstance(value.get('package'), dict)
                 or not isinstance(value.get('import_cache'), str)
-                or Path(value['import_cache']) != self.cache
+                or not self.cache_matches(value['import_cache'])
                 or (value.get('art_key') is not None and not KEY.fullmatch(str(value['art_key'])))):
             raise ValueError('invalid persistent install selection or mismatched import cache')
         return value
+
+    def cache_matches(self, path):
+        recorded = prep.plain_path(path)
+        if recorded == self.cache:
+            return True
+        tail = Path('data/games/show26/import-cache')
+        if (self.cache != self.root / tail.name or not has_portable_tail(self.cache, tail)
+                or not has_portable_tail(recorded, tail)):
+            return False
+        recorded = prep.extended_path(recorded)
+        try:
+            # Check the old entry itself so a broken junction is not treated as a move.
+            recorded.lstat()
+        except FileNotFoundError:
+            return True
+        except (OSError, ValueError):
+            return False
+        try:
+            return recorded.samefile(prep.extended_path(self.cache))
+        except OSError:
+            return False
 
     def current(self, selection, *, verify=False):
         key = selection['input_key']
@@ -581,7 +621,7 @@ class Install:
             ])
         key = fingerprint(inputs)
         package = package_identity(version)
-        if (verify or cards_only) and (key != active['input_key'] or package != active['package']):
+        if (verify or cards_only) and (key != active['input_key'] or not package_matches(active['package'], package)):
             raise ValueError('selected run does not match the supplied package or preparation inputs')
 
         cache = prep.extended_path(self.cache)

@@ -239,8 +239,10 @@ def wallet(state):
 
 
 def item_fields(dd, item):
-    if item in dd.cards:
-        card = dd.cards[item]
+    card = dd.cards.get(item)
+    if card is None and item in local_shop.LOCAL_EDITION_ITEMS:
+        card = dd.make_local_edition(local_shop.LOCAL_EDITION_ITEMS[item])
+    if card is not None:
         fields = card.fields()
         if card.imported is not None and card.art is None:
             name = f'{card.first} {card.last}' if card.item in local_shop.LOCAL_EDITION_ITEMS else fields['name']
@@ -356,7 +358,7 @@ def shop_reward_card(dd, pack):
     card = catalogue_card(dd, pack.reward_uuid)
     edition = local_shop.LOCAL_EDITIONS.get(pack.reward_uuid)
     if card is None and edition is not None:
-        card = dd.make_local_shop_card(edition.roster_item, edition.record)
+        card = dd.make_local_edition(edition)
     return card
 
 

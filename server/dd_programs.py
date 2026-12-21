@@ -9,6 +9,7 @@ from secrets import choice, randbelow, SystemRandom
 import unicodedata
 
 import dd_economy as economy
+from dd_shop_local import LOCAL_EDITIONS, LOCAL_EDITION_ITEMS, WBC_REWARDS
 from dd_progression import CURRENCY_AFFINITY, CURRENCY_STARS, TRACK_CURRENCY
 
 
@@ -122,7 +123,12 @@ def resolve(dd, spec):
                       if ('COLLECTION' in card.imported.get('locations', ())) == spec.variant]
     elif spec.variant and not spec.catalogue_uuid:
         candidates = [card for card in candidates if 'COLLECTION' in card.imported.get('locations', ())]
-    return candidates[0].item if len(candidates) == 1 else spec.standin
+    if len(candidates) == 1:
+        return candidates[0].item
+    edition = LOCAL_EDITIONS.get(spec.catalogue_uuid)
+    if edition and dd.make_local_edition(edition) is not None:
+        return edition.item
+    return spec.standin
 
 
 def standin_fields(dd, spec):
@@ -137,6 +143,8 @@ def standin_fields(dd, spec):
     if exact is None:
         exact = next((row for row in records if row['series'] == spec.series
                       and (not spec.rank or row['ovr'] == spec.rank)), None)
+    if exact is None:
+        exact = WBC_REWARDS.get(spec.catalogue_uuid)
     club = spec.team or spec.recorded_club or KNOWN_REWARD_CLUBS.get((key, spec.series))
     if not club and exact and exact['team_short_name'] != 'FA':
         club = exact['team_short_name']
@@ -149,8 +157,13 @@ def standin_fields(dd, spec):
     donors = sorted((*cards, *roster), key=lambda c: (
         c.team != team, (c.imported or {}).get('series') != spec.series,
         c.art is None or c.art[2] != 0, abs(c.rank - (spec.rank or 99)), c.item))
-    display = next((dd.reward_art[row['uuid']] for row in ((exact,) if exact else ()) + tuple(records)
-                    if row['uuid'] in dd.reward_art), None)
+    display = None
+    if spec.series == WBC_SERIES and dd.mounted_reward_art:
+        art_club = exact['team_short_name'] if exact else club or 'FA'
+        display = dd.mounted_reward_art.binding(spec.name, spec.series, art_club, exact=True)
+    if display is None:
+        display = next((dd.reward_art[row['uuid']] for row in ((exact,) if exact else ()) + tuple(records)
+                        if row['uuid'] in dd.reward_art), None)
     art = (next((c.art for c in donors if c.art is not None), NATIVE_REWARD_ART.get(key))
            if display is None else (display.handle, display.id or spec.standin, display.border_style))
     first, _, last = spec.name.partition(' ')
@@ -172,6 +185,8 @@ def standin_fields(dd, spec):
     elif spec.series in REWARD_SERIES_IDS:
         fields['series_id'] = REWARD_SERIES_IDS[spec.series]
     if exact:
+        if spec.catalogue_uuid in WBC_REWARDS:
+            fields['uuid'] = exact['uuid']
         fields.update({name: exact[name] for name in RATINGS if name in exact})
         if str(exact.get('jersey_number', '')).isdecimal():
             fields['jersey_number'] = exact['jersey_number']
@@ -183,7 +198,7 @@ def standin_fields(dd, spec):
                       role=PITCH_POSITIONS.index(position) if position in PITCH_POSITIONS else 7)
     if art is not None:
         fields.update(zip(('actionshot_handle', 'actionshot_id', 'border_style'), art))
-    if display is None and (art is None or art[2] == 0):
+    if display is None and (art is None or (art[2] == 0 and spec.series != WBC_SERIES)):
         fields.update(dd.reward_art_fields(spec.name, spec.series, club, spec.standin))
     return fields
 
@@ -466,6 +481,12 @@ WBC_SERIES = 'World Baseball Classic'
 WBC_NAMES = ('Duque Hebbert', 'Druw Jones', 'Spencer Horwitz', 'Ezequiel Tovar', 'Sandy Alcántara',
              'Juan Soto', 'Harrison Bader', 'Mark Vientos', 'Jackson Chourio', 'Didi Gregorius')
 WBC_CARDS = tuple(card(name, WBC_SERIES, rank) for rank, name in enumerate(WBC_NAMES, 80))
+
+
+def wbc_card(name, rank):
+    record = next(row for row in WBC_REWARDS.values()
+                  if row['ovr'] == rank and normalized(row['name']) == normalized(name))
+    return card(name, WBC_SERIES, rank, position=record['display_position'], catalogue_uuid=record['uuid'])
 
 
 def wbc_bat(country):
@@ -955,6 +976,13 @@ def grant(dd, state, reward, count=1, *, no_sell=None):
         advance(state, reward.value)
     else:
         identifier = resolve(dd, reward.value) if reward.kind == 'card' else reward.value
+        if dd is not None and identifier in LOCAL_EDITION_ITEMS and identifier not in dd.cards:
+            # Add only granted editions to this account. Previews must not expand pack pools.
+            local = dd.make_local_edition(LOCAL_EDITION_ITEMS[identifier])
+            if local is None:
+                raise economy.DDRequestError('Missing roster identity for this local reward.')
+            dd.cards = dd.cards | {identifier: local}
+            dd.__dict__.pop('_dd_program_card_index', None)
         quantity = economy.give_item(state, identifier, no_sell=no_sell)
         return identifier, quantity + int(dd is not None and identifier in dd.base_owned(state))
     return 0, 0

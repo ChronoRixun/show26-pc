@@ -1069,6 +1069,10 @@ def prepare(dump, requested, build, runtime_bin, openssl, h2h, *, render_1080p=F
     print(f'Prepared {TITLE} {VERSION}: {output}{mode}')
 
 
+def selected_pictures(mapping, urls):
+    return {row['uuid']: urls[row['uuid']] for row in mapping['rows'] if 'roster_player_id' in row}
+
+
 def fetch_cards(dump, output, art, *, import_cache=None):
     from http.client import HTTPException
     from zipfile import BadZipFile
@@ -1104,23 +1108,17 @@ def fetch_cards(dump, output, art, *, import_cache=None):
             if shutil.disk_usage(import_cache or ROOT).free < MIN_FREE:
                 raise ValueError('card art setup requires at least 2 GiB free')
             urls = catalogue_urls(card_root)
-            selected = {row['uuid']: urls[row['uuid']] for row in mapping['rows'] if 'roster_player_id' in row}
-            if selected:
-                result = collect(art_root, selected, FetchImage(), report=progress)
-                totals = result['totals']
-                if totals['failed'] or totals['pending']:
-                    raise ValueError(f'card art fetch stopped with {totals["failed"]} failed and '
-                                     f'{totals["pending"]} pending; rerun to resume')
-                if import_cache is None:
-                    uuids = list(selected)
-                    for start in range(0, len(uuids), 200):
-                        subprocess.run(
-                            [sys.executable, '-E', '-B', SERVER / 'card_art_runtime.py',
-                             output / 'card-art', *uuids[start:start + 200]],
-                            cwd=ROOT, check=True, creationflags=subprocess.CREATE_NO_WINDOW, stdout=subprocess.DEVNULL,
-                        )
-            else:
-                progress('import: pictures 0/0 0 bytes')
+            from carry_cards26 import refresh_textures, validate_webp
+
+            selected = selected_pictures(mapping, urls)
+            result = collect(art_root, selected, FetchImage(), report=progress, validate=validate_webp)
+            totals = result['totals']
+            if totals['failed'] or totals['pending']:
+                raise ValueError(f'card art fetch stopped with {totals["failed"]} failed and '
+                                 f'{totals["pending"]} pending; rerun to resume')
+            if import_cache is None and selected:
+                pictures = {uuid: result['files'][f'{uuid}.webp']['sha256'] for uuid in selected}
+                refresh_textures(art_root, output / 'card-art', pictures, [TITLE, VERSION, EBOOT_SHA256])
         if import_cache is None:
             progress(f'import: done {catalogue["item_count"]} cards')
         return catalogue['item_count']
@@ -1312,7 +1310,16 @@ def main():
     catalogue = parser.add_mutually_exclusive_group()
     catalogue.add_argument('--fetch-cards', action='store_true', help='fetch the public card list')
     catalogue.add_argument('--fetch-card-art', action='store_true', help='fetch the public card list and art')
+    catalogue.add_argument('--verify-cards', action='store_true', help='check local card files offline')
+    catalogue.add_argument('--check-new-cards', action='store_true', help='compare public card count and series')
     args = parser.parse_args()
+    if args.verify_cards or args.check_new_cards:
+        if args.update_in_place or args.verify_only or args.carry_from or args.carry_check or args.legacy_package:
+            parser.error('run card checks separately from installation and carry-over')
+        sys.path.insert(0, str(SERVER))
+        from card_checks26 import check_cards
+
+        return check_cards(args)
     fetch = args.fetch_cards or args.fetch_card_art
     if (args.update_in_place or args.verify_only or args.legacy_package) and args.import_cache is None:
         parser.error('persistent install commands require --import-cache')

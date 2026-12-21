@@ -165,15 +165,16 @@ class MiniSeasonCatalogTest(unittest.TestCase):
             34400: 'ASG', 34450: 'GAUNTLET', 34500: 'SUMMER', 34550: 'VINTAGE',
             34600: 'MURAL', 34650: 'CITYSCAPES', 34700: 'NEWTHREADS', 34750: 'CLASSIC',
         }
-        self.assertEqual({int(row.get('theme_id')): row.get('texture') for row in self.challenges()},
-                         {theme: 'MINISEASONS_' + cover for theme, cover in expected.items()})
+        covers = {int(row.get('theme_id')): row.get('texture') for row in self.challenges()}
+        self.assertEqual(covers.pop(34800), 'ICON_WBC26_LG')
+        self.assertEqual(covers, {theme: 'MINISEASONS_' + cover for theme, cover in expected.items()})
 
     def test_picker_has_distinct_local_seasons_and_reward_goals(self):
         challenges = self.challenges()
-        self.assertEqual(len(challenges), 16)
+        self.assertEqual(len(challenges), 17)
         self.assertEqual(challenges[0].get('name'), 'Local Classic')
-        self.assertEqual(len({row.get('theme_id') for row in challenges}), 16)
-        self.assertEqual(len({row.get('mission_id') for row in challenges}), 16)
+        self.assertEqual(len({row.get('theme_id') for row in challenges}), 17)
+        self.assertEqual(len({row.get('mission_id') for row in challenges}), 17)
         goals = [goal for row in challenges for goal in row.findall('missions/mission')]
         self.assertEqual(len(goals), len({goal.get('id') for goal in goals}))
         self.assertTrue(all(34000 <= int(goal.get('id')) < 35000 or goal.get('id') == '26401'
@@ -281,6 +282,129 @@ class MiniSeasonCatalogTest(unittest.TestCase):
         self.assertEqual(self.enter(run_id=1, start_new=1).find('mini_season').get('cur_game'), '0')
         once = self.enter(run_id=1).find(f"missions/mission[@id='{single.id}']")
         self.assertEqual(once.get('completions'), '1')
+
+    def test_wbc_tournament_grants_each_stage_and_repeats_only_the_two_season_goals(self):
+        import dd_programs as programs
+        from dd_mini_catalog import CHAMPIONSHIP, WORLD_BASEBALL_CLASSIC as season
+
+        tile = next(row for row in self.challenges() if row.get('name') == 'World Baseball Classic')
+        missions = tile.find('missions')
+        self.assertEqual((tile.get('max_games'), len(missions), missions.get('num_complete')), ('28', 14, '0'))
+        self.assertEqual((missions.get('total_player_cards'), missions.get('total_xp'),
+                          missions.get('total_stubs')), ('4', '16000', '1000'))
+        self.assertEqual([int(row.get('max_progress')) for row in missions], [1] * 6 + [20, 10, 2500, 56, 71, 9, 15, 10])
+        self.assertEqual([row.get('name') for row in missions if row.get('is_repeatable') == '1'],
+                         ['Win One Game', 'Championship Glory'])
+        packs = lambda product: sum(pack['product'] == product for pack in self.dd.state['packs'].values())
+        for number in (1, 2):
+            self.enter(tile, start_new=1)
+            self.play(season.id, win=False, number=number)
+            self.assertEqual(packs(programs.WBC_UNIFORMS), number - 1)
+            for _ in range(27):
+                self.play(season.id, number=number)
+            self.assertEqual(packs(programs.WBC_UNIFORMS), number)
+            rivals = set()
+            for phase, index, name, rank, payout in (
+                    ('quarterfinal', 1, 'Cal Raleigh', 85, 3000),
+                    ('semifinal', 2, 'Bobby Witt Jr.', 85, 3000),
+                    ('final', 3, 'Hyun-Jin Ryu', 86, 5000),
+                    ('champion', 5, 'Alex Bregman', 88, 5000)):
+                self.dd = DiamondDynasty(self.path, *self.args)
+                view = self.enter(tile)
+                root = view.find('mini_season')
+                self.assertEqual(root.get('round'), phase)
+                row = view.findall('missions/mission')[index]
+                self.assertEqual((row.get('completions'), row.get('xp_amount'), row.get('stubs_amount')),
+                                 ('1', str(payout), '250'))
+                item = row.get('item_id')
+                self.assertEqual(self.dd.state['owned_items'][item], 1)
+                self.assertEqual(self.dd.state['no_sell_items'][item], 1)
+                detail = self.call('inventory.view_item', item_id=item).find('player')
+                self.assertEqual((detail.get('name'), detail.get('rank'), detail.get('series_id')),
+                                 (name, str(rank), '10028'))
+                if name == 'Hyun-Jin Ryu':
+                    self.assertEqual((detail.get('roster_player_id'), detail.get('stamina'),
+                                      detail.get('throw_hand')), ('0', '91', '1'))
+                    self.assertNotIn(int(item), self.dd.cards)
+                else:
+                    self.assertIn(int(item), self.dd.owned(self.dd.state))
+                if phase == 'champion':
+                    self.assertEqual(root.get('state'), '5')
+                    break
+                rival = int(root.findall('schedule/day')[-1].find('game').get('away_team'))
+                self.assertNotIn(rival, rivals | {0})
+                rivals.add(rival)
+                for win in (False, True, True):
+                    report = self.play(season.id, win=win, number=number)
+            self.assertEqual(packs(CHAMPIONSHIP), number)
+            self.assertEqual(self.dd.state['solo_stubs'], 1000)
+            before = self.path.read_bytes()
+            self.assertEqual(self.dd.record_cpu_report(report, report['game_uuid'], ACCOUNT_ID, USER_NAME, 0),
+                             'duplicate')
+            self.assertEqual(self.path.read_bytes(), before)
+
+    def test_wbc_last_seed_can_advance_or_be_eliminated_in_each_round(self):
+        from dd_mini import DAYS, postseason
+        from dd_mini_catalog import WORLD_BASEBALL_CLASSIC as season
+
+        order = [1, 2, 3, 4, 5, 6, 7, 0]
+        results = [{}] * len(DAYS)
+        for phase, opponent in (('quarterfinal', 1), ('semifinal', 4), ('final', 2)):
+            self.assertEqual(postseason(dict(results=results), order, season)[:2], (phase, (0, opponent)))
+            loss = dict(winner=opponent, loser=0)
+            self.assertEqual(postseason(dict(results=results + [loss, loss]), order, season)[:2],
+                             ('eliminated', None))
+            results.extend([dict(winner=0, loser=opponent)] * 2)
+        self.assertEqual(postseason(dict(results=results), order, season)[0], 'champion')
+        self.assertEqual(postseason(dict(results=results), order)[0], 'eliminated')
+
+    def test_wbc_catalogue_and_local_edition_stats_count_only_for_squad_appearances(self):
+        import dd_programs as programs
+        from dd import load_card_records, load_catalogue
+        from dd_mini_catalog import WORLD_BASEBALL_CLASSIC as season
+        from dd_mini_progress import record_goals
+        from dd_shop_local import LOCAL_EDITIONS, WBC_REWARDS
+
+        specs = [r.value for g in season.goals for r in g.rewards if r.kind == 'card']
+        records = [r for r in load_card_records() if r['uuid'] in WBC_REWARDS]
+        if not records:
+            records = list(WBC_REWARDS.values())
+        imported = DiamondDynasty(self.path, load_catalogue(ROSTER_SOURCE, records=records))
+        for spec in specs:
+            if spec.name == 'Hyun-Jin Ryu':
+                self.assertEqual(programs.resolve(imported, spec), spec.standin)
+                continue
+            catalogue = imported.cards[programs.resolve(imported, spec)]
+            self.assertEqual(catalogue.imported['uuid'], spec.catalogue_uuid)
+            edition = LOCAL_EDITIONS[spec.catalogue_uuid]
+            self.assertEqual(programs.resolve(self.dd, spec), edition.item)
+            self.assertEqual(self.dd.make_local_edition(edition).attributes, catalogue.attributes)
+        state = deepcopy(self.dd.state)
+        item, _ = programs.grant(self.dd, state, season.goals[1].rewards[0])
+        self.dd.save(state)
+        self.dd = DiamondDynasty(self.path, *self.args)
+        squad = deepcopy(self.dd.state['squad'])
+        squad['lineup'][0][0] = item
+        self.assertTrue(self.dd.legal(squad, self.dd.state))
+        from dataclasses import replace
+        pitcher = self.dd.cards[squad['starters'][0]]
+        wbc_pitcher = replace(pitcher, imported=dict(uuid='11111111' * 4, series=programs.WBC_SERIES))
+        self.dd.cards[wbc_pitcher.item] = wbc_pitcher
+        squad['starters'][0] = wbc_pitcher.item
+        run = dict(squad=squad)
+        hitting = dict(hits=20, plate_appearances=30, doubles=0, triples=0, home_runs=0, runs=0,
+                       rbi=0, stolen_bases=0, walks=0)
+        pitching = dict(strikeouts=10, pitching_outs=9)
+        report = dict(totals=dict(home=dict(hits=20, runs=1), away=dict(runs=0)),
+                      card_stats={'home': {item: hitting, squad['bench'][0]: hitting,
+                                           wbc_pitcher.item: pitching}})
+        record_goals(self.dd, run, season, report, 'home', (), 'Rookie')
+        units = run['goal_units']
+        self.assertEqual([units[str(season.goals[i].id)] for i in (6, 7, 8, 11)], [20, 10, 1860, 9])
+        squad['lineup'][0][0] = 118526
+        squad['starters'][0] = pitcher.item
+        record_goals(self.dd, run, season, report, 'home', (), 'Rookie')
+        self.assertEqual(units[str(season.goals[8].id)], 1860)
 
     def test_classic_v1_save_keeps_first_game_receipt_and_award(self):
         self.enter()

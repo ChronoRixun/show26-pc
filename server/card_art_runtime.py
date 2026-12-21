@@ -201,8 +201,8 @@ class MountedRewardArt:
         if len(parts) > 1:
             self.faces['_'.join(parts[-2:])].append((file, binding))
 
-    def binding(self, name, series, club):
-        key = name, series, club
+    def binding(self, name, series, club, *, exact=False):
+        key = name, series, club, exact
         if key not in self.checked:
             first, _, last = name.partition(' ')
             stem = re.sub(r'[^A-Z0-9_]', '', unicodedata.normalize('NFKD', f'{last}_{first}'.upper()))
@@ -217,6 +217,10 @@ class MountedRewardArt:
 
             self.checked[key] = None
             options = self.faces[stem] + self.faces.get(REWARD_ART_STEM_ALIASES.get(stem), [])
+            if exact:
+                # A roster portrait should only be replaced by its own series and club.
+                prefixes = tuple(f'{prefix}_{tag}_' for tag in club_tokens) if prefix else ()
+                options = [entry for entry in options if entry[1].handle.upper().startswith(prefixes)]
             for file, binding in sorted(options, key=order):
                 if binding.id is None:
                     if self.portraits.binding(binding.handle) is None:

@@ -3,7 +3,8 @@
 from dataclasses import dataclass
 
 import dd_economy as economy
-from dd_programs import Reward, card, pack, stubs, xp
+from dd_programs import (RANDOM_DELUXE, WBC_PACK, WBC_SERIES, WBC_UNIFORMS, Reward,
+                         card, pack, product, stubs, wbc_card, xp)
 
 
 CLASSIC_GOAL = 26401
@@ -40,6 +41,7 @@ class Season:
     goals: tuple[Goal, ...]
     max_rank: int | None
     default_skill: str
+    qualifiers: int = 4
 
     @property
     def challenge_id(self):
@@ -54,8 +56,9 @@ class Season:
         return f'Cards rated {self.max_rank} OVR or lower.' if self.max_rank is not None else 'Open roster.'
 
 
-def tally(name, stat, target, detail, *rewards, repeat='once', selector=None):
-    scale = 3 if stat in ('pxp', 'pitching_outs') else 1
+def tally(name, stat, target, detail, *rewards, repeat='once', selector=None, scale=None):
+    if scale is None:
+        scale = 3 if stat in ('pxp', 'pitching_outs') else 1
     return name, detail, stat, target, rewards, repeat, selector, scale
 
 
@@ -121,6 +124,41 @@ CLASSIC = league(1, 'Local Classic', 'Play a local season with your Diamond Dyna
     stat('Long Outings', 'pitching_outs', 20, HEADLINERS, selector=STARTERS, qualifier='starters'),
     stat('Season Experience', 'pxp', 9000, DELUXE),
 ))
+
+
+WBC_CARDS = ('series', WBC_SERIES)
+CHAMPIONSHIP = product('Mini Seasons Championship', 'Contains five The Show Packs.',
+                       'BOX_MINISEASONS_BUNDLE_5', contents=(SHOW,) * 5)
+WBC_GOALS = (
+    tally('Win One Game', 'wins', 1, 'Win one game this season.', pack(WBC_UNIFORMS), repeat='season'),
+    tally('Advance to Tournament Quarterfinals', 'quarterfinal', 1, 'Complete the 28-game regular season.',
+          wbc_card('Cal Raleigh', 85),
+          xp(3000), stubs(250)),
+    tally('Advance to Tournament Semifinals', 'semifinal', 1, 'Win your quarterfinal series.',
+          wbc_card('Bobby Witt Jr.', 85),
+          xp(3000), stubs(250)),
+    tally('Advance to Tournament Championship', 'final', 1, 'Win your semifinal series.',
+          wbc_card('Hyun-Jin Ryu', 86),
+          xp(5000), stubs(250)),
+    tally('Championship Glory', 'champion', 1, 'Win the championship this season.',
+          pack(CHAMPIONSHIP), repeat='season'),
+    tally('World Baseball Classic Champions!', 'champion', 1, 'Win the tournament championship.',
+          wbc_card('Alex Bregman', 88),
+          xp(5000), stubs(250)),
+    stat('Hits w/ WBC Series', 'hits', 20, pack(WBC_PACK), selector=WBC_CARDS, qualifier='WBC Series cards'),
+    stat('Strikeouts w/ WBC Series', 'strikeouts', 10, SHOW, selector=WBC_CARDS, qualifier='WBC Series cards'),
+    stat('PXP w/ WBC Series', 'pxp', 2500, pack(RANDOM_DELUXE), selector=WBC_CARDS, qualifier='WBC Series cards'),
+    stat('Runs', 'runs', 56, BALLIN),
+    stat('Hits', 'hits', 71, BALLIN),
+    tally('Pitching Outs w/ WBC Series', 'pitching_outs', 9, 'Record 9 outs with WBC Series pitchers.',
+          SHOW, selector=WBC_CARDS, scale=1),
+    stat('Extra-Base Hits', 'extra_base_hits', 15, HEADLINERS),
+    stat('Home Runs', 'home_runs', 10, SHOW),
+)
+WORLD_BASEBALL_CLASSIC = Season(
+    34800, 'World Baseball Classic', 'Play 28 games for tournament seeding, then win three best-of-three series.',
+    (0, 4, 8, 12, 16, 21, 26),
+    tuple(Goal(34800 + i, *entry) for i, entry in enumerate(WBC_GOALS, 1)), None, 'Rookie', qualifiers=8)
 
 
 SEASONS = {season.id: season for season in (
@@ -272,6 +310,7 @@ SEASONS = {season.id: season for season in (
         stat('World Rotation', 'pitching_outs', 24, player(118512), selector=STARTERS, qualifier='starters'),
         stat('Long-Distance Power', 'total_bases', 135, VAULT),
     )),
+    WORLD_BASEBALL_CLASSIC,
 )}
 
 CHALLENGES = {season.challenge_id: season for season in SEASONS.values()}

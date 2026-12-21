@@ -898,7 +898,7 @@ def play(root, mode, *, guarded=False, seconds=None, address=None, dry=False, re
 @contextmanager
 def selected_install(root, cache, dry):
     from carry26 import read_record
-    from install26 import Install, exists, file_matches, package_identity
+    from install26 import Install, exists, file_matches, package_identity, package_matches
 
     install = Install(root, cache)
     with install.locked():
@@ -909,7 +909,7 @@ def selected_install(root, cache, dry):
         selection = install.selection()
         version = (read_record(ROOT / 'show26-package.json')['version'] if PACKAGED
                    else selection['package'].get('version'))
-        if selection['package'] != package_identity(version):
+        if not package_matches(selection['package'], package_identity(version)):
             raise ValueError('the supplied package is not the selected persistent runtime')
         if not file_matches(root / STAMP, selection['inventory_sha256']):
             raise ValueError('the persistent run needs verification or repair by Prepare')

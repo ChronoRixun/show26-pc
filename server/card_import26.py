@@ -33,6 +33,10 @@ POSITIONS = ('SP', 'RP', 'CP', 'C', '1B', '2B', '3B', 'SS', 'LF', 'CF', 'RF', 'D
 UUID = re.compile(r'[a-f0-9]{32}')
 RAW_ARCHIVE = re.compile(r'raw-pages-[a-f0-9]{64}\.zip')
 MAX_RESPONSE = 2 * 1024 * 1024
+MAX_SKIPPED = 50
+SERIES_ALIASES = {
+    '2026 Topps Chrome Update Series Baseball': '2026 Topps Update Series Baseball',
+}
 
 RATINGS = (
     'stamina', 'pitching_clutch', 'bb_per_bf', 'hr_per_bf', 'pitch_velocity',
@@ -60,12 +64,13 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class Fetch:
-    def __init__(self):
+    def __init__(self, *, attempts=3):
+        self.attempts = attempts
         self.opener = build_opener(NoRedirect())
         self.last_request = None
 
     def __call__(self, url):
-        for attempt in range(3):
+        for attempt in range(self.attempts):
             if self.last_request is not None:
                 time.sleep(max(0, 1 - (time.monotonic() - self.last_request)))
             self.last_request = time.monotonic()
@@ -79,7 +84,7 @@ class Fetch:
                     raise ValueError(f'API response exceeds size limit: {url}')
                 return data
             except HTTPError as error:
-                if attempt == 2 or (error.code != 429 and error.code < 500):
+                if attempt + 1 == self.attempts or (error.code != 429 and error.code < 500):
                     raise
                 retry_after = error.headers.get('Retry-After', '')
                 if retry_after.isdecimal():
@@ -92,7 +97,7 @@ class Fetch:
                 if delay > 300:
                     raise
             except (URLError, TimeoutError, ConnectionError, HTTPException):
-                if attempt == 2:
+                if attempt + 1 == self.attempts:
                     raise
             time.sleep(delay)
 
@@ -132,41 +137,76 @@ def read_metadata(data):
             raise ValueError(f'duplicate series metadata: {name}')
         series[name] = identifier
     sets = meta.get('sets')
-    if not isinstance(sets, list) or any(not isinstance(name, str) for name in sets):
+    if not any(identifier >= 0 for identifier in series.values()):
+        raise ValueError('missing usable series metadata')
+    if not isinstance(sets, list) or not sets or any(not isinstance(name, str) for name in sets):
         raise ValueError('invalid set metadata')
     return series, sets
+
+
+def display_series(name, series):
+    if name in series:
+        if series[name] < 0:
+            raise ValueError(f'invalid card series: {name}')
+        return name
+    # Only borrow a numeric ID. Live eligibility and collections use the
+    # original series name. Milestone is also used by local edition cards.
+    if name == 'Live':
+        raise ValueError('missing Live series metadata')
+    alias = SERIES_ALIASES.get(name)
+    if alias and series.get(alias, -1) > 0:
+        return alias
+    if series.get('Milestone', -1) > 0:
+        return 'Milestone'
+    candidates = [label for label, identifier in series.items()
+                  if identifier > 0 and label not in ('All', 'Live')]
+    if not candidates:
+        raise ValueError(f'no non-Live series ID available for {name}')
+    return min(candidates, key=series.get)
+
+
+class InvalidCard(ValueError):
+    """A bad individual value that can be isolated to one catalogue row."""
 
 
 def normalize(card, series):
     if not isinstance(card, dict) or card.get('type') != 'mlb_card':
         raise ValueError('expected an mlb_card item')
     result = {'type': 'mlb_card'}
-    for field in ('uuid', 'name', 'series', 'rarity', 'team', 'team_short_name', 'display_position'):
+    for field in ('name', 'series', 'rarity', 'team', 'team_short_name'):
         value = card.get(field)
         if not isinstance(value, str) or (not value.strip() and field not in ('team', 'team_short_name')):
             raise ValueError(f'invalid {field} on card {card.get("uuid")}')
         result[field] = value.strip()
-    if not UUID.fullmatch(result['uuid']):
-        raise ValueError(f'invalid card UUID: {result["uuid"]}')
-    if result['rarity'] not in RARITIES or result['display_position'] not in POSITIONS:
-        raise ValueError(f'unrecognized rarity or primary position on {result["name"]}')
-    if result['series'] not in series or series[result['series']] < 0:
-        raise ValueError(f'unrecognized series on {result["name"]}: {result["series"]}')
-    result['series_id'] = series[result['series']]
+    if result['rarity'] not in RARITIES:
+        raise ValueError(f'unrecognized rarity on {result["name"]}')
+    result['series_id'] = series[display_series(result['series'], series)]
+    uuid = card.get('uuid')
+    if not isinstance(uuid, str) or not UUID.fullmatch(uuid):
+        raise InvalidCard('invalid UUID')
+    result['uuid'] = uuid
+    position = card.get('display_position')
+    if not isinstance(position, str) or position.strip() not in POSITIONS:
+        raise InvalidCard('invalid primary position')
+    result['display_position'] = position.strip()
     ovr = card.get('ovr')
     if type(ovr) is not int or not 0 <= ovr <= 99:
-        raise ValueError(f'invalid OVR on {result["name"]}: {ovr}')
+        raise InvalidCard('invalid OVR')
     result['ovr'] = ovr
-    secondary = card.get('display_secondary_positions') or ''
+    secondary = card.get('display_secondary_positions')
+    if secondary is None:
+        secondary = ''
     if not isinstance(secondary, str):
-        raise ValueError(f'invalid secondary positions on {result["name"]}')
+        raise InvalidCard('invalid secondary positions')
     result['secondary_positions'] = [part.strip() for part in secondary.split(',') if part.strip()]
+    if any(part not in POSITIONS for part in result['secondary_positions']):
+        raise InvalidCard('invalid secondary positions')
     result.update((field, card[field]) for field in CARD_FIELDS if field in card)
     for field in RATINGS:
         value = card.get(field)
         if value is not None:
             if type(value) is not int or not 0 <= value <= 255:
-                raise ValueError(f'invalid {field} on {result["name"]}: {value}')
+                raise InvalidCard(f'invalid {field}')
             result[field] = value
     return result
 
@@ -175,35 +215,101 @@ def page_name(number):
     return f'items-mlb_card-p{number:03d}.json'
 
 
+def read_page(data, page, pagination=None):
+    value = json.loads(data)
+    if not isinstance(value, dict):
+        raise ValueError(f'invalid catalogue page {page}')
+    total, size, batch = value.get('total_pages'), value.get('per_page'), value.get('items')
+    if (value.get('page') != page or type(total) is not int or not page <= total <= 1000
+            or type(size) is not int or size <= 0 or not isinstance(batch, list)
+            or not 0 < len(batch) <= size or (page < total and len(batch) != size)
+            or (pagination is not None and pagination != (total, size))):
+        raise ValueError(f'invalid pagination on catalogue page {page}')
+    return total, size, batch
+
+
+def skip_limit(total):
+    # Never round a small or incomplete response up to one allowed skip.
+    return min(MAX_SKIPPED, total // 100)
+
+
+def check_new_cards(manifest, fetch=None):
+    fetch = fetch or Fetch(attempts=1)
+    local = manifest['item_count']
+    if type(local) is not int or local < 0 or not isinstance(manifest['series_metadata'], dict):
+        raise ValueError('invalid local catalogue metadata')
+    # The public page count includes malformed rows. They are already
+    # accounted for, even though they are absent from the playable list.
+    skipped = manifest.get('skipped_cards', [])
+    if not isinstance(skipped, list) or len(skipped) > skip_limit(local + len(skipped)):
+        raise ValueError('invalid skipped card count')
+    total, size, batch = read_page(fetch(ITEMS_URL.format(page=1)), 1)
+    if total > 1:
+        _, _, batch = read_page(fetch(ITEMS_URL.format(page=total)), total, (total, size))
+    remote = (total - 1) * size + len(batch)
+    series, _ = read_metadata(fetch(META_URL))
+    return dict(schema=1, local_cards=local, remote_cards=remote, new_cards=max(0, remote - local - len(skipped)),
+                local_list_date=manifest['fetched_utc'], series_changed=series != manifest['series_metadata'])
+
+
+def report_skipped(skipped, total, report):
+    examples = ', '.join(f"{row['name']} ({row['reason']})" for row in skipped[:5])
+    noun = 'card' if len(skipped) == 1 else 'cards'
+    message = f'import: skipped {len(skipped)} malformed {noun}: {examples}'
+    report(message)
+    if len(skipped) > skip_limit(total):
+        raise ValueError(f'{message} (exceeds 1% or {MAX_SKIPPED} cards)')
+
+
+def report_unknown_series(cards, series, report):
+    unknown = {}
+    counts = Counter(card['series'] for card in cards if card['series'] not in series)
+    for name, count in counts.items():
+        label = display_series(name, series)
+        unknown[name] = dict(count=count, shown_as=label, series_id=series[label])
+        noun = 'card' if count == 1 else 'cards'
+        report(f"import: series not in the site's list: {name} ({count} {noun}), shown as {label}")
+    return unknown
+
+
 def collect(read, report):
     files = {META_FILE: read(META_FILE, META_URL)}
     series, sets = read_metadata(files[META_FILE])
-    cards = {}
+    cards = []
+    seen = set()
+    skipped = []
     page = 1
     pagination = None
     while pagination is None or page <= pagination[0]:
         filename = page_name(page)
         files[filename] = read(filename, ITEMS_URL.format(page=page))
-        value = json.loads(files[filename])
-        if not isinstance(value, dict):
-            raise ValueError(f'invalid catalogue page {page}')
-        total, size, batch = value.get('total_pages'), value.get('per_page'), value.get('items')
-        if (value.get('page') != page or type(total) is not int or not page <= total <= 1000
-                or type(size) is not int or size <= 0 or not isinstance(batch, list)
-                or not 0 < len(batch) <= size or (page < total and len(batch) != size)
-                or (pagination is not None and pagination != (total, size))):
-            raise ValueError(f'invalid pagination on catalogue page {page}')
+        total, size, batch = read_page(files[filename], page, pagination)
         pagination = total, size
-        for entry in batch:
-            card = normalize(entry, series)
-            if (card.get('set_name') or '') not in sets:
-                raise ValueError(f'unrecognized set on {card["name"]}: {card.get("set_name")}')
-            if card['uuid'] in cards:
-                raise ValueError(f'duplicate card {card["uuid"]} on page {page}')
-            cards[card['uuid']] = card
+        for row, entry in enumerate(batch, 1):
+            if not isinstance(entry, dict) or entry.get('type') != 'mlb_card':
+                raise ValueError(f'expected an mlb_card item on page {page}')
+            if (entry.get('set_name') or '') not in sets:
+                raise ValueError(f'unrecognized set on {entry.get("name")}: {entry.get("set_name")}')
+            uuid = entry.get('uuid')
+            if isinstance(uuid, str) and UUID.fullmatch(uuid):
+                if uuid in seen:
+                    raise ValueError(f'duplicate card {uuid} on page {page}')
+                seen.add(uuid)
+            try:
+                card = normalize(entry, series)
+            except InvalidCard as error:
+                skipped.append(dict(page=page, row=row, name=entry['name'].strip(), reason=str(error)))
+                # Stop early if even a full final page cannot save this run.
+                if len(skipped) > skip_limit(total * size):
+                    report_skipped(skipped, total * size, report)
+                continue
+            cards.append(card)
         report(f'import: page {page}/{total}')
         page += 1
-    return files, list(cards.values()), total, series, sets
+    if skipped:
+        report_skipped(skipped, len(cards) + len(skipped), report)
+    issues = dict(unknown_series=report_unknown_series(cards, series, report), skipped_cards=skipped)
+    return files, cards, total, series, sets, issues
 
 
 def read_archived_catalogue(archive_data, checksums, report):
@@ -231,11 +337,11 @@ def import_catalogue(root=CARD_ROOT, *, offline=False, fetch=None, report=lambda
         archive_data = (root / archive).read_bytes()
         if digest(archive_data) != saved['sha256'][archive]:
             raise ValueError('raw archive SHA-256 mismatch')
-        files, cards, pages, series, sets = read_archived_catalogue(archive_data, saved['sha256'], report)
+        files, cards, pages, series, sets, issues = read_archived_catalogue(archive_data, saved['sha256'], report)
         fetched = saved['fetched_utc']
     else:
         fetch = fetch or Fetch()
-        files, cards, pages, series, sets = collect(lambda name, url: fetch(url), report)
+        files, cards, pages, series, sets, issues = collect(lambda name, url: fetch(url), report)
         fetched = datetime.now(timezone.utc).isoformat(timespec='seconds')
         buffer = BytesIO()
         with ZipFile(buffer, 'w', ZIP_DEFLATED) as zip_file:
@@ -253,7 +359,7 @@ def import_catalogue(root=CARD_ROOT, *, offline=False, fetch=None, report=lambda
                     rarity_counts=Counter(card['rarity'] for card in cards),
                     series_counts=Counter(card['series'] for card in cards),
                     set_counts=Counter(card.get('set_name') or '' for card in cards),
-                    series_metadata=series, set_metadata=sets,
+                    series_metadata=series, set_metadata=sets, **issues,
                     rarity_ovr_mismatches=[
                         {field: card[field] for field in ('uuid', 'name', 'rarity', 'ovr')}
                         for card in cards if card['rarity'] != RARITIES[bisect_right(RARITY_THRESHOLDS, card['ovr'])]
@@ -263,11 +369,9 @@ def import_catalogue(root=CARD_ROOT, *, offline=False, fetch=None, report=lambda
     return manifest
 
 
-def write_mapping_report(root, roster_source):
+def mapping_report(records, roster_source):
     from dd import map_imported_cards
 
-    root = Path(root)
-    records = json.loads((root / ITEMS_FILE).read_bytes())
     cards, missed = map_imported_cards(roster_source, records)
     native_ids = {card.imported['uuid']: card.player_id for card in cards.values()}
     rows = []
@@ -279,8 +383,13 @@ def write_mapping_report(root, roster_source):
         else:
             row['reason'] = missed[identifier]
         rows.append(row)
-    report = dict(mapped=len(cards), unmapped=len(missed),
-                  unmapped_by_reason=Counter(missed.values()), rows=rows)
+    return dict(mapped=len(cards), unmapped=len(missed),
+                unmapped_by_reason=Counter(missed.values()), rows=rows)
+
+
+def write_mapping_report(root, roster_source):
+    root = Path(root)
+    report = mapping_report(json.loads((root / ITEMS_FILE).read_bytes()), roster_source)
     write_atomic(root / 'roster-mapping.json', encode(report))
     return report
 

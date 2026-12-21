@@ -191,6 +191,124 @@ class PersistentInstallTest(unittest.TestCase):
         self.assertEqual(before, self.snapshot())
         self.assertEqual(self.relink.call_count, 1)
 
+    def managed_paths(self, launcher, version='0.1.7'):
+        from install26 import Install
+
+        root = launcher / 'data/games/show26'
+        return (Install(root / 'run', root / 'import-cache', self.dump),
+                launcher / 'packages/show26-sets' / version)
+
+    def write_managed_package(self, package, version):
+        package = prep.extended_path(package)
+        (package / 'tools').mkdir(parents=True)
+        (package / 'show26-package.json').write_text(json.dumps({'version': version}), encoding='utf-8')
+        (package / 'SHA256SUMS.txt').write_text('fixture inventory\n', encoding='utf-8')
+        shutil.copyfile(self.relinker, package / 'relinker.exe')
+        shutil.copyfile(self.dump.parent / 'tools' / 'unwrap_self.py', package / 'tools' / 'unwrap_self.py')
+
+    def test_moved_launcher_retains_its_selection_and_repoints_on_prepare(self):
+        from install26 import atomic_record
+        import play26
+
+        version = '0.1.7'
+        parent = self.dump.parent
+        old_launcher = parent / ('l' * (246 - len(str(parent)) - 1))
+        self.install, package = self.managed_paths(old_launcher, version)
+        self.write_managed_package(package, version)
+        self.asset_sources.return_value[1]['app0/PS5'] = str(self.dump / 'PS5')
+        (self.dump / 'PS5').mkdir()
+        with patch.multiple(prep, ROOT=package, RUNTIME=package, PACKAGED=True, ONLINE_PATCHES=()):
+            self.prepare(version)
+        original = self.install.selection()
+        (prep.extended_path(self.install.cache) / 'retained.txt').write_text('retained card data')
+        (self.install.run / 'player.txt').write_text('retained player data')
+        self.assertGreater(len(original['import_cache']), 260)
+        self.assertGreater(len(original['package']['path']), 260)
+
+        new_launcher = parent / 'moved-launcher'
+        prep.extended_path(old_launcher).rename(prep.extended_path(new_launcher))
+        self.install, package = self.managed_paths(new_launcher, version)
+        drive = 'Z:' if old_launcher.drive != 'Z:' else 'Y:'
+        other_drive_launcher = drive + str(new_launcher)[len(new_launcher.drive):]
+        for form, transform in (
+            ('plain', str),
+            ('extended', lambda path: str(prep.extended_path(path))),
+            ('other drive', lambda path: other_drive_launcher + path[len(str(old_launcher)):]),
+        ):
+            with (
+                self.subTest(form=form),
+                patch.multiple(prep, ROOT=package, RUNTIME=package, PACKAGED=True, ONLINE_PATCHES=()),
+                patch.multiple(play26, ROOT=package, PACKAGED=True),
+            ):
+                stale = {
+                    **original, 'import_cache': transform(original['import_cache']),
+                    'package': {**original['package'], 'path': transform(original['package']['path'])},
+                }
+                atomic_record(self.install.selection_path, stale)
+                with play26.selected_install(self.install.root / 'run', self.install.cache, dry=True) as art_key:
+                    self.assertEqual(art_key, original['art_key'])
+                self.prepare(version, verify=True)
+                self.assertEqual(json.loads(self.install.selection_path.read_bytes()), stale)
+                self.prepare_update(version)
+                selected = self.install.selection()
+                self.assertEqual(selected['import_cache'], str(self.install.cache))
+                self.assertEqual(selected['package'], {**original['package'], 'path': str(package)})
+                self.prepare(version, verify=True)
+        self.assertEqual((self.install.cache / 'retained.txt').read_text(), 'retained card data')
+        self.assertEqual((self.install.run / 'player.txt').read_text(), 'retained player data')
+        self.assertEqual(self.relink.call_count, 1)
+
+    def test_moved_cache_must_keep_its_tail_and_cannot_replace_an_existing_cache(self):
+        from install26 import atomic_record
+
+        parent = self.dump.parent
+        self.install, _ = self.managed_paths(parent / 'launcher')
+        self.prepare()
+        selected = self.install.selection()
+        other, _ = self.managed_paths(parent / 'other-launcher')
+        other.cache.mkdir(parents=True)
+        for cache in (other.cache, other.cache.with_name('different-cache'), parent / 'other-cache'):
+            with self.subTest(cache=cache):
+                atomic_record(self.install.selection_path, {**selected, 'import_cache': str(cache)})
+                with self.assertRaisesRegex(ValueError, 'mismatched import cache'):
+                    self.prepare_update('0.1.7')
+
+        other.cache.rmdir()
+        prep.create_junction(self.install.cache, other.cache)
+        atomic_record(self.install.selection_path, {**selected, 'import_cache': str(other.cache)})
+        self.prepare(verify=True)
+        self.prepare_update('0.1.7')
+        self.assertEqual(self.install.selection()['import_cache'], str(self.install.cache))
+
+    def test_moved_package_still_requires_matching_hashes_and_version(self):
+        from install26 import atomic_record
+        import play26
+
+        version = '0.1.7'
+        self.install, package = self.managed_paths(self.dump.parent / 'launcher', version)
+        _, old_package = self.managed_paths(self.dump.parent / 'old-launcher', version)
+        self.write_managed_package(package, version)
+        with (
+            patch.multiple(prep, ROOT=package, RUNTIME=package, PACKAGED=True, ONLINE_PATCHES=()),
+            patch.multiple(play26, ROOT=package, PACKAGED=True),
+        ):
+            self.prepare(version)
+            selected = self.install.selection()
+            for change in (
+                {'manifest_sha256': '0' * 64},
+                {'sums_sha256': '0' * 64},
+                {'version': '0.1.8'},
+                {'path': str(old_package.with_name('0.1.8'))},
+            ):
+                with self.subTest(change=change):
+                    package_record = {**selected['package'], 'path': str(old_package), **change}
+                    atomic_record(self.install.selection_path, {**selected, 'package': package_record})
+                    with self.assertRaisesRegex(ValueError, 'not the selected persistent runtime'):
+                        with play26.selected_install(self.install.run, self.install.cache, dry=True):
+                            pass
+                    with self.assertRaisesRegex(ValueError, 'does not match the supplied package'):
+                        self.prepare(version, verify=True)
+
     def test_prepare_in_long_launcher_paths(self):
         asset = Path('app0', 'FRONTEND', 'f' * 114 + '.bin')
         link = Path('app0', 'FRONTEND', 'j' * 119)

@@ -11,8 +11,8 @@ from types import SimpleNamespace
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
-from card_art_runtime import ArtBundle, fallback_uuids, package_card, publisher_texture, web_binding
-from dd import DiamondDynasty, load_catalogue
+from card_art_runtime import ArtBundle, Binding, fallback_uuids, package_card, publisher_texture, web_binding
+from dd import DiamondDynasty, load_catalogue, load_players
 from dd_economy import give_item
 from olserver import CERTS, ROSTER_SOURCE, handle_https, server_context, service_reply
 from test_card_import26 import sample_card
@@ -34,6 +34,86 @@ def write_portrait(root, stem, pixel_byte):
 
 
 class CardArtRuntimeTest(unittest.TestCase):
+    def test_wbc_local_editions_use_mounted_series_art_before_and_after_grant(self):
+        import dd_programs as programs
+        from dd_shop_local import LOCAL_EDITIONS
+
+        expected = {
+            'Cal Raleigh': ('WBC_SEA_RALEIGH_CAL', 66789, 4),
+            'Bobby Witt Jr.': ('WBC_KC_WITTJR_BOBBY', 66788, 4),
+            'Alex Bregman': ('WBC_CHC_BREGMAN_ALEX', 66800, 4),
+            'Eddie Rosario': ('WBC_FA_ROSARIO_EDDIE', 68843, 4),
+            'Hyun-Jin Ryu': ('WBC_FA_RYU_HYUNJIN', 68869, 4),
+        }
+        root = Path(self.enterContext(TemporaryDirectory()))
+        live = root / 'CROSS/LIVE'
+        live.mkdir(parents=True)
+        for handle, identifier, _ in expected.values():
+            (live / f'AS_{handle}_{identifier}.WEBP').write_bytes(WEBP)
+        art = ArtBundle.load(root, app0=root, coverage=root / 'missing.csv')
+        players = load_players(ROSTER_SOURCE, include_non_mlb=True)
+        roster = {edition.roster_item - 100000: Binding('ROSTER', None, 0)
+                  for edition in LOCAL_EDITIONS.values()}
+        ryu = programs.wbc_card('Hyun-Jin Ryu', 86)
+
+        def open_profile():
+            dd = DiamondDynasty(root / 'profile.json', load_catalogue(ROSTER_SOURCE, records=[]))
+            dd.bind_card_art({}, roster)
+            dd.bind_reward_metadata([], players.values(), roster,
+                                    {ryu.value.catalogue_uuid: Binding('OTHER', 12, 4)},
+                                    mounted_art=art.mounted_rewards)
+            return dd
+
+        def face(row):
+            return row.get('actionshot_handle'), int(row.get('actionshot_id')), int(row.get('border_style'))
+
+        dd = open_profile()
+        dd.reply('arena_team.create', dict(name='Local'))
+        challenges = ET.fromstring(dd.reply('arena_mini_season.view_challenges', {}))
+        mini = challenges.find("challenge[@name='World Baseball Classic']")
+        self.assertEqual(mini.get('texture'), 'ICON_WBC26_LG')
+        previews = {row.get('name'): row for row in mini.findall('missions/mission/item')}
+        program = ET.fromstring(dd.reply('program.view', dict(program_id=programs.WBC99)))
+        previews['Eddie Rosario'] = program.find(".//reward[@level='8']/item")
+        state = dd.state.copy()
+        for name, binding in expected.items():
+            with self.subTest(preview=name):
+                self.assertEqual(face(previews[name]), binding)
+            reward = programs.wbc_card(name, int(previews[name].get('rank')))
+            item, _ = programs.grant(dd, state, reward)
+            self.assertEqual(item, int(previews[name].get('id')))
+            if name != 'Hyun-Jin Ryu':
+                with self.subTest(grant=name):
+                    self.assertEqual(dd.cards[item].art, binding)
+        dd.save(state)
+        dd = open_profile()
+        for name, binding in expected.items():
+            with self.subTest(restored=name):
+                item = int(previews[name].get('id'))
+                detail = ET.fromstring(dd.reply('inventory.view_item', dict(item_id=item))).find('player')
+                self.assertEqual(face(detail), binding)
+                if name != 'Hyun-Jin Ryu':
+                    self.assertEqual(dd.cards[item].art, binding)
+
+    def test_local_milestones_keep_roster_art_when_only_other_series_or_clubs_match(self):
+        from dd_shop_local import ACUNA_UUID, LOCAL_EDITIONS, TURNER_UUID
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        live = root / 'CROSS/LIVE'
+        live.mkdir(parents=True)
+        for stem in ('AW_ATL_ACUNAJR_RONALD', 'AS_PHI_TURNER_TREA', 'MS_LAD_TURNER_TREA'):
+            (live / f'AS_{stem}_42.WEBP').write_bytes(WEBP)
+        art = ArtBundle.load(root, app0=root, coverage=root / 'missing.csv')
+        dd = DiamondDynasty(root / 'profile.json', load_catalogue(ROSTER_SOURCE, records=[]))
+        roster = {16644: Binding('ACUNAJR_RONALD', None, 0), 15887: Binding('TURNER_TREA', None, 0)}
+        dd.bind_card_art({}, roster)
+        dd.bind_reward_metadata([], (), roster, {}, mounted_art=art.mounted_rewards)
+        for uuid in (ACUNA_UUID, TURNER_UUID):
+            edition = LOCAL_EDITIONS[uuid]
+            card = dd.make_local_edition(edition)
+            self.assertEqual(card.art, dd.cards[edition.roster_item].art)
+            self.assertEqual(card.art[0], roster[card.player_id].handle)
+
     def test_publisher_picture_rebuild_keeps_the_game_texture_name_and_dimensions(self):
         from PIL import Image
 

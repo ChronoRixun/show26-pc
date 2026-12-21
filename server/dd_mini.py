@@ -25,6 +25,7 @@ SEASON_COVERS = {
     34600: 'MINISEASONS_MURAL',
     34650: 'MINISEASONS_CITYSCAPES',
     34700: 'MINISEASONS_NEWTHREADS',
+    34800: 'ICON_WBC26_LG',
 }
 CPU_OWNERS = tuple(range(21001, 21008))
 # The title assigns these club names and logos by fixture slot.
@@ -152,18 +153,22 @@ def rankings(run, season):
     return records, order
 
 
-def postseason(run, order):
+def postseason(run, order, season=CLASSIC):
     """Return the displayed phase, next matchup and postseason milestones."""
     results = run.get('results', ())
     if len(results) < len(DAYS):
         return 'regular', DAYS[len(results)][0], frozenset()
-    if 0 not in order[:4]:
+    seeds = order[:season.qualifiers]
+    if 0 not in seeds:
         return 'eliminated', None, frozenset()
-    seeds = order[:4]
-    semifinal = seeds.index(0)
     remaining = results[len(DAYS):]
     reached = {'qualify'}
-    for phase, rival in (('semifinal', seeds[3 - semifinal]), ('final', seeds[1 if semifinal in (0, 3) else 0])):
+    while len(seeds) > 1:
+        phase = {8: 'quarterfinal', 4: 'semifinal', 2: 'final'}[len(seeds)]
+        reached.add(phase)
+        slot = seeds.index(0)
+        opposite = len(seeds) - 1 - slot
+        rival = seeds[opposite]
         wins = losses = 0
         while remaining:
             result, *remaining = remaining
@@ -175,7 +180,10 @@ def postseason(run, order):
                 break
         if wins < 2:
             return phase, (0, rival) if (wins + losses) % 2 == 0 else (rival, 0), reached
-        reached.add('final' if phase == 'semifinal' else 'champion')
+        # The higher seed wins each CPU series. An upset inherits the bracket slot.
+        seeds = seeds[:len(seeds) // 2]
+        seeds[min(slot, opposite)] = 0
+    reached.add('champion')
     return 'champion', None, reached
 
 
@@ -207,13 +215,13 @@ def preview(dd, season, run, slot, name, node, parent):
 def show_run(dd, season, run, new, response, node, team_id, account_id):
     day = len(run['results'])
     standings, order = rankings(run, season)
-    phase, matchup, _ = postseason(run, order)
+    phase, matchup, _ = postseason(run, order, season)
     teams = [table_team(dd, season, slot, team_id, account_id) for slot in range(8)]
     mini = node(response, 'mini_season', run_id=season.id, guid=season.id, state=5 if matchup is None else 0,
                 is_new=int(new), name=season.name, cur_game=day, time_played=0, cpu_sim_day=-1,
                 cpu_sim_game=-1, pitcher_energy='', theme_id=season.theme_id, round=phase,
                 game_length=run.get('game_length', GAME_LENGTH), season_length=len(DAYS),
-                roster_rules=season.rules, postseason_games=2,
+                roster_rules=season.rules, postseason_games=season.qualifiers.bit_length() - 1,
                 results=','.join(str(int(row['winner'] == 0)) for row in run['results']))
     previews = node(response, 'squads')
     overall = [preview(dd, season, run, slot, team['name'], node, previews) for slot, team in enumerate(teams)]
@@ -229,8 +237,8 @@ def show_run(dd, season, run, new, response, node, team_id, account_id):
                    overall=overall[slot], wins=wins, losses=losses, win_percent=f'{wins / max(1, wins + losses):.3f}',
                    games_back=f'{((leader_wins - wins) + (losses - leader_losses)) / 2:g}',
                    streak=streak, next_opp=teams[next_slots[slot]]['abbreviation'] if slot in next_slots else '-',
-                   playoff_position=int(slot in order[:4]), known=1,
-                   eliminated=int(day >= len(DAYS) and (slot not in order[:4] or slot == 0 and phase == 'eliminated')),
+                   playoff_position=int(slot in order[:season.qualifiers]), known=1,
+                   eliminated=int(day >= len(DAYS) and (slot not in order[:season.qualifiers] or slot == 0 and phase == 'eliminated')),
                    ms_rxm8cf=team['owner_id'], ms_aerqklm=team['stadium_index'])
         for other in range(8):
             head_wins = sum(result['winner'] == slot and result['loser'] == other for result in results)
@@ -298,7 +306,7 @@ def record_result(dd, report, digest, account_id, account_name, created_at, team
     season = SEASONS[active_id(state)]
     run = deepcopy(require_run(state, season))
     day = len(run['results'])
-    _, matchup, _ = postseason(run, rankings(run, season)[1])
+    _, matchup, _ = postseason(run, rankings(run, season)[1], season)
     if run['pending'] != day or matchup is None:
         raise DDRequestError('No matching Mini Seasons fixture.')
     slots = dict(zip(('home', 'away'), matchup, strict=True))
@@ -325,7 +333,7 @@ def record_result(dd, report, digest, account_id, account_name, created_at, team
         won = 'home' if totals['home']['runs'] > totals['away']['runs'] else 'away'
         lost = 'away' if won == 'home' else 'home'
         run['results'].append(dict(winner=slots[won], loser=slots[lost], home=slots['home'], away=slots['away']))
-        _, _, reached = postseason(run, rankings(run, season)[1])
+        _, _, reached = postseason(run, rankings(run, season)[1], season)
         side = 'home' if slots['home'] == 0 else 'away'
         aggregate = record_goals(dd, run, season, report, side, reached, match_skill(report))
         stats = run.setdefault('stats', {})
@@ -410,7 +418,7 @@ def enter(dd, season, response, params, node, team_id, account_id):
         raise DDRequestError('Unsupported Mini Seasons game length.')
     length = requested if requested in (3, 9) else (run or {}).get('game_length', GAME_LENGTH)
     restart = bool(run and int(params.get('start_new', 0)) == 1
-                   and postseason(run, rankings(run, season)[1])[1] is None)
+                   and postseason(run, rankings(run, season)[1], season)[1] is None)
     new = run is None or restart
     if new:
         previous = deepcopy(run or {})
@@ -471,7 +479,7 @@ def reply(dd, response, route, params, node, team_id, account_id):
         return squad_route(dd, season, run, response, route, params, node)
     elif method == 'start_game':
         day = len(run['results'])
-        phase, matchup, _ = postseason(run, rankings(run, season)[1])
+        phase, matchup, _ = postseason(run, rankings(run, season)[1], season)
         if matchup is None:
             raise DDRequestError('This local Mini Season is complete.')
         if run['pending'] != day:

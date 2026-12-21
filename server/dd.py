@@ -26,7 +26,7 @@ import dd_quest
 import dd_showdown
 from dd_economy import DDRequestError, GURRIEL, rarity
 from dd_moments import OPPONENT as MOMENT_OPPONENT, reply as moment_reply
-from dd_shop_local import LOCAL_EDITION_ITEMS
+from dd_shop_local import LOCAL_EDITION_ITEMS, WBC_REWARDS
 
 TEAM_ID = 10001
 LOCAL_ACCOUNT_ID = 0x0123456789abcdef
@@ -153,9 +153,7 @@ class Card:
                     throw_hand=('R', 'L', 'R', 'R')[(team >> 30) & 3])
 
     def game_fields(self):
-        a = self.attributes
-        zones = ','.join(map(str, struct.unpack_from('<3I', a, 28)))
-        ratings = '|'.join(map(str, (self.rank, *a[:28], zones, *a[40:], max(0, 100 - a[1] - a[2]))))
+        ratings = attribute_text(self.attributes)
         looks = (struct.unpack_from('<3I', self.looks), self.looks[12:16],
                  *((value,) for value in self.looks[16:46]), self.looks[46:240], self.looks[240:])
         join = lambda groups: '|'.join(','.join(map(str, group)) for group in groups)
@@ -275,8 +273,13 @@ def choose_roster_card(source, candidates, team):
     return (winners[0], None) if len(winners) == 1 else (None, 'ambiguous LE90 name')
 
 
+def attribute_text(a):
+    zones = ','.join(map(str, struct.unpack_from('<3I', a, 28)))
+    return '|'.join(map(str, (a[3], *a[:28], zones, *a[40:], max(0, 100 - a[1] - a[2]))))
+
+
 def imported_attributes(card, source):
-    attributes = bytearray(card.attributes)
+    attributes = bytearray(card.attributes if card is not None else bytes(78))
     attributes[3] = source['ovr']
     ratings = RATINGS | {
         'base_stealing': 16, 'reaction_left': 21, 'reaction_right': 22,
@@ -502,21 +505,35 @@ class DiamondDynasty:
             if binding is not None:
                 self.cards[item] = replace(card, art=(binding.handle, binding.id or card.item, binding.border_style))
 
-    def make_local_shop_card(self, roster_item, record):
+    def with_local_edition_art(self, card):
+        if self.mounted_reward_art:
+            binding = self.mounted_reward_art.binding(f'{card.first} {card.last}', card.imported['series'],
+                                                      card.imported['team_short_name'], exact=True)
+            if binding:
+                return replace(card, art=(binding.handle, binding.id or card.item, binding.border_style))
+        return card
+
+    def make_local_edition(self, edition):
+        roster_item, record = edition.roster_item, edition.record
+        existing = self.cards.get(edition.item)
+        if existing is not None:
+            return existing if existing.imported and existing.imported['uuid'] == record['uuid'] else None
         native = self.cards.get(roster_item)
+        if native is None:
+            # Some WBC players are in the full LE90 roster but outside MLB clubs.
+            identities = self.reward_roster.get(dd_programs.normalized(record['name']), ())
+            native = next((row for row in identities if row.item == roster_item), None)
         if native is None or native.imported is not None:
             return None
         card = replace(native, imported=record, attributes=imported_attributes(native, record))
-        existing = self.cards.get(card.item)
-        if existing is None:
-            return card
-        if existing.imported is not None and existing.imported['uuid'] == record['uuid']:
-            return existing
-        return None
+        return self.with_local_edition_art(card)
 
     def bind_reward_metadata(self, records, identities, roster_bindings, display_bindings, *, mounted_art=None):
         self.reward_art = display_bindings
         self.mounted_reward_art = mounted_art
+        # Restored editions already received their roster fallback in bind_card_art.
+        for item in LOCAL_EDITION_ITEMS.keys() & self.cards.keys():
+            self.cards[item] = self.with_local_edition_art(self.cards[item])
         for row in records:
             self.reward_catalogue[dd_programs.normalized(row['name'])].append(row)
         for card in identities:
@@ -1171,6 +1188,12 @@ class DiamondDynasty:
             position = {}
         first, _, last = spec.name.partition(' ')
         attributes = '|'.join((str(rank), *(('0',) * 28), '0,0,0', *(('0',) * 38), '0'))
+        if record := WBC_REWARDS.get(spec.catalogue_uuid):
+            attributes = attribute_text(imported_attributes(None, record))
+            biography.update(jersey_number=record['jersey_number'], original_jersey_number=record['jersey_number'],
+                             bat_hand='RLS'.index(record['bat_hand']), throw_hand='RL'.index(record['throw_hand']))
+            for secondary in record['secondary_positions']:
+                biography[f'secondary_pos_{secondary.lower()}'] = 'true'
         # The biography reader checks roster_player_id before reading either name.
         return dict(roster_player_id=donor.player_id if donor is not None else 0,
                     first_name=first, last_name=last, name=spec.name, **position,
@@ -1182,7 +1205,7 @@ class DiamondDynasty:
         card = self.cards.get(item)
         if card is None and item in LOCAL_EDITION_ITEMS:
             edition = LOCAL_EDITION_ITEMS[item]
-            card = self.make_local_shop_card(edition.roster_item, edition.record)
+            card = self.make_local_edition(edition)
         if card is None:
             if item in dd_programs.STANDIN_CARDS:
                 fields = dd_economy.item_fields(self, item)

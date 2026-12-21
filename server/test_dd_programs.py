@@ -249,6 +249,78 @@ class ProgramProtocolTest(unittest.TestCase):
                 self.assertEqual((tier.get('name'), tier.get('texture_name')), (name, texture))
                 self.assertTrue(item.findall('item_exclusives/item_exclusive'))
 
+    def test_wbc99_recorded_track_and_missions(self):
+        program = programs.PROGRAMS[programs.WBC99]
+        self.assertEqual([threshold for threshold, _ in program.levels], list(range(10, 101, 10)))
+        self.assertEqual([rewards for _, rewards in program.levels if rewards[0].kind == 'pack'],
+                         [(programs.SHOW,) * 5, (programs.BALLIN,) * 5, (programs.BALLIN,) * 5])
+        cards = [rewards[0].value for _, rewards in program.levels if rewards[0].kind == 'card']
+        self.assertEqual([card.standin for card in cards],
+                         [765071097, 666573950, 770563010, 623374226, 744771806, 667898342, 558776674])
+        self.assertTrue(all(card.catalogue_uuid and card.rank == 99 for card in cards))
+        self.assertEqual(len(program.tasks), 21)
+        self.assertTrue(all(task.modes == programs.ANY_MODE and task.points == 10 for task in program.tasks))
+        for tasks, expected, prefix in (
+                (program.tasks[:7], [('Ondrej Satoria', 85), ('Raidel Martínez', 86), ('Johan Camargo', 80),
+                                     ('Vance Worley', 86), ('Kensuke Kondoh', 89), ('Eddie Rosario', 89),
+                                     ('Teruaki Sato', 84)], 'edition-'),
+                (program.tasks[14:], [('Bo-gyeong Moon', 89), ('Hyun-Jin Ryu', 86), ('Hyun-Min Ahn', 89),
+                                      ('Adam Ottavino', 87), ('James Paxton', 87), ('An-Ko Lin', 87),
+                                      ('Didi Gregorius', 89)], 'bonus-')):
+            for task, (name, rank) in zip(tasks, expected, strict=True):
+                self.assertEqual((task.key, task.stat, task.target), (prefix + programs.normalized(name), 'pxp', 500))
+                editions = (84,) if name == 'Teruaki Sato' else (rank, 99)
+                self.assertEqual(task.selector, ('editions', (name, programs.WBC_SERIES, editions)))
+        self.assertEqual([(task.stat, task.target, task.repeatable) for task in program.tasks[7:14]],
+                         [('hits', 10, False), ('strikeouts', 10, False), ('pxp', 1000, False),
+                          ('pxp', 2026, True), ('hits', 26, False), ('innings', 26, False),
+                          ('strikeouts', 26, False)])
+        self.assertTrue(all(task.selector == ('series', programs.WBC_SERIES) for task in program.tasks[7:11]))
+        self.assertTrue(all(not task.selector for task in program.tasks[11:14]))
+
+    def test_wbc99_saved_claim_survives_backfill_and_crosses_next_tier_once(self):
+        state = deepcopy(self.dd.state)
+        state['dd_programs'] = {'26109': dict(points=10, tiers=[10], bonus=0, receipts=['old-game'],
+                                             units={'any-hits': 26, 'any-innings': 77, 'series-pxp-2026': 6077})}
+        state['progression'] = dict(xp=1000, stats=dict(hits=26, pitching_outs=90, strikeouts=40))
+        economy.give_item(state, 765071097, no_sell=True)
+        self.dd.save(state)
+        self.restart()
+        program = programs.PROGRAMS[programs.WBC99]
+        view = self.call('program.view', program_id=program.id).find('program')
+        self.assertEqual(view.get('tickets_earned'), '10')
+        state = deepcopy(self.dd.state)
+        self.assertFalse(programs.credit(self.dd, state, program, 'old-game', {'any-innings': 1}))
+        increments = {'any-innings': 1, 'series-pxp-2026': 1}
+        self.assertTrue(programs.credit(self.dd, state, program, 'new-game', increments))
+        self.dd.save(state)
+        self.restart()
+        state = self.dd.state
+        self.assertFalse(programs.credit(self.dd, state, program, 'new-game', increments))
+        saved = programs.saved_program(state, program)
+        self.assertEqual((saved['points'], saved['tiers'], saved['receipts']), (30, [10, 20, 30], ['old-game', 'new-game']))
+        self.assertEqual(saved['units']['series-pxp-2026'], 6078)
+        self.assertEqual(state['progression']['xp'], 2000)
+        self.assertEqual([state['owned_items'][item] for item in ('765071097', '666573950')], [1, 1])
+
+    def test_wbc99_rosario_uses_full_roster_for_local_edition(self):
+        from dd_shop_local import LOCAL_EDITIONS
+        players = load_players(ol.ROSTER_SOURCE, include_non_mlb=True)
+        self.dd = DiamondDynasty(self.path, load_catalogue(ol.ROSTER_SOURCE, records=[]))
+        self.dd.bind_reward_metadata([], players.values(), {}, {})
+        reward = programs.PROGRAMS[programs.WBC99].levels[7][1][0]
+        edition = LOCAL_EDITIONS[reward.value.catalogue_uuid]
+        state = deepcopy(self.dd.state)
+        item, _ = programs.grant(self.dd, state, reward)
+        self.assertEqual(item, edition.item)
+        self.dd.save(state)
+        self.restart()
+        card = self.dd.cards[item]
+        self.assertEqual((card.player_id, card.rank, card.fields()['display_position']), (15365, 99, 'LF'))
+        task = next(task for task in programs.PROGRAMS[programs.WBC99].tasks if task.key == 'edition-eddierosario')
+        self.assertTrue(programs.matches(self.dd, card, task.selector))
+        self.assertIn(item, self.dd.owned(self.dd.state))
+
     def test_wbc99_reward_faces_and_card_details(self):
         view = self.call('program.view', program_id=programs.WBC99)
         expected = (

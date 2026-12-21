@@ -79,6 +79,17 @@ Play skips the guarded offline warm-up when this manifest is staged. For package
 
 The base local roster works offline. To get the public card list, run the same setup command again with `--fetch-cards`. For the list and pictures, use `--fetch-card-art`. Use the same setup options as on the first run, including `--h2h` if you chose it. These options contact the publisher's public sites from your PC and save the results into your installation. Allow extra time and disk space for the pictures. The setup checks its art cache on a repeat run.
 
+### Check and update cards
+
+Use the same app0 and run folders as setup. Keep `--import-cache` if you used it. Choose one flag per run.
+
+- `--verify-cards` checks your saved list, mapped pictures and game textures offline. It shows the list date and names up to 200 missing or damaged pictures. Press Ctrl+C to cancel.
+- `--check-new-cards` contacts the public site to compare the card count and series. It can miss rating changes and swaps that leave the count unchanged.
+
+Neither check changes your files. The last line gives the result in JSON. Exit code 0 means all clear, 3 means files need attention or an update is available, and 1 means the check failed or was canceled.
+
+To update or resume a download, run `--fetch-card-art` again. It refreshes the full list, reuses valid pictures and prepares any textures that need updating.
+
 When you choose **Set up a newer version**, your card list and cached pictures carry over even if you are offline.
 
 ## Known limitations
