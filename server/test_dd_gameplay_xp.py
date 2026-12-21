@@ -5,7 +5,9 @@ import struct
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+from contextlib import nullcontext
 from pathlib import Path
+from unittest.mock import patch
 
 import dd_progression
 import olserver as ol
@@ -65,7 +67,7 @@ def upload_fixture(mode, *, difficulty='Rookie'):
 
 
 class GameplayXPReceiptTest(unittest.IsolatedAsyncioTestCase):
-    async def settle_and_retry(self, mode, xp):
+    async def settle_and_retry(self, mode, xp, *, break_copy=None):
         payload = upload_fixture(mode)
         players = load_players(ol.ROSTER_SOURCE)
         args = load_catalogue(ol.ROSTER_SOURCE, players=players), load_clubs(ol.ROSTER_SOURCE, players)
@@ -73,6 +75,8 @@ class GameplayXPReceiptTest(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'profile.json'
             logs = []
+            if break_copy == 'folder':  # a file where the report folder belongs
+                (Path(folder) / 'reports').write_text('in the way', encoding='utf-8')
             dd = DiamondDynasty(path, *args)
             dd.reply('arena_team.create', {'name': 'Local Nine'})
             if mode == 3:
@@ -113,12 +117,33 @@ class GameplayXPReceiptTest(unittest.IsolatedAsyncioTestCase):
                 saved = DiamondDynasty(path, *args)
                 post = ET.fromstring(saved.reply('mlb_game.view_post_game', {'uuid': GAME_UUID})).find('post_game')
                 self.assertEqual(post.get('earned_tickets'), str(xp))
+            return logs, Path(folder) / 'reports'
 
     async def test_cpu_upload_pays_115_xp_once(self):
         await self.settle_and_retry(3, 115)
 
     async def test_mini_seasons_upload_pays_185_xp_once(self):
         await self.settle_and_retry(6, 185)
+
+    async def test_a_report_copy_that_cannot_be_saved_keeps_the_connection_and_the_result(self):
+        write = Path.write_bytes
+
+        def locked(self, data):
+            if self.suffix != '.bin':
+                return write(self, data)
+            write(self, data[:9])  # Windows can fail after the file was created
+            raise PermissionError(13, 'The process cannot access the file', str(self), 32)
+
+        for broken in ('folder', 'write'):
+            with self.subTest(broken=broken), (patch.object(Path, 'write_bytes', locked) if broken == 'write'
+                                               else nullcontext()):
+                logs, reports = await self.settle_and_retry(3, 115, break_copy=broken)
+                failed = [line for line in logs if 'could not save a copy of this report' in line]
+                self.assertEqual(len(failed), 2)
+                self.assertNotIn(str(reports.parent), ''.join(failed))
+                self.assertFalse(any('saved report' in line or 'closed (' in line and 'Error' in line for line in logs))
+                if broken == 'write':
+                    self.assertIn('Windows error 32', failed[0])
 
     def test_incomplete_or_unverified_stats_use_the_local_credit(self):
         rookie = ol.decode_cpu_report(upload_fixture(3))

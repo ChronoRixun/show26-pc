@@ -19,6 +19,7 @@ import stat
 import struct
 import time
 import zipfile
+from contextlib import suppress
 from pathlib import Path
 from typing import NamedTuple
 from xml.etree import ElementTree as ET
@@ -736,11 +737,7 @@ async def handle_binary(reader, writer, log, cid, port, auth_code, roster_metada
                 upload = req['blobs'].get('game_data') if operation in ('mlb_game.create', 'raids.update_progress') else None
                 if upload:
                     digest = hashlib.sha256(upload).hexdigest()
-                    cpu_reports.mkdir(exist_ok=True)
-                    target = cpu_reports / f'{digest}.bin'
-                    if not target.exists():
-                        target.write_bytes(upload)
-                    log(f'[cpu] saved report {target.name}, {len(upload)} bytes, prefix={upload[0]:#04x}')
+                    save_report_copy(cpu_reports / f'{digest}.bin', upload, log)
                     try:
                         decoded = decode_cpu_report(upload)
                         summary = {key: decoded[key] for key in
@@ -798,6 +795,24 @@ def server_context(certs=CERTS):
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(certs / 'server.pem', certs / 'server.key')
     return context
+
+
+def save_report_copy(target, upload, log):
+    """Keep a copy of a finished game's report for diagnosis. The report counts with or without the copy."""
+    try:
+        target.parent.mkdir(exist_ok=True)
+        if not target.exists():
+            try:
+                target.write_bytes(upload)
+            except OSError:
+                with suppress(OSError):
+                    target.unlink()  # a partial copy would pass for a complete one next time
+                raise
+    except OSError as error:
+        log(f'[cpu] could not save a copy of this report: {error.strerror} (error {error.errno}, '
+            f'Windows error {getattr(error, "winerror", None)}); the report itself is still used')
+    else:
+        log(f'[cpu] saved report {target.name}, {len(upload)} bytes, prefix={upload[0]:#04x}')
 
 
 async def start_binary(log, port=PORT, auth_code=AUTH_CODE, roster_metadata=None, dd=None, challenge=None,

@@ -1016,7 +1016,7 @@ class CapabilitiesTest(unittest.TestCase):
         self.assertEqual(data['experimental_render_sizes'], ['900p', '720p'])
         self.assertEqual(data['shadow_scale'], ['auto', 'on', 'off'])
         self.assertEqual(data['gpu_info'], 1)
-        self.assertEqual(data['capabilities'], ['mod-overlay-v1'])
+        self.assertEqual(data['capabilities'], ['mod-overlay-v1', 'card-checks-v1'])
 
 
 REAL_DETECTED_GPU = play26.detected_gpu
@@ -1094,6 +1094,21 @@ class GpuInfoTest(unittest.TestCase):
             self.assertIsInstance(data['dedicated_mb'], int)
 
 
+class TextureHeadroomDefaultTest(unittest.TestCase):
+    def test_on_by_default_and_a_player_value_wins(self):
+        for inherited, expected in ((None, '1'), ('', '1'), (' ', '1'), ('0', '0'), ('1', '1')):
+            for guarded in (False, True):
+                with (
+                    self.subTest(inherited=inherited, guarded=guarded),
+                    patch.dict(os.environ, {} if inherited is None else {play26.TEXTURE_HEADROOM_ENV: inherited}, clear=True),
+                    patch.object(play26, 'display_work_area', return_value=None),
+                    patch.object(play26, 'detected_gpu', return_value=card(8192)),
+                    patch.object(play26, 'announce_shadow'),
+                ):
+                    env = play26.game_environment(Path(tempfile.gettempdir()), local=False, guarded=guarded)
+                    self.assertEqual(env['KYTY_VRAM_REUSE_HEADROOM'], expected)
+
+
 class ShadowDefaultTest(unittest.TestCase):
     def shadow(self, inherited, detected=card(12288)):
         with (
@@ -1130,11 +1145,12 @@ class ShadowDefaultTest(unittest.TestCase):
         self.assertIn('not supported, off', line)
 
     def test_auto_by_dedicated_memory(self):
-        for megabytes, expected, sign in ((6144, '2', '<='), (7168, '2', '<='), (8192, '0', '>'), (12288, '0', '>')):
+        for megabytes, expected, sign in ((6144, '2', '<='), (7891, '2', '<='), (8192, '2', '<='), (8193, '0', '>'),
+                                          (10053, '0', '>'), (12288, '0', '>')):
             for inherited in ({}, {'KYTY_SHADOW_SCALE': ''}, {'KYTY_SHADOW_SCALE': ' ', 'KYTY_SHADOW_SCALE_REASON': 'stale'}):
                 with self.subTest(megabytes=megabytes, inherited=inherited):
                     env, line, detections = self.shadow(inherited, card(megabytes, 'NVIDIA GeForce GTX 1660 Ti'))
-                    reason = f'auto: NVIDIA GeForce GTX 1660 Ti, {megabytes} MB dedicated {sign} 7168 MB'
+                    reason = f'auto: NVIDIA GeForce GTX 1660 Ti, {megabytes} MB dedicated {sign} 8192 MB'
                     self.assertEqual((env['KYTY_SHADOW_SCALE'], env['KYTY_SHADOW_SCALE_REASON']), (expected, reason))
                     self.assertEqual(line, f"Half-size shadows: {'on' if expected == '2' else 'off'} ({reason})")
                     self.assertEqual(detections, 1)
@@ -1156,7 +1172,7 @@ class ShadowDefaultTest(unittest.TestCase):
             env = {}
             line = play26.apply_shadow_default(env)
         self.assertEqual(env['KYTY_SHADOW_SCALE'], '2')
-        self.assertEqual(line, 'Half-size shadows: on (auto: NVIDIA GeForce GTX 1660 Ti, 6144 MB dedicated <= 7168 MB)')
+        self.assertEqual(line, 'Half-size shadows: on (auto: NVIDIA GeForce GTX 1660 Ti, 6144 MB dedicated <= 8192 MB)')
 
     def test_each_line_is_printed_once(self):
         with (
