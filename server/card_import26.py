@@ -33,6 +33,10 @@ POSITIONS = ('SP', 'RP', 'CP', 'C', '1B', '2B', '3B', 'SS', 'LF', 'CF', 'RF', 'D
 UUID = re.compile(r'[a-f0-9]{32}')
 RAW_ARCHIVE = re.compile(r'raw-pages-[a-f0-9]{64}\.zip')
 MAX_RESPONSE = 2 * 1024 * 1024
+# The site uses this series on cards before listing it in its own series metadata.
+SERIES_ALIASES = {
+    '2026 Topps Chrome Update Series Baseball': '2026 Topps Update Series Baseball',
+}
 
 RATINGS = (
     'stamina', 'pitching_clutch', 'bb_per_bf', 'hr_per_bf', 'pitch_velocity',
@@ -137,6 +141,28 @@ def read_metadata(data):
     return series, sets
 
 
+def display_series(name, series):
+    """The listed series whose numeric ID the game shows for this one. The card keeps its own series name."""
+    if name in series:
+        if series[name] < 0:
+            raise ValueError(f'invalid card series: {name}')
+        return name
+    # Live eligibility and collections use the series name, so a missing Live entry is never replaced.
+    if name == 'Live':
+        raise ValueError('missing Live series metadata')
+    for label in (SERIES_ALIASES.get(name), 'Milestone'):
+        if label and series.get(label, -1) > 0:
+            return label
+    raise ValueError(f'unrecognized series: {name}')
+
+
+def report_unknown_series(cards, series, report):
+    counts = Counter(card['series'] for card in cards if card['series'] not in series)
+    for name, count in counts.items():
+        report(f"import: series not in the site's list: {name} ({count} {'card' if count == 1 else 'cards'}), "
+               f'shown as {display_series(name, series)}')
+
+
 def normalize(card, series):
     if not isinstance(card, dict) or card.get('type') != 'mlb_card':
         raise ValueError('expected an mlb_card item')
@@ -150,9 +176,7 @@ def normalize(card, series):
         raise ValueError(f'invalid card UUID: {result["uuid"]}')
     if result['rarity'] not in RARITIES or result['display_position'] not in POSITIONS:
         raise ValueError(f'unrecognized rarity or primary position on {result["name"]}')
-    if result['series'] not in series or series[result['series']] < 0:
-        raise ValueError(f'unrecognized series on {result["name"]}: {result["series"]}')
-    result['series_id'] = series[result['series']]
+    result['series_id'] = series[display_series(result['series'], series)]
     ovr = card.get('ovr')
     if type(ovr) is not int or not 0 <= ovr <= 99:
         raise ValueError(f'invalid OVR on {result["name"]}: {ovr}')
@@ -203,6 +227,7 @@ def collect(read, report):
             cards[card['uuid']] = card
         report(f'import: page {page}/{total}')
         page += 1
+    report_unknown_series(cards.values(), series, report)
     return files, list(cards.values()), total, series, sets
 
 

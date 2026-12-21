@@ -38,6 +38,43 @@ class CardImportTest(unittest.TestCase):
     def make_page(*items):
         return json.dumps(dict(page=1, per_page=25, total_pages=1, items=items)).encode()
 
+    def import_with_series(self, card_series, listed):
+        from card_import26 import META_URL, import_catalogue
+
+        rows = [{'series_id': -1, 'name': 'All'}, *({'series_id': number, 'name': name} for name, number in listed)]
+        self.responses[META_URL] = json.dumps({'series': rows, 'sets': ['All', '', 'CORE']}).encode()
+        self.responses[self.page_url] = self.make_page(
+            sample_card(series=card_series), sample_card(uuid='b' * 32, name='Listed Player', series=listed[0][0]))
+        lines = []
+        manifest = import_catalogue(self.root, fetch=self.responses.__getitem__, report=lines.append)
+        return manifest, {card['uuid'][0]: card for card in json.loads((self.root / 'items-mlb_card.json').read_text())}, lines
+
+    def test_a_series_the_site_does_not_list_keeps_its_cards(self):
+        from card_import26 import import_catalogue
+
+        chrome = '2026 Topps Chrome Update Series Baseball'
+        manifest, cards, lines = self.import_with_series(
+            chrome, (('2026 Topps Update Series Baseball', 10073), ('Milestone', 10022)))
+        self.assertEqual(manifest['item_count'], 2)
+        self.assertEqual((cards['a']['series'], cards['a']['series_id']), (chrome, 10073))
+        self.assertEqual(manifest['series_counts'][chrome], 1)
+        self.assertIn(f"import: series not in the site's list: {chrome} (1 card), "
+                      'shown as 2026 Topps Update Series Baseball', lines)
+        before = (self.root / 'items-mlb_card.json').read_bytes()
+        self.assertEqual(import_catalogue(self.root, offline=True, fetch={}.__getitem__), manifest)
+        self.assertEqual((self.root / 'items-mlb_card.json').read_bytes(), before)
+
+    def test_any_other_unlisted_series_borrows_milestone_and_never_live(self):
+        manifest, cards, lines = self.import_with_series('Brand New Series', (('Live', 1337), ('Milestone', 10022)))
+        self.assertEqual((cards['a']['series'], cards['a']['series_id']), ('Brand New Series', 10022))
+        self.assertTrue(any('Brand New Series (1 card), shown as Milestone' in line for line in lines))
+
+    def test_unusable_series_metadata_still_stops_the_import(self):
+        for series, listed in (('Brand New Series', (('Live', 1337),)), ('Live', (('Milestone', 10022),)),
+                               ('All', (('Milestone', 10022),))):
+            with self.subTest(series=series), self.assertRaises(ValueError):
+                self.import_with_series(series, listed)
+
     def test_offline_rebuild_preserves_card_fields_and_raw_hashes(self):
         from card_import26 import import_catalogue
 
