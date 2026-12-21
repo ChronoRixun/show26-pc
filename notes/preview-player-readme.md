@@ -49,7 +49,7 @@ Open PowerShell in the folder where you extracted this package. Replace the exam
 .\python\python.exe -B tools\korean26.py "C:\Downloads\MLB26_KR_066_FINAL.zip" "D:\My Dumps\Show 26\app0" "D:\Show 26 mods\korean-066"
 ```
 
-Move the finished `korean-066` folder into `data\games\show26\data\mods` in the launcher's data folder, then turn it on in the **Mods** page of the Show 26 tile. The launcher can't import this ZIP directly yet. Commentary captions aren't included, and four small labels on the attributes screen are blank. The pack contains parts of the game, so please don't share it.
+Move the finished `korean-066` folder into `data\games\show26\data\mods` in the launcher's data folder, then open the **Mods** page of the Show 26 tile and check that it is on. It is switched on when it appears. The launcher can't import this ZIP directly yet. Commentary captions aren't included, and four small labels on the attributes screen are blank. The pack contains parts of the game, so please don't share it.
 
 Translation by a Korean PS5 community. Korean font: Galmuri by Lee Minseo, SIL Open Font License 1.1. The importer copies the font's licence into the pack.
 
