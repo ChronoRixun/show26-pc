@@ -26,7 +26,7 @@ from prepare26 import (
 SERVER_FILES = (
     'card_art26.py', 'card_art_runtime.py', 'card_import26.py', 'challenge.py', 'dd.py',
     'dd_affinity.py', 'dd_exchanges.py', 'dd_gameplay_xp.py', 'dd_programs.py',
-    'dd_conquest.py', 'dd_economy.py', 'dd_mini.py', 'dd_moments.py', 'dd_progression.py', 'dd_quest.py',
+    'dd_conquest.py', 'dd_economy.py', 'dd_equipment.py', 'dd_mini.py', 'dd_moments.py', 'dd_progression.py', 'dd_quest.py',
     'dd_conquest_catalog.py', 'dd_conquest_field.py', 'dd_conquest_local.py',
     'dd_mini_catalog.py', 'dd_mini_progress.py', 'dd_moments_catalog.py', 'dd_moments_entries.py',
     'dd_shop_local.py',
@@ -54,7 +54,8 @@ PILLOW_WHEEL = f'pillow-{PILLOW_RELEASE}-cp314-cp314-win_amd64.whl'
 PILLOW_SHA256 = 'f7cbb7a64e7ec664775195e4f81923bc8a93d9451b963f844e59118f63147a7a'
 SEALED_PYTHON_PATH = b'python314.zip\n.\n../tools\n../server\n../python-packages\n'
 CERT_PROGRAMS = {'gen_key': 'programs/pkey/gen_key.exe', 'cert_write': 'programs/x509/cert_write.exe'}
-PACKAGE_TOOLS = ('prepare26.py', 'play26.py', 'carry26.py', 'carry_cards26.py', 'uniform_cache26.py', 'lang26.py', 'korean26.py')
+PACKAGE_TOOLS = ('prepare26.py', 'play26.py', 'carry26.py', 'carry_cards26.py', 'uniform_cache26.py', 'lang26.py', 'korean26.py',
+                 'switch_save26.py')
 PROJECT_HELPERS = ('tools/filelist26.py', 'tools/install26.py', 'tools/pkg_metadata26.py', 'tools/prewarm26.py',
                    'tools/card_checks26.py')
 REBUILD_TOOLS = ('package26.py', 'parts26.py', 'set26.py', 'notices26.py', 'notices26.json',

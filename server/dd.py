@@ -17,6 +17,7 @@ from card_import26 import CARD_ROOT, ITEMS_FILE, RARITIES
 import dd_affinity
 import dd_conquest
 import dd_economy
+import dd_equipment
 import dd_exchanges
 import dd_mini
 import dd_moments_catalog
@@ -453,9 +454,11 @@ def read_unlock_setting(path):
 
 
 class DiamondDynasty:
-    def __init__(self, path, catalogue, clubs=None, *, unlock_setting=None, unlock_all_cards=None, read_only=False):
+    def __init__(self, path, catalogue, clubs=None, *, unlock_setting=None, unlock_all_cards=None, read_only=False,
+                 equipment=None):
         self.path = path
         self.read_only = read_only
+        self.equipment = equipment
         self.cards, self.initial, self.reward = catalogue
         self.reward_catalogue = defaultdict(list)
         self.reward_roster = defaultdict(list)
@@ -760,7 +763,8 @@ class DiamondDynasty:
         elif squad != state['squad']:
             self.save(dict(state, squad=squad))
 
-    def view_team(self, response, club=None, *, squad_override=None, cards_override=None, team_overrides=None):
+    def view_team(self, response, club=None, *, squad_override=None, cards_override=None, team_overrides=None,
+                  team_equipment=None):
         if club is None:
             team, cards, squad = self.team_attrs(), self.cards, self.active_squad()
         else:
@@ -779,6 +783,13 @@ class DiamondDynasty:
                       tertiary_hue=0, tertiary_saturation=0, tertiary_brightness=0)
         fields.update(team)
         fields.update(team_overrides or {})
+        player_equipment = None
+        if team_equipment:
+            # The matchup reader takes the bat model from the team slot and
+            # also parses the position-indexed item IDs on each player's row.
+            fields.update({f'item_slot_{slot}': item for slot, item in team_equipment.items()})
+            player_equipment = ','.join(str(team_equipment.get(slot, 0))
+                                        for slot in range(dd_equipment.TEAM_SLOT_COUNT))
         node(response, 'arena_team', **fields)
         players = node(response, 'arena_players', total=26, appearance_names='|'.join(APPEARANCE_NAMES),
                        attribute_names='|'.join(('ovr', *NATIVE_ATTRIBUTES, 'bat_prc_c_field')),
@@ -788,6 +799,8 @@ class DiamondDynasty:
             for index, row in enumerate(squad[group]):
                 item, pos = row if group == 'lineup' else (row, cards[row].position)
                 fields = cards[item].game_fields()
+                if player_equipment is not None:
+                    fields['item_equips'] = player_equipment
                 fields.update(pitching_role=0, pitching_position=0)
                 if group == 'lineup':
                     fields.update(rwdh_pos=pos, rwdh_ord=index, lwdh_pos=pos, lwdh_ord=index)
@@ -1231,6 +1244,11 @@ class DiamondDynasty:
         node(response, 'player', **fields)
 
     def reply(self, route, params, *, report=None):
+        if self.equipment is not None:
+            if route == 'inventory.client':
+                return self.equipment.template_reply(params)
+            if route == 'inventory.view2':
+                return self.equipment.quantity_reply((self.state or {}).get('owned_items', {}))
         response = ET.Element('response')
         showdown = self.state.get('showdown', {}).get('run') if self.state else None
         if route == 'arena_team.check_arena_state':
@@ -1258,8 +1276,12 @@ class DiamondDynasty:
                     self.cpu_progress_reply(response, route, params)
         elif dd_moments_catalog.scoped(self, route, params):
             dd_moments_catalog.reply(self, node, response, route, params)
+        elif route == 'inventory.view_collection' and params.get('filter_type') == 'Equipment':
+            dd_equipment.view_team_collection(self, node, response, params)
         elif not self.has_team:
             return None
+        elif route in ('arena_team.team_items', 'arena_team.equip'):
+            dd_equipment.team_items_reply(self, node, response, params, equip=route == 'arena_team.equip')
         elif route in ('inventory.get_filter', 'inventory.view_collection', 'inventory.search_collection'):
             self.card_inventory(response, params, route)
         elif route == 'inventory.view_item':
@@ -1314,7 +1336,15 @@ class DiamondDynasty:
                 pending, opponent = True, local_battle.club
             club = (opponent if pending and 'player_id' not in params
                     and str(params.get('team_id')) == str(opponent) and opponent in self.clubs else None)
-            self.view_team(response, club)
+            team_equipment = None
+            if (club is None and str(params.get('squad_type', 0)) == '0'
+                    # The PS5 sends tournament_team in a normal game against the CPU too: only a real ID counts.
+                    and all(str(params.get(key)).lower() in ('none', '', '0', '-1', 'false')
+                            for key in ('custom_team_id', 'tournament_team', 'raid_team_id', 'event_id'))
+                    and str(params.get('player_id', LOCAL_ACCOUNT_ID)) == str(LOCAL_ACCOUNT_ID)
+                    and all(str(params.get(key, TEAM_ID)) == str(TEAM_ID) for key in ('team_id', 'arena_team_id'))):
+                team_equipment = dd_equipment.equipped_team_items(self.state, dd_equipment.owned_team_slots(self))
+            self.view_team(response, club, team_equipment=team_equipment)
         elif route == 'arena_team.view_cpu_teams':
             self.view_cpu_teams(response)
         elif route == 'arena_team.view_by_team':

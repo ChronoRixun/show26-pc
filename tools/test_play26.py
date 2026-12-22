@@ -1016,7 +1016,7 @@ class CapabilitiesTest(unittest.TestCase):
         self.assertEqual(data['experimental_render_sizes'], ['900p', '720p'])
         self.assertEqual(data['shadow_scale'], ['auto', 'on', 'off'])
         self.assertEqual(data['gpu_info'], 1)
-        self.assertEqual(data['capabilities'], ['mod-overlay-v1', 'card-checks-v1'])
+        self.assertEqual(data['capabilities'], ['mod-overlay-v1', 'card-checks-v1', 'switch-careers-v1'])
 
 
 REAL_DETECTED_GPU = play26.detected_gpu

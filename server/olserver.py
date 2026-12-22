@@ -28,6 +28,7 @@ from challenge import ChallengeBoard
 from card_art_runtime import ArtBundle, PACKAGES, ROUTE as CARD_ART_ROUTE
 from card_import26 import ITEMS_FILE
 from dd import DDRequestError, DiamondDynasty, LOCAL_ACCOUNT_ID, load_card_records, load_catalogue, load_clubs, load_players
+from dd_equipment import EquipmentCatalogue
 from dd_showdown_local import cover_textures
 from local_ports import BIND, HTTPS_PORT, PORT, bind_conflict_message, is_port_conflict
 from player_name import LOCAL_NAME_ENV, validated_player_name
@@ -721,7 +722,8 @@ async def handle_binary(reader, writer, log, cid, port, auth_code, roster_metada
                                         'coachs_run_id', 'selected_challenge_id', 'filter_team_id', 'end_reason',
                                         'current_space_id', 'selected_space_id', 'peanut_amount', 'peanut_percentage',
                                         'concession_id', 'cost', 'perk_id', 'yip_id', 'treasure_id', 'gameplay_type',
-                                        'winning_criteria_achieved', 'losing_criteria_achieved')
+                                        'winning_criteria_achieved', 'losing_criteria_achieved', 'item_slot',
+                                        'is_cpu_game', 'matchmaking', 'tournament_team', 'vs_type')
                             summary = {key: fields[key] for key in selected if key in fields
                                        and type(fields[key]) in (int, str) and len(str(fields[key])) < 32}
                             log(f'[dd] #{req["id"]} {sorted(fields)} {summary}')
@@ -882,9 +884,14 @@ async def run(dd_save=DD_SAVE, *, roster_source=ROSTER_SOURCE, certs=CERTS, cpu_
         catalogue, art_dir = imported_card_paths(import_cache, art_key)
         records = load_card_records(catalogue)
     identities = load_players(roster_source, include_non_mlb=True)
+    try:
+        equipment = EquipmentCatalogue(roster_source.parent / 'RTTS')
+    except (OSError, ET.ParseError, KeyError, ValueError) as error:
+        equipment = None
+        log(f'local RTTS equipment unavailable ({error})')
     dd = DiamondDynasty(dd_save, load_catalogue(roster_source, players=players, records=records),
                         load_clubs(roster_source, players),
-                        unlock_setting=unlock_setting, unlock_all_cards=unlock_all_cards)
+                        unlock_setting=unlock_setting, unlock_all_cards=unlock_all_cards, equipment=equipment)
     log(f'loaded {len(dd.cards)} LE90-backed cards for the local account')
     log(f'unlock all cards: {"on" if dd.unlock_all_cards else "off"}')
     active = {card.imported['uuid'] for card in dd.cards.values() if card.imported is not None}

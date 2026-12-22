@@ -53,6 +53,21 @@ Move the finished `korean-066` folder into `data\games\show26\data\mods` in the 
 
 Translation by a Korean PS5 community. Korean font: Galmuri by Lee Minseo, SIL Open Font License 1.1. The importer copies the font's licence into the pack.
 
+### Road to the Show careers from the Switch version (experimental)
+
+If you have a save folder from the Switch version of MLB The Show 26 on your PC, this package can add its Road to the Show careers to your saves. It only adds careers. It never changes or replaces one you already have, and careers that are already there are skipped. Franchise and other modes aren't included. If a save doesn't have exactly the expected format, for example after a game update, nothing is added and you get a message.
+
+1. Start the game once, then close the game and the launcher.
+2. Make a copy of the folder `data\games\show26\run\_sd` in the launcher's data folder. That is your backup.
+3. Open PowerShell in the folder where you extracted this package. With the launcher, that is `packages\show26-sets\<version>` in its data folder. Replace the example paths with your own. The first line only checks the careers and lists them; the second one adds them:
+
+```powershell
+.\python\python.exe -B tools\switch_save26.py check "D:\My Switch save"
+.\python\python.exe -B tools\switch_save26.py convert "D:\My Switch save" "D:\The Show PC\show-pc\data\games\show26\run\_sd\savedata"
+```
+
+The folder you give must hold the career folders, named `CARR` followed by 16 characters. When it says "Done", start the game and open Road to the Show. If a career doesn't load, close the game and delete only the new `CARR` folder.
+
 ## Controls
 
 Xbox controllers, DualShock 4 and DualSense work over USB or Bluetooth. The game shows PlayStation button prompts. A keyboard also works: Enter or Space = Cross, Esc = Options, WASD = left stick, arrow keys = d-pad.
@@ -118,6 +133,7 @@ This project is built on other people's work:
 - **MinGW-w64 winpthreads** (`libwinpthread-1.dll`) by the MinGW-w64 project. The terms are in `licenses/toolchain/winpthreads/COPYING`.
 - These three DLLs come from the **WinLibs** GCC 15.2.0 / MinGW-w64 14.0.0 UCRT r7 build by Brecht Sanders (`licenses/toolchain/version_info.txt`).
 - **Python 3.14** by the Python Software Foundation (PSF licence, `python/LICENSE.txt`) and **Pillow** by Jeffrey A. Clark and contributors (MIT-CMU).
+- **Fastball**: the team and Road to the Show equipment here was worked out with the help of the research in [Fastball](https://github.com/sam110411/fastball) by samuel (sam110411), MIT, a separate project for the Switch version. No code or data from it is included.
 - **Mbed TLS** by the Mbed TLS contributors (Apache-2.0 or GPL-2.0-or-later), for the certificate tools.
 
 MLB The Show 26 belongs to its publishers. This package contains none of the game's files: you supply your own copy.
