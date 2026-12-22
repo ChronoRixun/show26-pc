@@ -1079,27 +1079,26 @@ class DiamondDynasty:
         node(rewards, 'reward', name='Stubs', item_id=0, qty_required=len(members), has_collected=claimed,
              stubs=STARTER_COLLECTION_STUBS, xp=0)
 
-    def inventory(self, response, params, *, squad_override=None):
+    def inventory(self, response, params, *, squad_override=None, allowed=lambda card: True):
         squad = self.active_squad() if squad_override is None else squad_override
         allow_loans = self.unlock_all_cards and squad_override is None
         players = self.playable(self.state) if allow_loans else self.owned(self.state)
-        available = sorted(players - set(ids(squad)))
+        available = [item for item in players - set(ids(squad)) if allowed(self.cards[item])]
         pos = int(params.get('filt_pos', -1))
         if pos >= 0:
             available = [item for item in available if self.cards[item].position == pos or
                          (pos == 9 and self.cards[item].position > 0)]
-        page, pages, per_page = 0, 1, 7
-        if allow_loans:
-            role = int(params.get('filt_role', -1))
-            if pos == 0 and role in (0, 1):
-                available = [item for item in available if self.cards[item].starter == (role == 0)]
-            available.sort(key=lambda item: (-self.cards[item].rank, self.cards[item].last, item))
-            pages = max(1, (len(available) + per_page - 1) // per_page)
-            page = max(0, min(int(params.get('page') or 0), pages - 1))
+        role = int(params.get('filt_role', -1))
+        if pos == 0 and role in (0, 1):     # the game asks for starters or for relievers
+            available = [item for item in available if self.cards[item].starter == (role == 0)]
+        available.sort(key=lambda item: (-self.cards[item].rank, self.cards[item].last, item))
+        # The picker's cursor stops at the seventh card, so everything behind it needs a page of its own.
+        per_page = 7
+        pages = max(1, (len(available) + per_page - 1) // per_page)
+        page = max(0, min(int(params.get('page') or 0), pages - 1))
         total = len(available)
         start = page * per_page
-        if allow_loans:
-            available = available[start:start + per_page]
+        available = available[start:start + per_page]
         cards = node(response, 'arena_cards', count=len(available), total=total)
         for index, item in enumerate(available, start + 1):
             node(cards, 'arena_card', **self.cards[item].fields(), new_position=max(0, pos),

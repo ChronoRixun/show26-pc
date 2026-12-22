@@ -1,10 +1,11 @@
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+from copy import deepcopy
 from pathlib import Path
 
 from dd import DDRequestError, DiamondDynasty, ids, load_catalogue, load_clubs, load_players, read_unlock_setting
-from dd_economy import GOLD_STARTER, STARTING_STUBS
+from dd_economy import GOLD_STARTER, STARTING_STUBS, give_item
 from olserver import ROSTER_SOURCE
 
 
@@ -143,6 +144,96 @@ class DiamondDynastyTest(unittest.TestCase):
         setting.write_text('{"unlock_all_cards":false}', encoding='utf-8')
         self.assertTrue(self.dd.unlock_all_cards)
         self.assertFalse(DiamondDynasty(self.path, self.catalogue, unlock_setting=setting).unlock_all_cards)
+
+    def picker(self, pos):
+        """All pages of the lineup picker, as the game asks for them."""
+        pages, page, last = [], 0, 1
+        while page < last:
+            response = self.request('arena_squad.filter_inventory', filt_pos=pos, page=page)
+            stats, cards = response.find('page_stats'), response.find('arena_cards')
+            rows = [int(row.get('id')) for row in cards.findall('arena_card')]
+            last = int(stats.get('max_page'))
+            self.assertEqual((stats.get('cur_page'), stats.get('per_page'), cards.get('count')), (str(page + 1), '7', str(len(rows))))
+            self.assertEqual(cards.get('total'), stats.get('total'))
+            pages.append(rows)
+            page += 1
+        self.assertEqual(int(stats.get('total')), sum(map(len, pages)))
+        return pages
+
+    def test_picker_reaches_every_owned_card(self):
+        self.create()
+        for owned in (0, 40, 600):
+            state = deepcopy(self.dd.state)
+            for item in sorted(self.dd.cards)[:owned]:
+                give_item(state, item)
+            self.dd.save(state)
+            before = self.path.read_bytes()
+            free = self.dd.owned(self.dd.state) - set(ids(self.dd.state['squad']))
+            for pos in range(10):
+                with self.subTest(owned=owned, pos=pos):
+                    fits = {item for item in free if self.dd.cards[item].position == pos
+                            or pos == 9 and self.dd.cards[item].position > 0}
+                    pages = self.picker(pos)
+                    self.assertTrue(all(len(rows) == 7 for rows in pages[:-1]))
+                    self.assertTrue(len(pages[-1]) <= 7 and (pages[-1] or len(pages) == 1))
+                    shown = [item for rows in pages for item in rows]
+                    self.assertEqual((len(shown), set(shown)), (len(fits), fits))
+                    ranks = [self.dd.cards[item].rank for item in shown]
+                    self.assertEqual(ranks, sorted(ranks, reverse=True))
+            self.assertEqual(self.path.read_bytes(), before)
+
+    def test_picker_page_edges(self):
+        self.create()
+        free = [item for item in sorted(self.dd.cards) if self.dd.cards[item].position == 6
+                and item not in self.dd.owned(self.dd.state)]
+        have = sum(map(len, self.picker(6)))
+        for total in (7, 8, 14, 15):
+            state = deepcopy(self.dd.state)
+            while have < total:
+                give_item(state, free.pop())
+                have += 1
+            self.dd.save(state)
+            self.assertEqual([len(rows) for rows in self.picker(6)], [7] * (total // 7) + [total % 7] * (total % 7 > 0))
+        # A page that no longer exists, for example after a swap, shows the last one.
+        for page in (99, -1):
+            view = self.request('arena_squad.filter_inventory', filt_pos=6, page=page)
+            self.assertEqual(view.find('page_stats').get('cur_page'), '3' if page == 99 else '1')
+
+    def test_a_card_from_the_second_page_goes_into_the_lineup(self):
+        self.create()
+        state = deepcopy(self.dd.state)
+        taken = {self.dd.cards[item].player_id for item in ids(state['squad'])}
+        for card in [card for card in self.dd.cards.values() if card.position == 6 and card.player_id not in taken][:20]:
+            give_item(state, card.item)
+        self.dd.save(state)
+        slot = next(index for index, (_, pos) in enumerate(self.dd.state['squad']['lineup']) if pos == 6)
+        chosen = self.picker(6)[1][3]
+        self.request('arena_squad.assign_player', type='lineup', slot=slot, item_mlb_player_id=chosen)
+        self.dd = DiamondDynasty(self.path, self.catalogue)
+        self.assertEqual(self.dd.state['squad']['lineup'][slot], [chosen, 6])
+
+    def test_picker_offers_starters_and_relievers_where_they_may_go(self):
+        self.create()
+        state = deepcopy(self.dd.state)
+        for item in sorted(item for item, card in self.dd.cards.items() if card.position == 0)[:60]:
+            give_item(state, item)
+        self.dd.save(state)
+        squad = self.dd.state['squad']
+        taken = {self.dd.cards[item].player_id for item in ids(squad)}
+        free = {item for item in self.dd.owned(self.dd.state) - set(ids(squad)) if self.dd.cards[item].position == 0}
+        for role, group in ((0, 'starters'), (1, 'relief')):
+            shown, page, pages = [], 0, 1
+            while page < pages:
+                view = self.request('arena_squad.filter_inventory', filt_pos=0, filt_role=role, filt_type=0, page=page)
+                shown += [int(row.get('id')) for row in view.findall('arena_cards/arena_card')]
+                page, pages = page + 1, int(view.find('page_stats').get('max_page'))
+            self.assertEqual(set(shown), {item for item in free if self.dd.cards[item].starter == (role == 0)})
+            self.assertGreater(len(shown), 7)
+            chosen = next(item for item in shown if self.dd.cards[item].player_id not in taken)
+            self.request('arena_squad.assign_player', type=group, slot=0, item_mlb_player_id=chosen)
+            self.assertEqual(self.dd.state['squad'][group][0], chosen)
+        both = self.request('arena_squad.filter_inventory', filt_pos=0, filt_role=-1)
+        self.assertEqual(int(both.find('page_stats').get('total')), len(free))
 
     def test_season_squad_edits_and_picker_exclude_ephemeral_loans(self):
         self.dd = DiamondDynasty(self.path, self.catalogue, unlock_all_cards=True)

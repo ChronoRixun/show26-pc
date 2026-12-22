@@ -438,13 +438,7 @@ def squad_route(dd, season, run, response, route, params, node):
         dd.lineup(response, squad_override=run['squad'])
         response.find('arena_lineups').set('is_season_squad', '1')
     elif method == 'filter_inventory':
-        dd.inventory(response, params, squad_override=run['squad'])
-        cards = response.find('arena_cards')
-        for entry in list(cards):
-            if not cap_allows(season, dd.cards[int(entry.get('item_id'))]):
-                cards.remove(entry)
-        cards.attrib.update(count=str(len(cards)), total=str(len(cards)))
-        response.find('page_stats').set('total', str(len(cards)))
+        dd.inventory(response, params, squad_override=run['squad'], allowed=lambda card: cap_allows(season, card))
     elif method in ('assign_player', 'swap_position', 'swap_player'):
         if run['pending'] is not None:
             raise DDRequestError('Finish the pending Mini Seasons fixture before editing the squad.')

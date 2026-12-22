@@ -579,6 +579,23 @@ class MiniSeasonCatalogTest(unittest.TestCase):
         self.enter(goal_id=season.challenge_id)
         view = self.call('arena_squad.filter_inventory', mini_run_id=season.id)
         self.assertIsNone(view.find("arena_cards/arena_card[@item_id='121937']"))
+        # Cards above the limit must not leave gaps or empty pages in front of the allowed ones.
+        state = deepcopy(self.dd.state)
+        for card in sorted((c for c in self.dd.cards.values() if c.position == 6), key=lambda c: -c.rank)[:12]:
+            economy.give_item(state, card.item)
+        for card in [c for c in self.dd.cards.values() if c.position == 6 and c.rank <= season.max_rank][:12]:
+            economy.give_item(state, card.item)
+        self.dd.save(state)
+        seen, page, pages = [], 0, 1
+        while page < pages:
+            view = self.call('arena_squad.filter_inventory', mini_run_id=season.id, filt_pos=6, page=page)
+            stats, rows = view.find('page_stats'), view.findall('arena_cards/arena_card')
+            pages, page = int(stats.get('max_page')), page + 1
+            self.assertEqual(len(rows), 7 if page < pages else int(stats.get('total')) - 7 * (pages - 1))
+            seen += [int(row.get('item_id')) for row in rows]
+        self.assertGreater(pages, 1)
+        self.assertEqual(len(set(seen)), len(seen))
+        self.assertTrue(all(self.dd.cards[item].rank <= season.max_rank for item in seen))
         saved = self.path.read_bytes()
         with self.assertRaisesRegex(ValueError, '79 OVR'):
             self.call('arena_squad.assign_player', mini_run_id=season.id, type='starters',
