@@ -1016,7 +1016,8 @@ class CapabilitiesTest(unittest.TestCase):
         self.assertEqual(data['experimental_render_sizes'], ['900p', '720p'])
         self.assertEqual(data['shadow_scale'], ['auto', 'on', 'off'])
         self.assertEqual(data['gpu_info'], 1)
-        self.assertEqual(data['capabilities'], ['mod-overlay-v1', 'card-checks-v1', 'switch-careers-v1'])
+        self.assertEqual(data['capabilities'], ['mod-overlay-v1', 'card-checks-v1', 'switch-careers-v1',
+                                                'spread-lighting-v1'])
 
 
 REAL_DETECTED_GPU = play26.detected_gpu
@@ -1122,6 +1123,23 @@ class BufferStepsDefaultTest(unittest.TestCase):
                 ):
                     env = play26.game_environment(Path(tempfile.gettempdir()), local=False, guarded=guarded)
                     self.assertEqual(env['KYTY_BUFFER_JOIN_LEAP'], expected)
+
+
+class SpreadLightingSwitchTest(unittest.TestCase):
+    def test_only_1_turns_it_on_and_everything_else_is_not_passed_on(self):
+        for inherited, expected in ((None, None), ('', None), ('0', None), ('2', None), ('on', None), ('true', None), ('1', '1'), (' 1 ', '1')):
+            for local in (False, True):
+                for guarded in (False, True):
+                    with (
+                        self.subTest(inherited=inherited, local=local, guarded=guarded),
+                        patch.dict(os.environ, {} if inherited is None else {play26.SPREAD_LIGHTING_ENV: inherited}, clear=True),
+                        patch.object(play26, 'display_work_area', return_value=None),
+                        patch.object(play26, 'detected_gpu', return_value=card(8192)),
+                        patch.object(play26, 'announce_shadow'),
+                    ):
+                        env = play26.game_environment(Path(tempfile.gettempdir()), local=local, guarded=guarded)
+                        self.assertEqual(env.get('KYTY_SPREAD_STADIUM_LIGHTING'), expected)
+                        self.assertEqual(env['KYTY_BUFFER_JOIN_LEAP'], '1')
 
 
 class ShadowDefaultTest(unittest.TestCase):

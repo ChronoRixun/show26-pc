@@ -90,6 +90,7 @@ SHADOW_SCALE_ENV = 'KYTY_SHADOW_SCALE'
 SHADOW_REASON_ENV = 'KYTY_SHADOW_SCALE_REASON'
 TEXTURE_HEADROOM_ENV = 'KYTY_VRAM_REUSE_HEADROOM'
 BUFFER_STEPS_ENV = 'KYTY_BUFFER_JOIN_LEAP'
+SPREAD_LIGHTING_ENV = 'KYTY_SPREAD_STADIUM_LIGHTING'
 # Half-size shadow maps by default at this much dedicated graphics memory or less. 8 GB cards report 8192 MB or a
 # little less through DXGI, 10 GB cards about 10 GB. The launcher uses the same rule. On an 8 GB card the smaller
 # maps also halve the second pause after a pitch; bigger cards get KYTY_VRAM_REUSE_HEADROOM for it.
@@ -288,6 +289,12 @@ def game_environment(root, *, local, guarded, playgo_min_package_chunks=None, re
     # lower the highest use of graphics memory in that moment.
     if not env.get(BUFFER_STEPS_ENV, '').strip():
         env[BUFFER_STEPS_ENV] = '1'
+    # Experimental, off unless the player turns it on: the game's stadium lighting is computed over several frames instead of
+    # in one long frame at each new batter. The runtime only accepts 1; anything else is off and isn't passed on.
+    if env.get(SPREAD_LIGHTING_ENV, '').strip() == '1':
+        env[SPREAD_LIGHTING_ENV] = '1'
+    else:
+        env.pop(SPREAD_LIGHTING_ENV, None)
     announce_shadow(apply_shadow_default(env))
     return env
 
@@ -1206,7 +1213,7 @@ def control(root, action, side=None, button=None, hold_ms=300):
 CAPABILITIES = {
     'schema': 1, 'render_sizes': ['full', '1080p', '900p', '720p'], 'experimental_render_sizes': ['900p', '720p'],
     'shadow_scale': ['auto', 'on', 'off'], 'gpu_info': 1,
-    'capabilities': ['mod-overlay-v1', 'card-checks-v1', 'switch-careers-v1'],
+    'capabilities': ['mod-overlay-v1', 'card-checks-v1', 'switch-careers-v1', 'spread-lighting-v1'],
 }
 
 
