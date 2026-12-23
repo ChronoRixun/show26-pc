@@ -1109,6 +1109,21 @@ class TextureHeadroomDefaultTest(unittest.TestCase):
                     self.assertEqual(env['KYTY_VRAM_REUSE_HEADROOM'], expected)
 
 
+class BufferStepsDefaultTest(unittest.TestCase):
+    def test_buffers_grow_in_larger_steps_unless_the_player_set_it(self):
+        for inherited, expected in ((None, '1'), ('', '1'), (' ', '1'), ('0', '0'), ('1', '1')):
+            for guarded in (False, True):
+                with (
+                    self.subTest(inherited=inherited, guarded=guarded),
+                    patch.dict(os.environ, {} if inherited is None else {play26.BUFFER_STEPS_ENV: inherited}, clear=True),
+                    patch.object(play26, 'display_work_area', return_value=None),
+                    patch.object(play26, 'detected_gpu', return_value=card(8192)),
+                    patch.object(play26, 'announce_shadow'),
+                ):
+                    env = play26.game_environment(Path(tempfile.gettempdir()), local=False, guarded=guarded)
+                    self.assertEqual(env['KYTY_BUFFER_JOIN_LEAP'], expected)
+
+
 class ShadowDefaultTest(unittest.TestCase):
     def shadow(self, inherited, detected=card(12288)):
         with (

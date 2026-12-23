@@ -89,6 +89,7 @@ GPU_NAME_ENV = 'ANYPS5_GPU'
 SHADOW_SCALE_ENV = 'KYTY_SHADOW_SCALE'
 SHADOW_REASON_ENV = 'KYTY_SHADOW_SCALE_REASON'
 TEXTURE_HEADROOM_ENV = 'KYTY_VRAM_REUSE_HEADROOM'
+BUFFER_STEPS_ENV = 'KYTY_BUFFER_JOIN_LEAP'
 # Half-size shadow maps by default at this much dedicated graphics memory or less. 8 GB cards report 8192 MB or a
 # little less through DXGI, 10 GB cards about 10 GB. The launcher uses the same rule. On an 8 GB card the smaller
 # maps also halve the second pause after a pitch; bigger cards get KYTY_VRAM_REUSE_HEADROOM for it.
@@ -283,6 +284,10 @@ def game_environment(root, *, local, guarded, playgo_min_package_chunks=None, re
     # Keeps textures longer to avoid a pause after each pitch. The runtime ignores it when it has under 8 GiB to use.
     if not env.get(TEXTURE_HEADROOM_ENV, '').strip():
         env[TEXTURE_HEADROOM_ENV] = '1'
+    # While a stadium loads, one buffer grows in about 40 small steps and leaves a full copy at every step. Larger steps
+    # lower the highest use of graphics memory in that moment.
+    if not env.get(BUFFER_STEPS_ENV, '').strip():
+        env[BUFFER_STEPS_ENV] = '1'
     announce_shadow(apply_shadow_default(env))
     return env
 
