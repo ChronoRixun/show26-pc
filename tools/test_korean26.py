@@ -1,4 +1,5 @@
 import base64
+import errno
 import hashlib
 import io
 import json
@@ -76,9 +77,10 @@ class KoreanImportTest(unittest.TestCase):
         finally:
             self.assertEqual({p: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.dump.rglob('*') if p.is_file()}, before)
 
-    def refused(self, message, archive=None):
-        with self.assertRaisesRegex(ValueError, message):
+    def refused(self, message, archive=None, *, reason):
+        with self.assertRaisesRegex(ValueError, message) as caught:
             self.build(archive)
+        self.assertEqual(korean26.reason_for(caught.exception), reason)
         self.assertFalse(self.pack.exists())
         self.assertEqual(list(self.pack.parent.iterdir()) if self.pack.parent.exists() else [], [])
 
@@ -88,10 +90,26 @@ class KoreanImportTest(unittest.TestCase):
             self.assertEqual((self.pack / name).read_bytes(), data, name)
         pack = json.loads((self.pack / 'pack.json').read_text(encoding='utf-8'))
         self.assertEqual(pack['game'], 'show26')
+        # The launcher knows the pack by these three and a corrected one by its revision.
+        self.assertEqual((pack['name'], pack['author'], pack['version']),
+                         ('Korean PS5 community translation (통합 한글패치 066)', 'Korean PS5 community', '066'))
+        self.assertIs(type(pack['korean26_revision']), int)
+        self.assertGreaterEqual(pack['korean26_revision'], 2)
         self.assertEqual({row['path'] for row in pack['files']}, set(self.results))
         files = {p.relative_to(self.pack).as_posix() for p in self.pack.rglob('*') if p.is_file()}
         self.assertEqual(files, {*self.results, 'pack.json', 'CREDITS.txt', korean26.FONT_LICENSE})
         self.assertIn('Galmuri by Lee Minseo', (self.pack / 'CREDITS.txt').read_text(encoding='utf-8'))
+
+    def test_a_correction_changes_only_its_bytes_and_is_checked(self):
+        name, right = 'PS5/UI/GAME/GAME.TEX', bytearray(self.results['PS5/UI/GAME/GAME.TEX'])
+        right[50] = 0
+        with patch.dict(korean26.CORRECTIONS, {name: (((50, 50, 0),), sha(right))}):
+            self.build()
+        self.assertEqual((self.pack / name).read_bytes(), bytes(right))
+        for wrong in (((50, 51, 0),), sha(right)), (((50, 50, 0),), '0' * 64):
+            self.pack = self.tmp / 'mods-2' / 'korean'
+            with self.subTest(wrong[1][:4]), patch.dict(korean26.CORRECTIONS, {name: wrong}):
+                self.refused('not as expected|correction of', reason='other')
 
     def test_zip_without_a_wrapper_folder_works(self):
         self.build(self.archive(root=''))
@@ -100,24 +118,25 @@ class KoreanImportTest(unittest.TestCase):
     def test_other_versions_and_changed_zips_are_refused(self):
         archive = self.archive()
         with patch.object(korean26, 'MANIFEST_SHA256', '0' * 64):
-            self.refused('not the supported Korean translation', archive)
-        self.refused('GAME.LANG_EN in the ZIP is damaged', self.archive(**{'payload/PS5/UI/GAME/GAME.LANG_EN': b'x' * 9}))
-        self.refused('is missing from the ZIP', self.archive(**{'payload/PS5/UI/GAME/GAME.LANG_EN': None}))
-        self.refused('LICENSE_Galmuri.txt is missing', self.archive(**{korean26.FONT_LICENSE: None}))
+            self.refused('not the supported Korean translation', archive, reason='other-version')
+        self.refused('GAME.LANG_EN in the ZIP is damaged', self.archive(**{'payload/PS5/UI/GAME/GAME.LANG_EN': b'x' * 9}), reason='zip-damaged')
+        self.refused('is missing from the ZIP', self.archive(**{'payload/PS5/UI/GAME/GAME.LANG_EN': None}), reason='zip-damaged')
+        self.refused('LICENSE_Galmuri.txt is missing', self.archive(**{korean26.FONT_LICENSE: None}), reason='zip-damaged')
 
     def test_changed_or_missing_game_files_are_named(self):
         file = self.dump / 'PS5/UI/GAME/GAME.TEX'
         file.write_bytes(b'z' * 100)
-        self.refused('your game file PS5/UI/GAME/GAME.TEX is not the original one')
+        self.refused('your game file PS5/UI/GAME/GAME.TEX is not the original one', reason='game-not-original')
         file.write_bytes(b'z')
-        self.refused('GAME.TEX is shorter than the original')
+        self.refused('GAME.TEX is shorter than the original', reason='game-not-original')
         file.unlink()
-        self.refused('your game folder has no PS5/UI/GAME/GAME.TEX')
+        self.refused('your game folder has no PS5/UI/GAME/GAME.TEX', reason='game-not-original')
 
     def test_unsafe_places_and_paths_are_refused(self):
         self.pack.mkdir(parents=True)
-        with self.assertRaisesRegex(ValueError, 'already exists'):
+        with self.assertRaisesRegex(ValueError, 'already exists') as caught:
             self.build()
+        self.assertEqual(caught.exception.reason, 'target-exists')
         self.pack = self.dump / 'PS5/korean'
         with self.assertRaisesRegex(ValueError, 'outside the game folder'):
             self.build()
@@ -126,7 +145,7 @@ class KoreanImportTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertFalse(korean26.safe_name(name))
         self.rows[0]['file'] = '../outside.txt'
-        self.refused('unsafe path')
+        self.refused('unsafe path', reason='other')
 
     def test_command_survives_a_console_without_korean_letters(self):
         archive = self.tmp / '한글.zip'
@@ -142,11 +161,30 @@ class KoreanImportTest(unittest.TestCase):
             self.assertEqual(result.returncode, code, output)
             self.assertIn(text, output)
             self.assertNotIn('Traceback', output)
+            if not code:        # the launcher reads these lines
+                self.assertRegex(output, r'(?m)^Building the Korean translation: \d+%\r?$')
+                self.assertIn('Building the Korean translation: 100%', output)
+            self.assertEqual(result.stderr.decode('cp1252').splitlines()[1:], ['[korean26] reason=target-exists'] if code else [])
 
     def test_full_disk_is_reported_before_work(self):
         with patch.object(korean26.shutil, 'disk_usage') as usage:
             usage.return_value.free = 10
-            self.refused('not enough free space')
+            self.refused('not enough free space', reason='no-space')
+
+    def test_reasons_of_other_errors(self):
+        self.pack.parent.mkdir(parents=True)
+        with self.assertRaises(zipfile.BadZipFile) as caught:
+            self.build(io.BytesIO(b'no ZIP'))
+        self.assertEqual(korean26.reason_for(caught.exception), 'zip-damaged')
+        with patch.object(korean26, 'write_result', side_effect=OSError(errno.ENOSPC, 'No space left on device')):
+            with self.assertRaises(OSError) as caught:
+                self.build()
+        self.assertEqual(korean26.reason_for(caught.exception), 'no-space')
+        self.assertEqual(korean26.reason_for(PermissionError(errno.EACCES, 'in use')), 'other')
+        (self.dump / 'PS5').rename(self.dump / 'PS4')
+        with self.assertRaises(ValueError) as caught:
+            korean26.build(self.archive(), self.dump, self.pack)
+        self.assertEqual(korean26.reason_for(caught.exception), 'game-folder')
 
 
 if __name__ == '__main__':
