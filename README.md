@@ -18,7 +18,8 @@ This repository holds the setup and play scripts (`tools/`), the local server (`
 
 - A Windows 11 x64 PC. Windows 10 compatibility is unverified.
 - A graphics card with a Vulkan 1.3 driver. A minimum graphics card and CPU have yet to be established.
-- **Tested on one PC so far:** NVIDIA GeForce RTX 5070 (driver 621.40), AMD Ryzen 7 5700X, Windows 11. Other graphics cards, including AMD and Intel, are untested; please report how yours does.
+- **Tested on our own PCs:** NVIDIA GeForce RTX 5070 (12 GB) with an AMD Ryzen 7 5700X, and RTX 5060 Ti (8 GB) with an Intel Core i7-14700F, both on Windows 11. We haven't tested AMD or Intel graphics cards ourselves. Please report how yours does.
+- Players have also run it on NVIDIA cards from the GTX 1660 Ti to the RTX 5090 Laptop, and on an AMD Radeon RX 7900 XTX. On cards with 6 GB it is clearly slower: about 21 to 25 FPS while pitching on an RTX 2060 at 1080p.
 - Python, local certificate setup and optional picture support come in the package.
 - Your own decrypted, extracted PS5 copy of MLB The Show 26, title **PPSA30630**, update **01.018.000**. The extracted folder must contain `eboot.bin`, `sce_sys` and the other game folders.
 - An NTFS drive with at least 4 GiB free for the ZIP, setup and generated files, in addition to your dump. Saves, caches and optional card art take extra space.
