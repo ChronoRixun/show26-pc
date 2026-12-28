@@ -7,6 +7,7 @@ import io
 import json
 import re
 import struct
+import time
 import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -21,6 +22,7 @@ from card_import26 import UUID, digest, write_atomic
 
 ROUTE = '/content/card-art/'
 MAX_ZIP = 512 * 1024
+PROGRESS_SECONDS = 20
 NATIVE_CACHE_SLOTS = 4000
 PACKAGES = ART_ROOT / 'packages'
 COVERAGE = ART_ROOT / 'disc-coverage.csv'
@@ -201,8 +203,8 @@ class MountedRewardArt:
         if len(parts) > 1:
             self.faces['_'.join(parts[-2:])].append((file, binding))
 
-    def binding(self, name, series, club):
-        key = name, series, club
+    def binding(self, name, series, club, *, exact=False):
+        key = name, series, club, exact
         if key not in self.checked:
             first, _, last = name.partition(' ')
             stem = re.sub(r'[^A-Z0-9_]', '', unicodedata.normalize('NFKD', f'{last}_{first}'.upper()))
@@ -217,6 +219,10 @@ class MountedRewardArt:
 
             self.checked[key] = None
             options = self.faces[stem] + self.faces.get(REWARD_ART_STEM_ALIASES.get(stem), [])
+            if exact:
+                # A roster portrait should only be replaced by its own series and club.
+                prefixes = tuple(f'{prefix}_{tag}_' for tag in club_tokens) if prefix else ()
+                options = [entry for entry in options if entry[1].handle.upper().startswith(prefixes)]
             for file, binding in sorted(options, key=order):
                 if binding.id is None:
                     if self.portraits.binding(binding.handle) is None:
@@ -343,7 +349,7 @@ class ArtBundle:
     extra_names: set = field(default_factory=set)
     mounted_rewards: MountedRewardArt | None = None
 
-    def seed_cache(self, download):
+    def seed_cache(self, download, log=print):
         if not self.textures:
             return 0
         index = download / 'TEXTURE_CACHE.XML'
@@ -369,7 +375,7 @@ class ArtBundle:
             raise ValueError('texture cache would exceed the native file limit')
         written = 0
         changed_index = False
-        for texture in textures:
+        for texture in telling(textures, log, 'pictures in the cache'):
             attrs = {key: texture.attrib[key] for key in ('name', 'id', 'md5')}
             name = attrs['name']
             key = wanted[name]
@@ -411,7 +417,7 @@ class ArtBundle:
         hashes = {texture_hash(path.stem) for path in webps if path.stem.isascii()}
         if portraits is not None and identities:
             bindings.update(placeholder_bindings(rows, active, identities, portraits, webps))
-        for path in sorted(root.glob('*.zip')):
+        for path in telling(sorted(root.glob('*.zip')), log, 'pictures read'):
             live_portrait = path.stem.endswith('-live')
             uuid = path.stem.removesuffix('-live')
             if uuid in bindings or (active is not None and uuid not in active):
@@ -453,6 +459,16 @@ class ArtBundle:
         if portraits is not None:
             bundle.roster_bindings = live_roster_bindings(roster, rows, bindings, portraits)
         return bundle
+
+
+def telling(items, log, what):
+    """Pass the items on and say every 20 seconds how far it is: play26.py takes a silent server for one that hangs."""
+    told = time.monotonic()
+    for number, item in enumerate(items):
+        if time.monotonic() - told > PROGRESS_SECONDS:
+            log(f'card art: {number} of {len(items)} {what}')
+            told = time.monotonic()
+        yield item
 
 
 def cached_publisher_face(art_root, manifest, uuid):

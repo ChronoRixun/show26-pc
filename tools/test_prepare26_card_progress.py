@@ -47,7 +47,8 @@ class CardProgressTest(unittest.TestCase):
             mapped=3, rows=[dict(uuid=uuid, roster_player_id=i) for i, uuid in enumerate(self.ids[:3], 1)]
             + [dict(uuid=self.ids[3], reason='unmapped')],
         )))
-        self.package = self.enterContext(patch.object(prepare26.subprocess, 'run'))
+        self.enterContext(patch('carry_cards26.validate_webp'))
+        self.package = self.enterContext(patch('carry_cards26.refresh_textures'))
         self.stdout = self.enterContext(redirect_stdout(io.StringIO()))
         self.stderr = self.enterContext(redirect_stderr(io.StringIO()))
         (self.art / f'{self.ids[0]}.webp').write_bytes(self.webp(20))

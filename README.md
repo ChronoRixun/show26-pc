@@ -4,7 +4,7 @@ MLB The Show 26 on a Windows PC, from your own PS5 copy, with a local stand-in f
 
 This project runs your own decrypted PS5 copy of *MLB The Show 26* (`PPSA30630`, update `01.018.000`) on Windows through [AnyKyty](https://github.com/simnJS/AnyPS5), which is built on AnyPS5 and the Kyty graphics core. It also includes a small server that runs on your own machine and answers the game where the publisher's servers would, so Diamond Dynasty and its single-player modes work without the publisher's servers. It contains none of the game's files: you supply your own copy.
 
-**Status: 0.1.16, an early release.** Exhibition, Road to the Show, Franchise and Diamond Dynasty's single-player modes work, with programs, Team Affinity, Conquest, Showdown, Mini Seasons, Moments and Diamond Quest content. Copies extracted from a PKG are supported, and with launcher 1.4.0 updates download only the parts that changed and keep your saves and cards. Mod packs (text, rosters, card art) work through the Mods page of launcher 1.9.7 or newer. 0.1.15 fixes black faces on created and generated players and the crash at Great American Ball Park (Cincinnati), prepares shaders before the title screen, and tells you when game files are missing or damaged. 0.1.16 fixes the card download, which stopped after The Show's site added cards from a new series. Head-to-head is not in yet, and Diamond Quest is not fully tested.
+**Status: 0.1.18, an early release.** Exhibition, Road to the Show and Diamond Dynasty's single-player modes work, with programs, Team Affinity, Conquest, Showdown, Mini Seasons, Moments and Diamond Quest content. Franchise starts, simulates, saves and loads; we haven't played one through yet, so please tell us how far you get. Storylines isn't available yet: the game says so and returns to the menu. Copies extracted from a PKG are supported, and with launcher 1.4.0 updates download only the parts that changed and keep your saves and cards. Mod packs (text, rosters, card art) work through the Mods page of launcher 1.9.7 or newer. 0.1.16 fixes the card download, which stopped after The Show's site added cards from a new series. 0.1.15 fixes black faces on created and generated players and the crash at Great American Ball Park (Cincinnati), prepares shaders before the title screen, and tells you when game files are missing or damaged. Head-to-head is not in yet, and Diamond Quest is not fully tested. The beta fixes long hair that stuck out or covered the face, and it makes Set up easier: it rebuilds a changed `FILELIST_PS5.BIN` from your own game files and says what is wrong when it stops. It also adds an experimental tool that turns your own ZIP of the Korean PS5 community translation (version 066) into a local mod. This repository contains nothing from the translation. It adds the free Holiday Bundle to the Diamond Dynasty shop, a World Baseball Classic Mini Season with a tournament, and an offline check of the downloaded card files (`--verify-cards`). Beta.2 removes the second of two short hitches after a pitch on cards with about 12 GB or more, and turns on lighter shadows by default on 8 GB cards. 0.1.18-beta.3 fixes a crash while a stadium loads, seen on a graphics card with 8 GB. 0.1.18-beta.4 adds an experimental switch for a shorter pause before pitches, off by default; it needs launcher 1.9.16-beta.2 or newer. 0.1.18-beta.5 fixes the stadium light with that switch on, a hang that could happen when you close the game, and blank names in the Korean translation. 0.1.18-beta.6 starts even when the recorded list of shaders is damaged or a leftover temporary file is in the way, no longer hides all saves when one can't be read, and returns to 60 FPS after you move the window to another monitor. Show 26 also keeps working after you move the whole launcher folder to another place on the same drive with File Explorer (not to another drive).
 
 **Community:** join [The Show PC Community on Discord](https://discord.gg/uJ729Q9TYJ) for help and news.
 
@@ -44,6 +44,35 @@ This repository holds the setup and play scripts (`tools/`), the local server (`
 
    `online` starts the local service for modes such as Diamond Dynasty. It runs on your PC. Choose `offline` in the command for offline play. This release has no multiplayer over the internet. Saves and caches stay in `game`. The two-copy head-to-head test on a single PC requires adding `--h2h` on initial setup.
 
+## Korean translation (experimental)
+
+If you already have the Korean PS5 community translation (통합 한글패치 066, `MLB26_KR_066_FINAL.zip`), this package can turn it into a mod on your PC. Your game folder isn't changed and the scripts in the ZIP aren't run. You need an original, unpatched game folder and about 3 GB of free space. Nothing from the translation is included here.
+
+Open PowerShell in the folder where you extracted this package. With the launcher, that is `packages\show26-sets\<version>` in its data folder. Replace the example paths with your own.
+
+```powershell
+.\python\python.exe -B tools\korean26.py "C:\Downloads\MLB26_KR_066_FINAL.zip" "D:\My Dumps\Show 26\app0" "D:\Show 26 mods\korean-066"
+```
+
+Move the finished `korean-066` folder into `data\games\show26\data\mods` in the launcher's data folder, then open the **Mods** page of the Show 26 tile and check that it is on. It is switched on when it appears. With launcher 1.9.16-beta.5 or newer you don't need these steps: open **MLB The Show 26 > Mods**, choose **Add mod (.zip)** and pick the ZIP. Commentary captions aren't included. If you made the pack with 0.1.18-beta.4 or older, make it once more, because many short names were blank with it: delete the old pack first, then add it again. The pack contains parts of the game, so please don't share it.
+
+Translation by a Korean PS5 community. Korean font: Galmuri by Lee Minseo, SIL Open Font License 1.1. The importer copies the font's licence into the pack.
+
+## Road to the Show careers from the Switch version (experimental)
+
+If you have a save folder from the Switch version of MLB The Show 26 on your PC, this package can add its Road to the Show careers to your saves. It only adds careers. It never changes or replaces one you already have, and careers that are already there are skipped. Franchise and other modes aren't included. If a save doesn't have exactly the expected format, for example after a game update, nothing is added and you get a message.
+
+1. Start the game once, then close the game and the launcher.
+2. Make a copy of the folder `data\games\show26\run\_sd` in the launcher's data folder. That is your backup.
+3. Open PowerShell in the folder where you extracted this package. With the launcher, that is `packages\show26-sets\<version>` in its data folder. Replace the example paths with your own. The first line only checks the careers and lists them; the second one adds them:
+
+```powershell
+.\python\python.exe -B tools\switch_save26.py check "D:\My Switch save"
+.\python\python.exe -B tools\switch_save26.py convert "D:\My Switch save" "D:\The Show PC\show-pc\data\games\show26\run\_sd\savedata"
+```
+
+The folder you give must hold the career folders, named `CARR` followed by 16 characters. When it says "Done", start the game and open Road to the Show. If a career doesn't load, close the game and delete only the new `CARR` folder.
+
 ## Optional Diamond Dynasty cards
 
 The base local roster works offline. To get the public card list, run the same setup command again with `--fetch-cards`. For the list and pictures, use `--fetch-card-art`. Use the same setup options as on the first run, including `--h2h` if you chose it. These options contact the publisher's public sites from your PC and save the results into your installation. Allow extra time and disk space for the pictures. The setup checks its art cache on a repeat run.
@@ -76,6 +105,7 @@ This project is built on other people's work:
 - These three DLLs come from the **WinLibs** GCC 15.2.0 / MinGW-w64 14.0.0 UCRT r7 build by Brecht Sanders (`licenses/toolchain/version_info.txt`).
 - **Python 3.14** by the Python Software Foundation (PSF licence, `python/LICENSE.txt`) and **Pillow** by Jeffrey A. Clark and contributors (MIT-CMU).
 - **Mbed TLS** by the Mbed TLS contributors (Apache-2.0 or GPL-2.0-or-later), for the certificate tools.
+- [Fastball](https://github.com/sam110411/fastball) by samuel (sam110411), a separate project for the Switch version: its research helped with the team and Road to the Show equipment. No code or data from it is included.
 
 MLB The Show 26 belongs to its publishers. This package contains none of the game's files: you supply your own copy.
 

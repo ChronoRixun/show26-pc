@@ -1,44 +1,65 @@
-"""PKG metadata tests against a read-only reference dump selected by SHOW26_TEST_DUMP."""
+"""PKG metadata checks with a synthetic reference app0."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import io
 import json
-import os
 from pathlib import Path
-import shutil
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import install26
+import pkg_metadata26
 import prepare26
 
 
 PARAM = 'sce_sys/param.json'
 PLAYGO = 'sce_sys/playgo-chunk.dat'
-REFERENCE = os.environ.get('SHOW26_TEST_DUMP')
 
 
-@unittest.skipUnless(REFERENCE, 'set SHOW26_TEST_DUMP to the pinned reference app0')
 class PkgMetadataTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.dump = self.root / 'app0'
         for folder in (*prepare26.ASSET_DIRS, 'FRONTEND/STATS', 'sce_module'):
             (self.dump / folder).mkdir(parents=True)
-        for name in (PARAM, PLAYGO):
-            shutil.copyfile(Path(REFERENCE) / name, self.dump / name)
-            self.assertEqual(prepare26.sha256(self.dump / name), prepare26.DUMP_SHA256[name])
+        self.param = {
+            **pkg_metadata26.PARAM_RUNTIME_FIELDS,
+            'localizedParameters': {'defaultLanguage': 'en-US',
+                                    'en-US': {'titleName': pkg_metadata26.PARAM_RUNTIME_TITLE}},
+            'pubtools': {'submission': True},
+        }
+        (self.dump / PARAM).write_bytes(json.dumps(self.param, separators=(',', ':')).encode('ascii'))
+        self.enterContext(patch.object(pkg_metadata26, 'PARAM_PACKAGE_FIELDS', {
+            name: hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode('ascii')).hexdigest()
+            for name, value in self.param.items() if name not in pkg_metadata26.PARAM_RUNTIME_FIELDS
+        }))
+        playgo = bytearray(pkg_metadata26.PLAYGO_SIZE)
+        struct.pack_into('<4s6xH', playgo, 0, b'plgx', 2)
+        for offset, layout, value in pkg_metadata26.PLAYGO_HEADER.values():
+            struct.pack_into('<' + layout, playgo, offset, value)
+        for index, (_, start, size) in enumerate(pkg_metadata26.PLAYGO_SECTIONS):
+            struct.pack_into('<II', playgo, 0xC0 + index * 8, start, size)
+        struct.pack_into('<I', playgo, 0x13C, 1)
+        struct.pack_into('<HH', playgo, 0x1B0, 0, 1)
+        self.playgo = bytes(playgo)
+        (self.dump / PLAYGO).write_bytes(self.playgo)
+        self.enterContext(patch.object(pkg_metadata26, 'PLAYGO_FIXED_RANGES', tuple(
+            (name, start, end, hashlib.sha256(playgo[start:end]).hexdigest())
+            for name, start, end, _ in pkg_metadata26.PLAYGO_FIXED_RANGES
+        )))
         self.libc = self.dump / prepare26.DUMP_LIBC
         self.libc.write_bytes(b'fixture reference libc')
         eboot = self.dump / 'eboot.bin'
         eboot.write_bytes(b'fixture eboot')
-        pins = {name: prepare26.sha256(self.dump / name) for name in (PARAM, PLAYGO, 'eboot.bin', prepare26.DUMP_LIBC)}
+        (self.dump / prepare26.AMPR_INDEX).write_bytes(b'fixture ampr index')
+        pins = {name: prepare26.sha256(self.dump / name)
+                for name in (PARAM, PLAYGO, 'eboot.bin', prepare26.DUMP_LIBC, prepare26.AMPR_INDEX)}
         self.enterContext(patch.object(prepare26, 'DUMP_SHA256', pins))
-        self.param = json.loads((self.dump / PARAM).read_bytes())
-        self.playgo = (self.dump / PLAYGO).read_bytes()
 
     def write_param(self):
         (self.dump / PARAM).write_text(json.dumps(self.param, indent=1, sort_keys=True), encoding='utf-8')
@@ -199,6 +220,181 @@ class PkgMetadataTest(unittest.TestCase):
             self.assertIn(f'accepted: {name}', rejected.exception.details)
             self.assertIn(prepare26.sha256(self.dump / name), rejected.exception.details)
         self.assertCountEqual([name for name, _ in rejected.exception.changed], [prepare26.DUMP_LIBC, 'eboot.bin'])
+
+    def diagnostic(self, *flags):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (patch.object(sys, 'argv', ['prepare26.py', '--diagnose-dump-json', str(self.dump), *flags]),
+              patch.object(prepare26, 'setup_run') as setup, redirect_stdout(stdout), redirect_stderr(stderr)):
+            code = prepare26.main()
+        setup.assert_not_called()
+        self.assertEqual(stderr.getvalue(), '')
+        line = stdout.getvalue()
+        self.assertEqual(line.count('\n'), 1)
+        self.assertLessEqual(len(line.encode('ascii')) + 1, 2048)  # Allow the Windows CR in CRLF.
+        self.assertTrue(line.startswith('SHOW26_SETUP_DIAGNOSTIC '))
+        result = json.loads(line.removeprefix('SHOW26_SETUP_DIAGNOSTIC '))
+        self.assertEqual(set(result), {'schema', 'result', 'libc_mode', 'counts', 'files', 'directories', 'param'})
+        self.assertEqual(result['schema'], 1)
+        self.assertEqual(code, 0 if result['result'] == 'matches' else 1)
+        return result, line
+
+    def test_diagnostic_and_prepare_keep_libc_playgo_and_ampr_acceptances(self):
+        self.install_variant()
+        (self.dump / prepare26.AMPR_INDEX).write_bytes(b'different index')
+        self.assertEqual(self.diagnostic()[0]['libc_mode'], 'pinned')
+        self.libc.write_bytes(b'different libc')
+        report, _ = self.diagnostic()
+        self.assertEqual(report['result'], 'matches')
+        self.assertEqual(report['libc_mode'], 'runtime')
+        self.assertEqual(report['files'], {})
+        mode, accepted = prepare26.verified_dump_inputs(self.dump)
+        self.assertTrue(mode)
+        self.assertEqual(set(accepted), {PARAM, PLAYGO, prepare26.AMPR_INDEX})
+        self.assertEqual(accepted[PLAYGO]['min_package_chunks'], 2)
+
+        self.libc.unlink()
+        self.assertEqual(self.diagnostic()[0]['files'], {prepare26.DUMP_LIBC: 'missing'})
+        self.assertEqual(self.diagnostic('--libc-free')[0]['libc_mode'], 'runtime')
+        (self.dump / PLAYGO).unlink()
+        self.assertEqual(self.diagnostic('--libc-free')[0]['files'], {PLAYGO: 'missing'})
+        (self.dump / prepare26.AMPR_INDEX).unlink()
+        self.assertEqual(self.diagnostic('--libc-free')[0]['files'], {PLAYGO: 'missing', prepare26.AMPR_INDEX: 'missing'})
+
+    def test_diagnostic_keeps_combined_issues_and_omits_private_input(self):
+        private = 'fixture-private-user'
+        self.dump = self.dump.rename(self.root / private)
+        self.libc = self.dump / prepare26.DUMP_LIBC
+        self.libc.write_bytes(b'different libc')
+        (self.dump / 'eboot.bin').write_bytes(b'changed eboot')
+        (self.dump / PLAYGO).unlink()
+        (self.dump / 'BOOT').rmdir()
+        self.param.update(titleId='PPSA99999', contentVersion='09.999.999', appVersion='01.018.000',
+                          packageInstall={'data': f'https://example.invalid/{private}'})
+        self.write_param()
+        for index in range(200):
+            (self.dump / f'FRONTEND/{private}-{index}.dat').touch()
+        report, line = self.diagnostic()
+        self.assertEqual(report, {
+            'schema': 1, 'result': 'refused', 'libc_mode': None,
+            'counts': {'changed': 3, 'missing': 1, 'unreadable': 0, 'unexpected': 200},
+            'files': {prepare26.DUMP_LIBC: 'changed', 'eboot.bin': 'changed', PARAM: 'changed', PLAYGO: 'missing'},
+            'directories': {'BOOT': 'missing'},
+            'param': {'status': 'identity_mismatch', 'identity': {
+                'title_id': 'mismatch', 'content_version': 'mismatch', 'app_version': 'match', 'version_conflict': True,
+            }},
+        })
+        for private_value in (private, 'PPSA99999', '09.999.999', 'https:', 'packageInstall'):
+            self.assertNotIn(private_value, line)
+        self.assertEqual(self.diagnostic('--libc-free')[0]['counts']['changed'], 2)
+        with self.assertRaises(prepare26.DumpMismatch) as error:
+            prepare26.verified_dump_inputs(self.dump)
+        self.assertIn('Content version and app version disagree.', str(error.exception))
+        self.assertIn('other checks pass', str(error.exception))
+
+    def test_diagnostic_distinguishes_bad_metadata_from_read_errors(self):
+        path = self.dump / PARAM
+        raw = path.read_bytes()
+        for data, status in (
+            (b'{"fixture-private-key":0,"fixture-private-key":1}', 'malformed'),
+            (b'\xff', 'malformed'),
+            (b'[]', 'invalid_fields'),
+            (b' ' * (pkg_metadata26.PARAM_MAX_BYTES + 1), 'oversized'),
+        ):
+            with self.subTest(status=status, size=len(data)):
+                path.write_bytes(data)
+                report, line = self.diagnostic()
+                self.assertEqual(report['param'], {'status': status, 'identity': None})
+                self.assertNotIn('fixture-private-key', line)
+                with self.assertRaises(prepare26.DumpMismatch) as error:
+                    prepare26.verified_dump_inputs(self.dump)
+                self.assertNotIn('fixture-private-key', error.exception.details + str(error.exception))
+        path.unlink()
+        report, _ = self.diagnostic()
+        self.assertEqual(report['param']['status'], 'missing')
+        self.assertEqual(report['counts']['missing'], 1)
+        path.write_bytes(raw)
+        read_metadata = prepare26.read_dump_metadata
+
+        def read(path, limit):
+            if path.name == 'param.json':
+                raise PermissionError('fixture-private-path')
+            return read_metadata(path, limit)
+
+        with patch.object(prepare26, 'read_dump_metadata', side_effect=read):
+            (self.dump / 'eboot.bin').write_bytes(b'changed eboot')
+            report, line = self.diagnostic()
+            self.assertEqual(report['param']['status'], 'unreadable')
+            self.assertEqual(report['files'], {PARAM: 'unreadable', 'eboot.bin': 'changed'})
+            self.assertEqual(report['counts'], {'changed': 1, 'missing': 0, 'unreadable': 1, 'unexpected': 0})
+            self.assertNotIn('fixture-private-path', line)
+
+    def test_diagnostic_uses_checked_identity_fields_only(self):
+        cases = (
+            ({'titleId': 'PPSA99999'}, 'identity_mismatch', ('mismatch', 'match', 'missing', False)),
+            ({'contentVersion': '09.999.999'}, 'identity_mismatch', ('match', 'mismatch', 'missing', False)),
+            ({'contentVersion': '09.999.999', 'titleId': ['/fixture/private'], 'attribute': False},
+             'invalid_fields', ('invalid', 'mismatch', 'missing', False)),
+            ({'contentVersion': '9' * 512, 'appVersion': '01.018.000'},
+             'invalid_fields', ('match', 'invalid', 'match', False)),
+            ({'appVersion': '09.999.999'}, 'identity_mismatch', ('match', 'match', 'mismatch', True)),
+            ({'appVersion': '01.018.000', 'originContentVersion': '09.999.999'}, None, None),
+        )
+        for edits, status, identity in cases:
+            with self.subTest(fields=list(edits)), patch.dict(self.param, edits):
+                self.write_param()
+                param = self.diagnostic()[0]['param']
+                if status is None:
+                    self.assertIsNone(param)
+                else:
+                    self.assertEqual(param, {
+                        'status': status,
+                        'identity': dict(zip(('title_id', 'content_version', 'app_version', 'version_conflict'), identity)),
+                    })
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Show 26 setup requires Windows')
+    def test_normal_legacy_and_managed_prepare_keep_refusal_channel(self):
+        (self.dump / 'eboot.bin').write_bytes(b'different eboot')
+        (self.dump / PLAYGO).unlink()
+        for managed in (False, True):
+            with self.subTest(managed=managed):
+                output = self.root / ('managed' if managed else 'legacy') / 'run'
+                argv = ['prepare26.py', str(self.dump), str(output), '--openssl', sys.executable]
+                if managed:
+                    argv += ['--update-in-place', '--import-cache', str(output.parent / 'imports')]
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with (patch.object(sys, 'argv', argv), patch.object(prepare26, 'PACKAGED', False),
+                      patch.object(prepare26, 'runtime_files') as runtime, redirect_stdout(stdout),
+                      redirect_stderr(stderr), self.assertRaises(SystemExit) as stopped):
+                    prepare26.main()
+                runtime.assert_not_called()
+                self.assertEqual(stopped.exception.code, 1)
+                self.assertEqual(stdout.getvalue(), '')
+                lines = stderr.getvalue().splitlines()
+                self.assertTrue(lines[-1].startswith('Prepare failed:'))
+                self.assertIn('Files: 1 changed, 1 missing. ', lines[-1])
+                self.assertIn('eboot.bin: expected SHA-256 ', lines[0])
+                self.assertIn(f'{PLAYGO}: expected SHA-256 ', lines[1])
+                self.assertFalse((output.parent / 'selection.json').exists())
+                self.assertFalse(output.exists())
+
+    def test_standalone_cli_framing_and_usage(self):
+        script = Path(prepare26.__file__).resolve()
+        root = self.root / 'wrong app0'
+        command = [sys.executable, '-E', '-B', str(script), '--diagnose-dump-json', str(root)]
+        refused = subprocess.run(command, capture_output=True)
+        self.assertEqual(refused.returncode, 1)
+        self.assertEqual(refused.stderr, b'')
+        sentinel, data = refused.stdout.split(b' ', 1)
+        self.assertEqual(sentinel, b'SHOW26_SETUP_DIAGNOSTIC')
+        self.assertEqual(json.loads(data)['result'], 'refused')
+        self.assertEqual(set(json.loads(data)['files']), set(prepare26.DIAGNOSTIC_FILES))
+        self.assertEqual(data.splitlines(), [data.rstrip(b'\r\n')])
+        self.assertLessEqual(len(refused.stdout), 2048)
+        self.assertFalse(root.exists())
+        invalid = subprocess.run([*command, '--fetch-cards'], capture_output=True)
+        self.assertEqual(invalid.returncode, 2)
+        self.assertEqual(invalid.stdout, b'')
+        self.assertNotIn(b'wrong app0', invalid.stderr)
 
     def test_preparation_input_key_tracks_the_exact_accepted_bytes(self):
         build = self.root / 'build'

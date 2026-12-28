@@ -34,6 +34,8 @@ def catalogue_urls(root):
     archive = root / manifest['raw_archive']
     if digest(archive.read_bytes()) != manifest['sha256'][archive.name]:
         raise ValueError('API archive checksum mismatch')
+    # Raw pages retain rejected rows, including rows with unusable UUIDs.
+    skipped = {(item['page'], item['row']) for item in manifest.get('skipped_cards', [])}
     urls = {}
     with ZipFile(archive) as source:
         for page in range(1, manifest['page_count'] + 1):
@@ -41,14 +43,17 @@ def catalogue_urls(root):
             data = source.read(name)
             if digest(data) != manifest['sha256'][name]:
                 raise ValueError(f'API page checksum mismatch: {name}')
-            for card in json.loads(data)['items']:
+            for row, card in enumerate(json.loads(data)['items'], 1):
+                if (page, row) in skipped:
+                    skipped.remove((page, row))
+                    continue
                 uuid = card['uuid']
                 expected = f'{IMAGE_ROOT}{uuid}-baked-lg.webp'
                 if (uuid not in card_ids or uuid in urls or not UUID.fullmatch(uuid)
                         or card['type'] != 'mlb_card' or card.get(IMAGE_FIELD) != expected):
                     raise ValueError(f'unexpected card or image URL on page {page}: {uuid}')
                 urls[uuid] = card[IMAGE_FIELD]
-    if urls.keys() != card_ids:
+    if skipped or urls.keys() != card_ids:
         raise ValueError('API archive does not cover the normalized catalogue')
     return urls
 
@@ -101,12 +106,23 @@ class FetchImage:
             time.sleep(delay)
 
 
-def collect(output, urls, fetch, report=print):
+def collect(output, urls, fetch, report=print, *, validate=None):
     output.mkdir(parents=True, exist_ok=True)
     manifest_path = output / 'manifest.json'
-    previous = json.loads(manifest_path.read_bytes())['files'] if manifest_path.exists() else {}
+    try:
+        saved = json.loads(manifest_path.read_bytes())
+        previous = saved['files']
+        pending = saved.get('retry', {})
+        if not isinstance(previous, dict) or not isinstance(pending, dict):
+            raise ValueError('invalid picture manifest')
+    except FileNotFoundError:
+        previous, pending = {}, {}
+    except (ValueError, TypeError, KeyError, RecursionError):
+        # An unreadable index cannot vouch for any existing file.
+        previous, pending = {}, {f'{uuid}.webp': True for uuid in urls}
     files, failures = {}, {}
-    manifest = dict(image_field=IMAGE_FIELD, files=files, failures=failures)
+    retry = {}
+    manifest = dict(image_field=IMAGE_FIELD, files=files, failures=failures, retry=retry)
     downloaded = reused = consecutive_failures = reused_bytes = downloaded_bytes = 0
     stop_reason = None
 
@@ -119,20 +135,32 @@ def collect(output, urls, fetch, report=print):
         manifest['stop_reason'] = stop_reason
         write_atomic(manifest_path, encode(manifest))
 
+    missing = []
+    scanned = False
     try:
-        missing = []
         for uuid, url in urls.items():
             path = output / f'{uuid}.webp'
             data = path.read_bytes() if path.is_file() and path.stat().st_size <= MAX_IMAGE else b''
-            old = previous.get(path.name)
             checksum = digest(data) if is_webp(data) else None
-            if checksum is None or (old is not None and (old['url'] != url or old['sha256'] != checksum)):
+            record = dict(url=url, size=len(data), sha256=checksum)
+            try:
+                if (checksum is None or path.name in pending
+                        or previous.get(path.name, record) != record):
+                    raise ValueError('missing or changed picture')
+                if validate:
+                    validate(data)
+            except (OSError, ValueError, SyntaxError):
+                # Keep rejected files rejected across checkpoints, even if
+                # they are still valid WebPs with the wrong content.
+                if data:
+                    retry[path.name] = True
                 missing.append((path, url))
                 continue
             reused += 1
-            files[path.name] = dict(url=url, size=len(data), sha256=checksum)
+            files[path.name] = record
             reused_bytes += len(data)
 
+        scanned = True
         total = len(missing)
         if reused:
             report(f'import: reused {reused} pictures')
@@ -142,6 +170,8 @@ def collect(output, urls, fetch, report=print):
                 data = fetch(url)
                 if not is_webp(data):
                     raise ValueError('invalid WebP container')
+                if validate:
+                    validate(data)
             except (HTTPError, URLError, TimeoutError, ConnectionError, HTTPException, ValueError) as error:
                 failures[path.name] = dict(url=url, error=str(error))
                 print(f'{path.name}: {error}', file=sys.stderr, flush=True)
@@ -152,6 +182,7 @@ def collect(output, urls, fetch, report=print):
                     break
                 continue
             write_atomic(path, data)
+            retry.pop(path.name, None)
             consecutive_failures = 0
             downloaded += 1
             downloaded_bytes += len(data)
@@ -160,7 +191,8 @@ def collect(output, urls, fetch, report=print):
             if index % 100 == 0:
                 checkpoint()
     finally:
-        checkpoint()
+        if scanned:
+            checkpoint()
     return manifest
 
 

@@ -42,6 +42,9 @@ GAME_FILES_CHECKED = 'logs/game-files-checked.json'
 GAME_FILES_DAYS = 7
 SERVER_PID = '.olserver.pid'
 MENU_SETTLE_SECONDS = 1.0
+# A message over the finished online menu, such as the one after a roster update,
+# still counts as the menu when the game keeps running this long behind it.
+MENU_MESSAGE_SETTLE_SECONDS = 5.0
 MENU_EVENTS = re.compile(
     rb'uiEngine: Entering screen: \[(?P<source>[^\]\r\n]+?)->(?P<screen>[^\]\r\n]+?) \((?P<state>\d+)\)\]'
     rb'|sceKernelOpen\] path=/app0/PS5/UI/MOVIES/BACKGROUND/MAINMENU_[A-Z0-9_]+\.BK2(?= )'
@@ -88,9 +91,13 @@ def apply_upscale_default(env, render_height):
 GPU_NAME_ENV = 'ANYPS5_GPU'
 SHADOW_SCALE_ENV = 'KYTY_SHADOW_SCALE'
 SHADOW_REASON_ENV = 'KYTY_SHADOW_SCALE_REASON'
-# Half-size shadow maps by default at this much dedicated graphics memory or less. 6 GB cards report about 6 GB
-# through DXGI and 8 GB cards about 8 GB, so 7 GiB splits them with room on both sides.
-SHADOW_AUTO_MAX_MB = 7168
+TEXTURE_HEADROOM_ENV = 'KYTY_VRAM_REUSE_HEADROOM'
+BUFFER_STEPS_ENV = 'KYTY_BUFFER_JOIN_LEAP'
+SPREAD_LIGHTING_ENV = 'KYTY_SPREAD_STADIUM_LIGHTING'
+# Half-size shadow maps by default at this much dedicated graphics memory or less. 8 GB cards report 8192 MB or a
+# little less through DXGI, 10 GB cards about 10 GB. The launcher uses the same rule. On an 8 GB card the smaller
+# maps also halve the second pause after a pitch; bigger cards get KYTY_VRAM_REUSE_HEADROOM for it.
+SHADOW_AUTO_MAX_MB = 8192
 SHADOW_VALUES = {'2': '2', 'on': '2', '0': '0', 'off': '0'}
 DXGI_ADAPTER_FLAG_SOFTWARE = 2
 DXGI_ERROR_NOT_FOUND = 0x887A0002
@@ -278,6 +285,19 @@ def game_environment(root, *, local, guarded, playgo_min_package_chunks=None, re
             if size is not None:
                 env['ANYPS5_WINDOW_SIZE'] = f'{size[0]}x{size[1]}'
     apply_upscale_default(env, render_height)
+    # Keeps textures longer to avoid a pause after each pitch. The runtime ignores it when it has under 8 GiB to use.
+    if not env.get(TEXTURE_HEADROOM_ENV, '').strip():
+        env[TEXTURE_HEADROOM_ENV] = '1'
+    # While a stadium loads, one buffer grows in about 40 small steps and leaves a full copy at every step. Larger steps
+    # lower the highest use of graphics memory in that moment.
+    if not env.get(BUFFER_STEPS_ENV, '').strip():
+        env[BUFFER_STEPS_ENV] = '1'
+    # Experimental, off unless the player turns it on: the game's stadium lighting is computed over several frames instead of
+    # in one long frame at each new batter. The runtime only accepts 1; anything else is off and isn't passed on.
+    if env.get(SPREAD_LIGHTING_ENV, '').strip() == '1':
+        env[SPREAD_LIGHTING_ENV] = '1'
+    else:
+        env.pop(SPREAD_LIGHTING_ENV, None)
     announce_shadow(apply_shadow_default(env))
     return env
 
@@ -579,6 +599,7 @@ class TitleMenu:
         self.candidate_at = None
         self.before_online_announcements = False
         self.login_dialog = False
+        self.message = False
         self.offset = 0
         self.partial = b''
 
@@ -594,22 +615,28 @@ class TitleMenu:
         now = time.monotonic()
         for event in MENU_EVENTS.finditer(lines):
             source, screen, state = event.groups()
+            if (self.local and self.candidate_at is not None and self.state == self.states[-1]
+                    and screen in (b'Selection Box 2', b'Dialog')):
+                # The login is over and the menu is up. Closing this message
+                # writes nothing, so waiting for the next event could take forever.
+                self.message = True
+                continue
             if source is None:
-                if self.state is not None and self.candidate_at is None:
-                    self.login_dialog = False
+                if self.state is not None and (self.candidate_at is None or self.message):
+                    self.login_dialog = self.message = False
                     self.candidate_at = now
             elif screen == b'TitleLoadingScreen':
                 self.state = self.candidate_at = None
-                self.before_online_announcements = self.login_dialog = False
+                self.before_online_announcements = self.login_dialog = self.message = False
             elif source == b'TitleLoadingScreen' and screen == b'GameModesMain':
                 if state in self.states and state != self.state:
                     self.state = state
                     self.candidate_at = None if self.login_dialog else now
-            elif (self.local and self.state is not None and self.candidate_at is None
+            elif (self.local and self.state is not None and (self.candidate_at is None or self.message)
                   and source == b'TitleLoadingScreen' and screen == b'dd_Home' and state == b'3'):
                 # Entering DD from the menu proves input worked even when the
                 # player went straight there without opening a menu movie.
-                self.login_dialog = False
+                self.login_dialog = self.message = False
                 self.candidate_at = now
             elif screen == b'ol_Announcements':
                 self.before_online_announcements = False
@@ -622,8 +649,10 @@ class TitleMenu:
                     # Login can advance to state 62 under an open network dialog.
                     self.login_dialog = True
                 self.candidate_at = None
+                self.message = False
+        settle = MENU_MESSAGE_SETTLE_SECONDS if self.message else MENU_SETTLE_SECONDS
         return (len(chunk) < 65536 and b'uiEngine:' not in self.partial and self.candidate_at is not None
-                and now - self.candidate_at >= MENU_SETTLE_SECONDS)
+                and now - self.candidate_at >= settle)
 
 
 class ReadinessReceipt:
@@ -898,7 +927,7 @@ def play(root, mode, *, guarded=False, seconds=None, address=None, dry=False, re
 @contextmanager
 def selected_install(root, cache, dry):
     from carry26 import read_record
-    from install26 import Install, exists, file_matches, package_identity
+    from install26 import Install, exists, file_matches, package_identity, package_matches
 
     install = Install(root, cache)
     with install.locked():
@@ -909,7 +938,7 @@ def selected_install(root, cache, dry):
         selection = install.selection()
         version = (read_record(ROOT / 'show26-package.json')['version'] if PACKAGED
                    else selection['package'].get('version'))
-        if selection['package'] != package_identity(version):
+        if not package_matches(selection['package'], package_identity(version)):
             raise ValueError('the supplied package is not the selected persistent runtime')
         if not file_matches(root / STAMP, selection['inventory_sha256']):
             raise ValueError('the persistent run needs verification or repair by Prepare')
@@ -1196,7 +1225,8 @@ def control(root, action, side=None, button=None, hold_ms=300):
 CAPABILITIES = {
     'schema': 1, 'render_sizes': ['full', '1080p', '900p', '720p'], 'experimental_render_sizes': ['900p', '720p'],
     'shadow_scale': ['auto', 'on', 'off'], 'gpu_info': 1,
-    'capabilities': ['mod-overlay-v1'],
+    'capabilities': ['mod-overlay-v1', 'card-checks-v1', 'switch-careers-v1', 'spread-lighting-v1',
+                     'save-keeper-v1'],
 }
 
 

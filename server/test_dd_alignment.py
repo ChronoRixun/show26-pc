@@ -177,7 +177,7 @@ class StarterContentTest(unittest.TestCase):
         import dd_showdown
 
         free_ids = {key for key, offer in dd_economy.SHOP.items() if offer.cost == 0}
-        self.assertEqual(free_ids, set(range(510030, 510037)))
+        self.assertEqual(free_ids, set(range(510030, 510038)))
         occupied = {
             *dd_economy.ITEMS, *dd_economy.REWARD_CARDS, *dd_exchanges.COLLECTIONS, *dd_programs.PROGRAMS,
             *(program.id for program in dd_affinity.PROGRAMS), *dd_quest.QUESTS,

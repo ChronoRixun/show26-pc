@@ -132,6 +132,7 @@ class Multipart(unittest.TestCase):
             'min_launcher': '1.2.1', 'package': zip_record(full),
         })
         index = json.loads((output / 'set.json').read_text())
+        # Never change this number to make the test pass: launchers from 1.4.0 to 1.9.16-beta.7 read set.json only with exactly 1.4.0.
         self.assertEqual(index['min_launcher'], '1.4.0')
         self.assertEqual(index['schema'], 2)
         self.assertEqual(index['channel'], 'beta')

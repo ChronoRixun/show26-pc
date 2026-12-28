@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+import re
 import struct
 
 
@@ -92,7 +93,7 @@ def json_object(pairs):
     result = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError(f'duplicate key {key!a}')
+            raise ValueError('duplicate key')
         result[key] = value
     return result
 
@@ -129,10 +130,70 @@ def check_json_tree(value, depth=0):
             check_json_tree(member, depth + 1)
 
 
-def expect_field(obj, field, expected, *, prefix='', default=None):
+def field_error(obj, field, expected, *, prefix='', default=None):
     observed = obj.get(field, default)
     if type(observed) is not type(expected) or observed != expected:
-        raise ValueError(f'{prefix}{field} must be {expected!a}')
+        return f'{prefix}{field} must be {expected!a}'
+
+
+def param_identity(document):
+    """Classify syntactically valid identifiers without returning their values."""
+    def match(field, pattern, expected):
+        if field not in document:
+            return 'missing'
+        value = document[field]
+        if not isinstance(value, str) or not re.fullmatch(pattern, value):
+            return 'invalid'
+        return 'match' if value == expected else 'mismatch'
+
+    expected = PARAM_RUNTIME_FIELDS['contentVersion']
+    title = match('titleId', r'PPSA[0-9]{5}', PARAM_RUNTIME_FIELDS['titleId'])
+    content = match('contentVersion', r'[0-9]{2}\.[0-9]{3}\.[0-9]{3}', expected)
+    app = match('appVersion', r'[0-9]{2}\.[0-9]{3}\.[0-9]{3}', expected)
+    conflict = (content in ('match', 'mismatch') and app in ('match', 'mismatch')
+                and document['contentVersion'] != document['appVersion'])
+    return {'title_id': title, 'content_version': content, 'app_version': app, 'version_conflict': conflict}
+
+
+class ParamError(ValueError):
+    def __init__(self, status, message, identity=None):
+        super().__init__(message)
+        self.status = status
+        self.identity = identity
+
+
+def param_field_errors(document, identity):
+    for field, expected in PARAM_RUNTIME_FIELDS.items():
+        error = field_error(document, field, expected)
+        if error:
+            yield error, field not in ('titleId', 'contentVersion') or identity[
+                'title_id' if field == 'titleId' else 'content_version'] != 'mismatch'
+    if 'appVersion' in document:
+        error = field_error(document, 'appVersion', PARAM_RUNTIME_FIELDS['contentVersion'])
+        if error:
+            yield error, identity['app_version'] != 'mismatch'
+    localized = document.get('localizedParameters')
+    if not isinstance(localized, dict):
+        yield 'localizedParameters must be an object', True
+    else:
+        error = field_error(localized, 'defaultLanguage', 'en-US', prefix='localizedParameters.',
+                            default=document.get('defaultLanguage', 'en-US'))
+        if error:
+            yield error, True
+        english = localized.get('en-US')
+        if not isinstance(english, dict):
+            yield 'localizedParameters.en-US must be an object', True
+        else:
+            error = field_error(english, 'titleName', PARAM_RUNTIME_TITLE, prefix='localizedParameters.en-US.')
+            if error:
+                yield error, True
+    kernel = document.get('kernel', {})
+    if not isinstance(kernel, dict):
+        yield 'kernel must be an object', True
+    else:
+        error = field_error(kernel, 'flexibleMemorySize', 0, prefix='kernel.', default=0)
+        if error:
+            yield error, True
 
 
 def check_param_json(data):
@@ -140,27 +201,17 @@ def check_param_json(data):
         document = json.loads(data.decode('utf-8'), object_pairs_hook=json_object,
                               parse_int=json_integer, parse_float=json_number, parse_constant=invalid_constant)
         check_json_tree(document)
+    except UnicodeError:
+        raise ParamError('malformed', 'invalid runtime JSON (invalid UTF-8 or Unicode surrogate)') from None
     except (ValueError, RecursionError) as error:
-        raise ValueError(f'invalid runtime JSON ({error})') from None
+        raise ParamError('malformed', f'invalid runtime JSON ({error})') from None
     if not isinstance(document, dict):
-        raise ValueError('JSON root must be an object')
-    for field, expected in PARAM_RUNTIME_FIELDS.items():
-        expect_field(document, field, expected)
-    if 'appVersion' in document:
-        expect_field(document, 'appVersion', PARAM_RUNTIME_FIELDS['contentVersion'])
-    localized = document.get('localizedParameters')
-    if not isinstance(localized, dict):
-        raise ValueError('localizedParameters must be an object')
-    expect_field(localized, 'defaultLanguage', 'en-US', prefix='localizedParameters.',
-                 default=document.get('defaultLanguage', 'en-US'))
-    english = localized.get('en-US')
-    if not isinstance(english, dict):
-        raise ValueError('localizedParameters.en-US must be an object')
-    expect_field(english, 'titleName', PARAM_RUNTIME_TITLE, prefix='localizedParameters.en-US.')
-    kernel = document.get('kernel', {})
-    if not isinstance(kernel, dict):
-        raise ValueError('kernel must be an object')
-    expect_field(kernel, 'flexibleMemorySize', 0, prefix='kernel.', default=0)
+        raise ParamError('invalid_fields', 'JSON root must be an object')
+    identity = param_identity(document)
+    errors = list(param_field_errors(document, identity))
+    if errors:
+        status = 'invalid_fields' if any(invalid for _, invalid in errors) else 'identity_mismatch'
+        raise ParamError(status, '; '.join(error for error, _ in errors), identity)
 
     digests = {
         name: hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode('ascii')).hexdigest()

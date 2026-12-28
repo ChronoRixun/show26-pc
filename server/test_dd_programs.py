@@ -120,6 +120,57 @@ class ProgramProtocolTest(unittest.TestCase):
             66: 'BATSKIN_VICTUSWARHAWK',
         })
 
+    def test_a_moment_starts_in_its_own_situation(self):
+        """The game asks for the situation without naming a Moment, right after it was shown. Without an answer it starts
+        at 0-0 in the top of the 1st, and the runners stand there for the other club."""
+        moments = {moment.id: moment for moment in (*programs.MOMENTS, *affinity.MOMENTS)}
+
+        def opened(*ids):
+            shown = self.call('singles_mission.view_missions_by_ids', moment_ids=','.join(map(str, ids)))
+            starts = {int(row.get('Id')): json.loads(row.get('PerGameOptions'))['OptionsList'][0]['StartingSituationData']
+                      for row in shown.iter('SinglesMission')}
+            for route in ('arena_tutorial.singles_mission.view_situations', 'singles_mission.view_situations'):
+                rows = self.call(route).findall('Situation')
+                answered = {int(row.get('id')): json.loads(row.get('data')) for row in rows}
+                self.assertEqual(len(rows), len(answered), route)
+                for number in ids:
+                    named = self.call('singles_mission.view_situations', situation_ids=moments[number].situation_id).find('Situation')
+                    self.assertEqual(answered[moments[number].situation_id], json.loads(named.get('data')), (route, number))
+            return starts, answered
+
+        slam, scoring, lead, braves = 28032, 29092, 29093, 28230
+        for page in ((slam,), (scoring, lead), (braves,), (slam,)):       # another page, then back
+            starts, answered = opened(*page)
+            for number in page:
+                bases = [starts[number][base] for base in ('firstBase', 'secondBase', 'thirdBase')]
+                # Places in the order, counted from 0: the men who bat before the first one.
+                self.assertEqual(bases, [8, 7, 6] if number in (slam, scoring) else [-1, -1, 6], number)
+        self.assertEqual([answered[moments[slam].situation_id][key] for key in ('inning', 'inningIsTop', 'scoreCPU')], [9, False, 3])
+        pitching = next(moment for moment in programs.MOMENTS if programs.moment_requirements(moment)[0] == 'pitching')
+        _, answered = opened(pitching.id)
+        self.assertEqual([answered[pitching.situation_id][key] for key in ('inning', 'inningIsTop')], [9, True])
+
+    def test_a_card_of_a_newer_version_is_left_out_of_the_inventory_and_kept(self):
+        state = dict(self.dd.state, owned_items={**self.dd.state.get('owned_items', {}), '539013044': 1, '541001': 1})
+        self.dd.save(state)
+        self.restart()
+        items = {row.get('item_id') or row.get('id') for row in self.call('inventory.view').iter() if row.get('item_id') or row.get('id')}
+        self.assertIn('541001', items)
+        self.assertNotIn('539013044', items)
+        self.assertEqual(self.dd.state['owned_items']['539013044'], 1)
+
+    def test_what_the_game_reads_as_json_in_a_moment_is_plain(self):
+        """The game's own reader stops at an escaped letter (King Félix as \\u00e9), and the page never opens."""
+        for moment in (*programs.MOMENTS, *affinity.MOMENTS):
+            shown = self.dd.reply('singles_mission.view_missions_by_ids', {'moment_ids': str(moment.id)})
+            answer = self.dd.reply('arena_tutorial.singles_mission.view_situations', {})
+            self.assertIn(f'id="{moment.situation_id}"', answer)
+            for text in (shown, answer):
+                for row in ET.fromstring(text).iter():
+                    for name, value in row.attrib.items():
+                        if value.startswith('{'):
+                            self.assertTrue(value.isascii() and '\\' not in value, (moment.task.name, name))
+
     def test_program_tabs_and_recorded_rewards(self):
         view = self.call('program.list', program_group_id=10002)
         names = [row.get('name') for row in view.findall('programs/program')]
@@ -248,6 +299,78 @@ class ProgramProtocolTest(unittest.TestCase):
                 self.assertEqual(item.get('item_label_aaadeb49z9__'), name)
                 self.assertEqual((tier.get('name'), tier.get('texture_name')), (name, texture))
                 self.assertTrue(item.findall('item_exclusives/item_exclusive'))
+
+    def test_wbc99_recorded_track_and_missions(self):
+        program = programs.PROGRAMS[programs.WBC99]
+        self.assertEqual([threshold for threshold, _ in program.levels], list(range(10, 101, 10)))
+        self.assertEqual([rewards for _, rewards in program.levels if rewards[0].kind == 'pack'],
+                         [(programs.SHOW,) * 5, (programs.BALLIN,) * 5, (programs.BALLIN,) * 5])
+        cards = [rewards[0].value for _, rewards in program.levels if rewards[0].kind == 'card']
+        self.assertEqual([card.standin for card in cards],
+                         [765071097, 666573950, 770563010, 623374226, 744771806, 667898342, 558776674])
+        self.assertTrue(all(card.catalogue_uuid and card.rank == 99 for card in cards))
+        self.assertEqual(len(program.tasks), 21)
+        self.assertTrue(all(task.modes == programs.ANY_MODE and task.points == 10 for task in program.tasks))
+        for tasks, expected, prefix in (
+                (program.tasks[:7], [('Ondrej Satoria', 85), ('Raidel Martínez', 86), ('Johan Camargo', 80),
+                                     ('Vance Worley', 86), ('Kensuke Kondoh', 89), ('Eddie Rosario', 89),
+                                     ('Teruaki Sato', 84)], 'edition-'),
+                (program.tasks[14:], [('Bo-gyeong Moon', 89), ('Hyun-Jin Ryu', 86), ('Hyun-Min Ahn', 89),
+                                      ('Adam Ottavino', 87), ('James Paxton', 87), ('An-Ko Lin', 87),
+                                      ('Didi Gregorius', 89)], 'bonus-')):
+            for task, (name, rank) in zip(tasks, expected, strict=True):
+                self.assertEqual((task.key, task.stat, task.target), (prefix + programs.normalized(name), 'pxp', 500))
+                editions = (84,) if name == 'Teruaki Sato' else (rank, 99)
+                self.assertEqual(task.selector, ('editions', (name, programs.WBC_SERIES, editions)))
+        self.assertEqual([(task.stat, task.target, task.repeatable) for task in program.tasks[7:14]],
+                         [('hits', 10, False), ('strikeouts', 10, False), ('pxp', 1000, False),
+                          ('pxp', 2026, True), ('hits', 26, False), ('innings', 26, False),
+                          ('strikeouts', 26, False)])
+        self.assertTrue(all(task.selector == ('series', programs.WBC_SERIES) for task in program.tasks[7:11]))
+        self.assertTrue(all(not task.selector for task in program.tasks[11:14]))
+
+    def test_wbc99_saved_claim_survives_backfill_and_crosses_next_tier_once(self):
+        state = deepcopy(self.dd.state)
+        state['dd_programs'] = {'26109': dict(points=10, tiers=[10], bonus=0, receipts=['old-game'],
+                                             units={'any-hits': 26, 'any-innings': 77, 'series-pxp-2026': 6077})}
+        state['progression'] = dict(xp=1000, stats=dict(hits=26, pitching_outs=90, strikeouts=40))
+        economy.give_item(state, 765071097, no_sell=True)
+        self.dd.save(state)
+        self.restart()
+        program = programs.PROGRAMS[programs.WBC99]
+        view = self.call('program.view', program_id=program.id).find('program')
+        self.assertEqual(view.get('tickets_earned'), '10')
+        state = deepcopy(self.dd.state)
+        self.assertFalse(programs.credit(self.dd, state, program, 'old-game', {'any-innings': 1}))
+        increments = {'any-innings': 1, 'series-pxp-2026': 1}
+        self.assertTrue(programs.credit(self.dd, state, program, 'new-game', increments))
+        self.dd.save(state)
+        self.restart()
+        state = self.dd.state
+        self.assertFalse(programs.credit(self.dd, state, program, 'new-game', increments))
+        saved = programs.saved_program(state, program)
+        self.assertEqual((saved['points'], saved['tiers'], saved['receipts']), (30, [10, 20, 30], ['old-game', 'new-game']))
+        self.assertEqual(saved['units']['series-pxp-2026'], 6078)
+        self.assertEqual(state['progression']['xp'], 2000)
+        self.assertEqual([state['owned_items'][item] for item in ('765071097', '666573950')], [1, 1])
+
+    def test_wbc99_rosario_uses_full_roster_for_local_edition(self):
+        from dd_shop_local import LOCAL_EDITIONS
+        players = load_players(ol.ROSTER_SOURCE, include_non_mlb=True)
+        self.dd = DiamondDynasty(self.path, load_catalogue(ol.ROSTER_SOURCE, records=[]))
+        self.dd.bind_reward_metadata([], players.values(), {}, {})
+        reward = programs.PROGRAMS[programs.WBC99].levels[7][1][0]
+        edition = LOCAL_EDITIONS[reward.value.catalogue_uuid]
+        state = deepcopy(self.dd.state)
+        item, _ = programs.grant(self.dd, state, reward)
+        self.assertEqual(item, edition.item)
+        self.dd.save(state)
+        self.restart()
+        card = self.dd.cards[item]
+        self.assertEqual((card.player_id, card.rank, card.fields()['display_position']), (15365, 99, 'LF'))
+        task = next(task for task in programs.PROGRAMS[programs.WBC99].tasks if task.key == 'edition-eddierosario')
+        self.assertTrue(programs.matches(self.dd, card, task.selector))
+        self.assertIn(item, self.dd.owned(self.dd.state))
 
     def test_wbc99_reward_faces_and_card_details(self):
         view = self.call('program.view', program_id=programs.WBC99)
@@ -389,6 +512,14 @@ class ProgramProtocolTest(unittest.TestCase):
         self.assertEqual(options['GameplaySetupData']['NumInnings'], 3)
         user_id = options['UsersTeamData']['TeamId']
         self.assertEqual(len(self.call('singles_mission.view_teams', team_ids=user_id).findall('.//arena_player')), 26)
+
+    def test_a_match_is_played_at_its_own_difficulty(self):
+        for name, skill in (('All-Time Orioles', '5'), ('AL East All-Time Team', '6')):     # Veteran and All-Star in the game
+            with self.subTest(match=name):
+                moment = next(entry for entry in programs.MOMENTS if entry.task.name == name)
+                mission = self.call('singles_mission.view_missions_by_ids', moment_ids=moment.id).find('.//SinglesMission')
+                setup = json.loads(mission.get('PerGameOptions'))['OptionsList'][0]['GameplaySetupData']
+                self.assertEqual((setup['HittingDifficulty'], setup['PitchingDifficulty']), (skill, skill))
 
     def test_field_native_empty_attack_and_connected_layout(self):
         from dd_conquest_field import START, TILES, adjacent

@@ -74,8 +74,11 @@ def validated_catalogue(source, handles):
         if digest(data) != checksums[name]:
             raise ValueError('catalogue checksum mismatch')
         payloads[name] = data
-    _, cards, pages, _, _ = read_archived_catalogue(payloads[archive], checksums, lambda _: None)
+    _, cards, pages, series, _, issues = read_archived_catalogue(payloads[archive], checksums, lambda _: None)
     if (manifest['item_count'] != len(cards) or manifest['page_count'] != pages
+            or manifest['series_metadata'] != series
+            or manifest.get('unknown_series', {}) != issues['unknown_series']
+            or manifest.get('skipped_cards', []) != issues['skipped_cards']
             or digest(encode(cards)) != checksums[ITEMS_FILE]):
         raise ValueError('catalogue contents disagree with the archived pages')
     return payloads, len(cards)
@@ -120,10 +123,13 @@ def read_picture(stack, path, record):
 def validate_webp(data, *, size=None):
     from PIL import Image
 
-    with Image.open(io.BytesIO(data), formats=('WEBP',)) as image:
-        if max(image.size) > 4096 or image.n_frames != 1 or (size is not None and image.size != (size, size)):
-            raise ValueError('unexpected cached card image geometry')
-        image.load()
+    try:
+        with Image.open(io.BytesIO(data), formats=('WEBP',)) as image:
+            if max(image.size) > 4096 or image.n_frames != 1 or (size is not None and image.size != (size, size)):
+                raise ValueError('unexpected cached card image geometry')
+            image.load()
+    except (Image.DecompressionBombError, SyntaxError, OSError) as error:
+        raise ValueError('unreadable cached card image') from error
 
 
 def carry_pictures(source, target, textures, counts, report, publish=link_or_copy):
@@ -273,6 +279,7 @@ def picture_inventory(root):
                 record = json.loads(read_bounded(handle, root / MANIFEST, MAX_METADATA))
                 manifest = record.get('files') if isinstance(record, dict) else None
         except FileNotFoundError:
+            record = {}
             manifest = {}
         if not isinstance(manifest, dict):
             raise ValueError('invalid imported picture manifest')
@@ -280,18 +287,22 @@ def picture_inventory(root):
         for path in sorted(root.iterdir()):
             if path.suffix != '.webp' or not UUID.fullmatch(path.stem):
                 continue
+            # A completed fetch selects the current roster. Old WebPs can
+            # remain for future use without joining the new generation.
+            if 'totals' in record and path.name not in manifest:
+                continue
             with ExitStack() as handle:
                 _, metadata = read_picture(handle, path, manifest.get(path.name))
             pictures[path.stem] = metadata['sha256']
         return pictures
 
 
-def texture_inventory(folder, *, key, verify=False):
+def texture_inventory(folder, *, key=None, verify=False):
     with ExitStack() as handles:
         pin_path(handles, folder)
         index = json.loads(read_bounded(handles, folder / TEXTURE_INVENTORY, MAX_METADATA))
         try:
-            if (digest(encode(index['inputs'])) != key
+            if ((key is not None and digest(encode(index['inputs'])) != key)
                     or index['inputs']['pictures'].keys() != index['files'].keys()):
                 raise ValueError(f'invalid texture inventory in {folder}')
         except (KeyError, TypeError, AttributeError):
@@ -307,6 +318,57 @@ def texture_inventory(folder, *, key, verify=False):
     return index
 
 
+def matching_texture(folder, index, uuid, checksum):
+    if not index or index['inputs']['pictures'].get(uuid) != checksum:
+        return None
+    try:
+        with ExitStack() as handle:
+            data = read_bounded(handle, folder / f'{uuid}.zip', MAX_ZIP)
+        if digest(data) == index['files'][uuid]:
+            return data
+    except (FileNotFoundError, ValueError):
+        pass
+    return None
+
+
+def refresh_textures(art, folder, pictures, app_identity, *, repair=False):
+    """Update a package folder or repair individual files in an existing generation."""
+    inputs = dict(format=TEXTURE_FORMAT, app=app_identity, pictures=pictures)
+    with ExitStack() as handles:
+        pin_path(handles, folder, create=True)
+        try:
+            index = texture_inventory(folder)
+            if any(index['inputs'].get(k) != inputs[k] for k in ('app', 'format')):
+                index = None
+        except (FileNotFoundError, ValueError, RecursionError):
+            index = None
+        checksums = {}
+        # A package has no generation switch. Save conversion progress
+        # periodically so a stopped first run can reuse completed ZIPs.
+        def checkpoint():
+            known = {uuid: pictures[uuid] for uuid in checksums}
+            write_atomic(folder / TEXTURE_INVENTORY, encode(dict(inputs=dict(inputs, pictures=known), files=checksums)))
+
+        rendered = 0
+        for uuid, checksum in pictures.items():
+            data = matching_texture(folder, index, uuid, checksum)
+            if data is None:
+                with ExitStack() as handle:
+                    picture = read_bounded(handle, art / f'{uuid}.webp', MAX_IMAGE)
+                if digest(picture) != checksum:
+                    raise ValueError(f'imported picture changed during preparation: {uuid}')
+                data = publisher_texture(uuid, picture)
+                write_atomic(folder / f'{uuid}.zip', data)
+                rendered += 1
+            checksums[uuid] = digest(data)
+            if not repair and rendered == 100:
+                checkpoint()
+                rendered = 0
+        updated = dict(inputs=inputs, files=checksums)
+        if index != updated:
+            write_atomic(folder / TEXTURE_INVENTORY, encode(updated))
+
+
 def prepare_textures(cache, selected, legacy, *, app_identity, legacy_raw=None, verify=False, report=print):
     pictures = picture_inventory(cache / 'card-art')
     art_inputs = {'format': TEXTURE_FORMAT, 'app': app_identity, 'pictures': pictures}
@@ -320,7 +382,13 @@ def prepare_textures(cache, selected, legacy, *, app_identity, legacy_raw=None, 
     folder = root / key
     with ExitStack() as handles:
         if pin_path(handles, folder, allow_absent=True) == folder:
-            texture_inventory(folder, key=key, verify=True)
+            try:
+                texture_inventory(folder, key=key, verify=True)
+            except (FileNotFoundError, ValueError, RecursionError):
+                if verify:
+                    raise
+                refresh_textures(cache / 'card-art', folder, pictures, app_identity, repair=True)
+                texture_inventory(folder, key=key, verify=True)
             return key, counts
         if verify:
             raise ValueError('selected card textures are missing')
@@ -329,7 +397,7 @@ def prepare_textures(cache, selected, legacy, *, app_identity, legacy_raw=None, 
         if previous is not None:
             try:
                 index = texture_inventory(previous, key=selected)
-            except FileNotFoundError:
+            except (FileNotFoundError, ValueError, RecursionError):
                 pass
         if index and any(index['inputs'].get(name) != art_inputs[name] for name in ('format', 'app')):
             index = None
@@ -347,14 +415,10 @@ def prepare_textures(cache, selected, legacy, *, app_identity, legacy_raw=None, 
             def package(uuid):
                 reused = False
                 name = f'{uuid}.zip'
-                if index and index['inputs']['pictures'].get(uuid) == pictures[uuid]:
-                    with ExitStack() as file:
-                        data = read_bounded(file, previous / name, MAX_ZIP)
-                    if digest(data) != index['files'][uuid]:
-                        raise ValueError(f'previous card texture differs: {uuid}')
+                data = matching_texture(previous, index, uuid, pictures[uuid])
+                if data is not None:
                     link_or_copy(previous / name, draft / name, data)
                     return digest(data), len(data), True
-                data = None
                 if legacy is not None:
                     try:
                         with ExitStack() as file:

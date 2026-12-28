@@ -118,6 +118,45 @@ def junction_matches(path, target):
             and prep.extended_path(target).is_dir())
 
 
+def refuse_game_files(folder):
+    """Stop if a folder of `folder` that Prepare makes as a link into the game holds something.
+
+    Some programs take the player's own files along when they move the launcher's folder to another drive. The only
+    copy can then lie where the link was, and everything below run/ and prepared/ is cleared sooner or later.
+    """
+    for app in (folder / 'app0', folder / 'peer' / 'app0'):
+        paths = [app / name for name in (*prep.ASSET_DIRS, *prep.OPTIONAL_ASSET_DIRS)]
+        frontend = app / 'FRONTEND'
+        if frontend.is_dir() and not is_reparse(frontend):
+            paths.extend(frontend.iterdir())
+        filled = [path for path in paths
+                  if exists(path) and not is_reparse(path) and path.is_dir() and any(path.iterdir())]
+        if filled:
+            path = filled[0]
+            others = ', '.join(str(other.relative_to(app)) for other in filled[1:])
+            raise ValueError(
+                f'The folder {prep.plain_path(path)} should only be a link to your game, but it has files in it. '
+                'They may be your original game files, so nothing was changed. '
+                f'If they are missing in your game folder, move them back into {path.relative_to(app)} there. '
+                'If your game folder still has them, replace nothing there and move this folder to a place outside '
+                "the launcher's folder. "
+                + (f'Do the same with these folders beside it: {others}. ' if others else '') + 'Then try again.')
+
+
+def restore_links(folder, inventory, junctions):
+    """Make the links into the game again where a move to another drive left an empty folder or nothing."""
+    for name, target in inventory['junctions'].items():
+        path = entry(folder, name)
+        # Only links that belong to the present game folder; verify_files refuses the others.
+        if junctions.get(name.removeprefix('peer/')) != target or not path.parent.is_dir():
+            continue
+        if exists(path):
+            if is_reparse(path) or not path.is_dir() or any(path.iterdir()):
+                continue
+            path.rmdir()  # Fails if the folder is no longer empty.
+        junction(target, path)
+
+
 def verify_files(folder, inventory):
     for name in inventory['directories']:
         path = entry(folder, name)
@@ -169,6 +208,25 @@ def package_identity(version):
         return {'version': version, 'path': str(prep.ROOT), 'manifest_sha256': prep.sha256(manifest),
                 'sums_sha256': prep.sha256(sums)}
     return {'version': version, 'path': str(prep.ROOT)}
+
+
+def has_portable_tail(path, tail):
+    return (path.is_absolute() and '..' not in path.parts
+            and Path(*path.parts[-len(tail.parts):]) == tail)
+
+
+def package_matches(selected, current):
+    if selected == current:
+        return True
+    path = selected.get('path')
+    version = current['version']
+    if (not prep.PACKAGED or not isinstance(path, str) or not isinstance(version, str)
+            or not version or Path(version).name != version
+            or {**selected, 'path': current['path']} != current):
+        return False
+    tail = Path('packages/show26-sets') / version
+    return (has_portable_tail(prep.plain_path(path), tail)
+            and has_portable_tail(prep.plain_path(current['path']), tail))
 
 
 def inventory_record(path, key):
@@ -390,6 +448,12 @@ class Install:
                     pin_path(pins, folder, allow_absent=True)
                 with ExitStack() as run_pin:
                     pin_path(run_pin, self.run, allow_absent=True)
+                # Before anything is recovered, replaced or cleared, by Prepare or by Play and what follows it.
+                refuse_game_files(self.run)
+                if self.prepared.is_dir():
+                    for folder in self.prepared.iterdir():
+                        for place in (folder, folder / 'old' / 'run', folder / 'new' / 'run'):
+                            refuse_game_files(place)
                 yield
 
     def selection(self, *, optional=False):
@@ -404,10 +468,31 @@ class Install:
                 or not TRANSACTION.fullmatch(str(value.get('transaction')))
                 or not isinstance(value.get('package'), dict)
                 or not isinstance(value.get('import_cache'), str)
-                or Path(value['import_cache']) != self.cache
+                or not self.cache_matches(value['import_cache'])
                 or (value.get('art_key') is not None and not KEY.fullmatch(str(value['art_key'])))):
             raise ValueError('invalid persistent install selection or mismatched import cache')
         return value
+
+    def cache_matches(self, path):
+        recorded = prep.plain_path(path)
+        if recorded == self.cache:
+            return True
+        tail = Path('data/games/show26/import-cache')
+        if (self.cache != self.root / tail.name or not has_portable_tail(self.cache, tail)
+                or not has_portable_tail(recorded, tail)):
+            return False
+        recorded = prep.extended_path(recorded)
+        try:
+            # Check the old entry itself so a broken junction is not treated as a move.
+            recorded.lstat()
+        except FileNotFoundError:
+            return True
+        except (OSError, ValueError):
+            return False
+        try:
+            return recorded.samefile(prep.extended_path(self.cache))
+        except OSError:
+            return False
 
     def current(self, selection, *, verify=False):
         key = selection['input_key']
@@ -581,7 +666,7 @@ class Install:
             ])
         key = fingerprint(inputs)
         package = package_identity(version)
-        if (verify or cards_only) and (key != active['input_key'] or package != active['package']):
+        if (verify or cards_only) and (key != active['input_key'] or not package_matches(active['package'], package)):
             raise ValueError('selected run does not match the supplied package or preparation inputs')
 
         cache = prep.extended_path(self.cache)
@@ -603,6 +688,7 @@ class Install:
         if verify:
             inventory = old[1]
         elif generation is not None:
+            restore_links(generation, inventory_record(generation / INVENTORY, key), inputs['asset_junctions'])
             inventory = inventory_at(generation, key)
             if old and key == active['input_key'] and inventory != old[1]:
                 raise ValueError('prepared generation inventory differs from the active selection')
@@ -611,6 +697,8 @@ class Install:
             if old:
                 for source in dict.fromkeys((old[0], self.run)):
                     try:
+                        if source != self.run:
+                            restore_links(source, old[1], inputs['asset_junctions'])
                         verify_files(source, old[1])
                     except (ValueError, OSError):
                         continue

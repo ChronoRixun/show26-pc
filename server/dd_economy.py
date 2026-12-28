@@ -1,8 +1,10 @@
 """Local DD onboarding, pack catalogue and wallet settlement."""
 
 from bisect import bisect_right
+from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime
 from fractions import Fraction
 from math import lcm
 from secrets import choice, randbelow
@@ -10,7 +12,7 @@ from uuid import uuid4
 
 import dd_shop_local as local_shop
 from card_import26 import RARITY_THRESHOLDS
-from dd_shop_local import CITY_CHOICE, PIT_CITY, TEX_CITY, TOPPS_BATS, TURKEY
+from dd_shop_local import CITY_CHOICE, HOLIDAY, PIT_CITY, TEX_CITY, TOPPS_BATS, TURKEY
 
 
 STARTING_STUBS = 5000
@@ -21,7 +23,7 @@ SHOW_PACK, DD_STARTER, EQUIPMENT, SILVER, GOLD, CHASE32, BATSKIN, AUDIO = range(
 NOW_LATER, BALLIN, HEADLINERS, LIVE88, LIVE90, CHASE_ANY = range(510020, 510026)
 REWIND, FINEST, ULTRA_FINEST = range(510026, 510029)
 BELTRAN_OFFER, LOMBARD_OFFER = 510030, 510031
-HOME_SHOP_OFFERS = (TURKEY, BELTRAN_OFFER, TOPPS_BATS, LOMBARD_OFFER)
+HOME_SHOP_OFFERS = (HOLIDAY, TURKEY, BELTRAN_OFFER, TOPPS_BATS, LOMBARD_OFFER)
 HOME_SHOP_PACKS_DESTINATION = 7
 CPU_GRADES = ('common', 'bronze', 'silver', 'gold', 'diamond')
 CPU_ODDS = {
@@ -101,6 +103,9 @@ PACKS = {
     TURKEY: Pack('Turkey Bundle', 'PACK_THANKYOU', reward_uuid=local_shop.TURNER_UUID,
                  contents=local_shop.TURKEY_ITEMS,
                  description='99 OVR Milestone Trea Turner plus a local autumn bat skin, icon and banner.'),
+    # Box picture: the recorded bundle box is not in the game files; the Thank You pack stands in.
+    HOLIDAY: Pack('Holiday Bundle', 'PACK_THANKYOU', reward_uuid=local_shop.ACUNA_UUID,
+                  contents=local_shop.HOLIDAY_ITEMS, description=local_shop.HOLIDAY_DESCRIPTION),
     TOPPS_BATS: Pack('2026 Topps Update Series Baseball Bat Skin Choice Pack', 'CPACK_BATSKINS',
                      choices=local_shop.TOPPS_CHOICES,
                      description='Pick one of three local bat skins. No Sell.'),
@@ -116,6 +121,7 @@ PACKS = {
                                   'Choose from six teams each round. No Sell.'),
 }
 SHOP = {
+    HOLIDAY: Product(PACKS[HOLIDAY].name, 0, ((HOLIDAY, 1),), (), limit=1, no_sell=True),
     TURKEY: Product(PACKS[TURKEY].name, 0, ((TURKEY, 1),), (), limit=1, no_sell=True),
     BELTRAN_OFFER: Product('Free Carlos Beltran Pack', 0, ((BELTRAN_OFFER, 1),), (), limit=1),
     TOPPS_BATS: Product(PACKS[TOPPS_BATS].name, 0, ((TOPPS_BATS, 1),), (), limit=1, no_sell=True),
@@ -234,12 +240,26 @@ def wallet(state):
             + state.get('solo_stubs', 0) + state.get('program_stubs', 0) - state.get('shop_spent', 0))
 
 
+def known_item(dd, item):
+    """Is it known to this installation? A card won in a newer version may not be. It stays in the progress as it is."""
+    if item in ITEMS or item in REWARD_CARDS or item in dd.cards or item in local_shop.LOCAL_EDITION_ITEMS:
+        return True
+    told = dd.__dict__.setdefault('_unknown_items', set())
+    if item not in told:
+        told.add(item)
+        with suppress(OSError, ValueError):     # the log can be on a full drive
+            print(f'{datetime.now().isoformat(timespec="milliseconds")} [dd] item {item} is not known here, left out of the inventory', flush=True)
+    return False
+
+
 def item_fields(dd, item):
-    if item in dd.cards:
-        card = dd.cards[item]
+    card = dd.cards.get(item)
+    if card is None and item in local_shop.LOCAL_EDITION_ITEMS:
+        card = dd.make_local_edition(local_shop.LOCAL_EDITION_ITEMS[item])
+    if card is not None:
         fields = card.fields()
         if card.imported is not None and card.art is None:
-            name = f'{card.first} {card.last}' if card.item == local_shop.LOCAL_TURNER_ITEM else fields['name']
+            name = f'{card.first} {card.last}' if card.item in local_shop.LOCAL_EDITION_ITEMS else fields['name']
             fields.update(dd.reward_art_fields(name, fields['series'],
                                                fields['team_short_name'], item))
         return fields
@@ -270,8 +290,8 @@ def pack_row(node, parent, identifier, definition, count=1):
     pack = PACKS[product]
     if product == DD_STARTER:
         description = 'DD Starter Pack. One Gold Live Series starting pitcher. No Sell.'
-    elif product == TURKEY and definition.get('card_item') == local_shop.LOCAL_TURNER_ITEM:
-        description = local_shop.LOCAL_TURKEY_DESCRIPTION
+    elif definition.get('card_item') in local_shop.LOCAL_EDITION_ITEMS:
+        description = local_shop.LOCAL_EDITION_ITEMS[definition['card_item']].description
     else:
         description = pack_description(pack) or odds_text(pack.odds)
     row = node(parent, 'item', id=identifier, item_id=identifier, type_id=6 if pack.is_choice else 4,
@@ -350,8 +370,9 @@ def list_packs(dd, node, response, state, params):
 
 def shop_reward_card(dd, pack):
     card = catalogue_card(dd, pack.reward_uuid)
-    if card is None and pack.reward_uuid == local_shop.TURNER_UUID:
-        card = dd.make_local_shop_card(local_shop.LOCAL_TURNER_ROSTER_ITEM, local_shop.LOCAL_TURNER)
+    edition = local_shop.LOCAL_EDITIONS.get(pack.reward_uuid)
+    if card is None and edition is not None:
+        card = dd.make_local_edition(edition)
     return card
 
 
@@ -387,8 +408,8 @@ def shelf(dd, node, response, state, params):
         if pack.reward_uuid and featured is None:
             continue
         description = product.description or pack_description(pack) or f'{pack.name}.'
-        if featured is not None and featured.item == local_shop.LOCAL_TURNER_ITEM:
-            description = local_shop.LOCAL_TURKEY_DESCRIPTION
+        if featured is not None and featured.item in local_shop.LOCAL_EDITION_ITEMS:
+            description = local_shop.LOCAL_EDITION_ITEMS[featured.item].description
         if product.odds:
             category = {BATSKIN: 'Equipment', AUDIO: 'Unlockable'}.get(identifier, 'OVR')
             description += f' Odds: {odds_text(product.odds, category)}.'
@@ -644,7 +665,9 @@ def choice_pack(dd, node, response, route, params):
     previous = node(section, 'picks_previous')
     if not complete:
         for item in rounds[len(selections)]:
-            profile_item(node, current, item_fields(dd, item), 1, draft['no_sell'], pick_index=0)
+            # How many the player has: with any other number the game warns of a duplicate.
+            quantity = int(item in dd.base_owned(state)) + state.get('owned_items', {}).get(str(item), 0)
+            profile_item(node, current, item_fields(dd, item), quantity, draft['no_sell'], pick_index=0)
     for selection in selections:
         profile_item(node, previous, item_fields(dd, selection['item']), selection['quantity'],
                      draft['no_sell'], pick_index=1)
@@ -670,6 +693,8 @@ def reply(dd, node, response, route, params):
         locked = state.get('no_sell_items', {})
         inventory = dd.base_owned(state)
         for item in sorted(inventory | {int(item) for item in owned}):
+            if not known_item(dd, item):
+                continue
             key = str(item)
             included = item in inventory
             profile_item(node, items, item_fields(dd, item), owned.get(key, 0) + int(included),

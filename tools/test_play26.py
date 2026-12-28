@@ -270,10 +270,11 @@ class ReadyReceiptTest(unittest.TestCase):
             self.elapsed += 0.25
             if tick is not None:
                 tick()
-            if self.elapsed >= 4:
+            if self.elapsed >= self.session_ends:
                 self.game.poll.return_value = self.peer.poll.return_value = 0
 
         self.elapsed = 0
+        self.session_ends = options.pop('ends', 4)
         with (
             patch.object(play26, 'start_game', side_effect=start),
             patch.object(play26.time, 'monotonic', side_effect=lambda: self.elapsed),
@@ -319,6 +320,41 @@ class ReadyReceiptTest(unittest.TestCase):
 
         self.session('online', b'Shaders: VS 51 | ' + menu.rstrip(b'\n') + modal + menu, tick=tick)
         self.assertTrue(self.receipt.exists())
+
+    def test_message_over_finished_online_menu_confirms_after_five_seconds(self):
+        # The order of a real online start: every login step, then the roster message.
+        modal = b'uiEngine: Entering screen: [Selection Box 2->Selection Box 2 (0)]\n'
+        boot = (self.transition('GameModesMain', 59) + self.transition('ol_OnlineEntry', 0)
+                + self.transition('ol_Announcements', 1) + self.transition('ol_OnlineEntry', 14)
+                + self.transition('ol_LoginMisc', 0) + modal + self.transition('ol_OnlineEntry', 2)
+                + self.transition('GameModesMain', 60) + self.transition('ol_RewardPopup', 0)
+                + self.transition('GameModesMain', 61) + self.transition('ol_DailyLogin', 0)
+                + self.transition('GameModesMain', 62) + modal)
+        published = []
+
+        def tick():
+            if self.receipt.exists():
+                published.append(self.elapsed)
+
+        self.session('online', boot, tick=tick, ends=8)
+        self.assertTrue(published)
+        self.assertGreaterEqual(published[0], 5)
+
+    def test_message_over_menu_does_not_confirm_a_game_that_dies_behind_it(self):
+        modal = b'uiEngine: Entering screen: [Selection Box 2->Selection Box 2 (0)]\n'
+        self.session('online', self.transition('GameModesMain', 62) + modal, ends=4.5)
+        self.assertFalse(self.receipt.exists())
+
+    def test_login_dialog_never_confirms_without_activity(self):
+        modal = b'uiEngine: Entering screen: [Selection Box 2->Selection Box 2 (0)]\n'
+        self.session('online', self.transition('ol_OnlineEntry', 0) + modal
+                     + self.transition('GameModesMain', 62) + modal, ends=30)
+        self.assertFalse(self.receipt.exists())
+
+    def test_message_offline_still_needs_activity(self):
+        modal = b'uiEngine: Entering screen: [Selection Box 2->Selection Box 2 (0)]\n'
+        self.session('offline', self.transition('GameModesMain', 60) + modal, ends=30)
+        self.assertFalse(self.receipt.exists())
 
     def test_login_dialog_blocks_final_menu_transition_until_activity(self):
         modal = b'uiEngine: Entering screen: [Selection Box 2->Selection Box 2 (0)]\n'
@@ -1016,7 +1052,8 @@ class CapabilitiesTest(unittest.TestCase):
         self.assertEqual(data['experimental_render_sizes'], ['900p', '720p'])
         self.assertEqual(data['shadow_scale'], ['auto', 'on', 'off'])
         self.assertEqual(data['gpu_info'], 1)
-        self.assertEqual(data['capabilities'], ['mod-overlay-v1'])
+        self.assertEqual(data['capabilities'], ['mod-overlay-v1', 'card-checks-v1', 'switch-careers-v1',
+                                                'spread-lighting-v1', 'save-keeper-v1'])
 
 
 REAL_DETECTED_GPU = play26.detected_gpu
@@ -1094,6 +1131,53 @@ class GpuInfoTest(unittest.TestCase):
             self.assertIsInstance(data['dedicated_mb'], int)
 
 
+class TextureHeadroomDefaultTest(unittest.TestCase):
+    def test_on_by_default_and_a_player_value_wins(self):
+        for inherited, expected in ((None, '1'), ('', '1'), (' ', '1'), ('0', '0'), ('1', '1')):
+            for guarded in (False, True):
+                with (
+                    self.subTest(inherited=inherited, guarded=guarded),
+                    patch.dict(os.environ, {} if inherited is None else {play26.TEXTURE_HEADROOM_ENV: inherited}, clear=True),
+                    patch.object(play26, 'display_work_area', return_value=None),
+                    patch.object(play26, 'detected_gpu', return_value=card(8192)),
+                    patch.object(play26, 'announce_shadow'),
+                ):
+                    env = play26.game_environment(Path(tempfile.gettempdir()), local=False, guarded=guarded)
+                    self.assertEqual(env['KYTY_VRAM_REUSE_HEADROOM'], expected)
+
+
+class BufferStepsDefaultTest(unittest.TestCase):
+    def test_buffers_grow_in_larger_steps_unless_the_player_set_it(self):
+        for inherited, expected in ((None, '1'), ('', '1'), (' ', '1'), ('0', '0'), ('1', '1')):
+            for guarded in (False, True):
+                with (
+                    self.subTest(inherited=inherited, guarded=guarded),
+                    patch.dict(os.environ, {} if inherited is None else {play26.BUFFER_STEPS_ENV: inherited}, clear=True),
+                    patch.object(play26, 'display_work_area', return_value=None),
+                    patch.object(play26, 'detected_gpu', return_value=card(8192)),
+                    patch.object(play26, 'announce_shadow'),
+                ):
+                    env = play26.game_environment(Path(tempfile.gettempdir()), local=False, guarded=guarded)
+                    self.assertEqual(env['KYTY_BUFFER_JOIN_LEAP'], expected)
+
+
+class SpreadLightingSwitchTest(unittest.TestCase):
+    def test_only_1_turns_it_on_and_everything_else_is_not_passed_on(self):
+        for inherited, expected in ((None, None), ('', None), ('0', None), ('2', None), ('on', None), ('true', None), ('1', '1'), (' 1 ', '1')):
+            for local in (False, True):
+                for guarded in (False, True):
+                    with (
+                        self.subTest(inherited=inherited, local=local, guarded=guarded),
+                        patch.dict(os.environ, {} if inherited is None else {play26.SPREAD_LIGHTING_ENV: inherited}, clear=True),
+                        patch.object(play26, 'display_work_area', return_value=None),
+                        patch.object(play26, 'detected_gpu', return_value=card(8192)),
+                        patch.object(play26, 'announce_shadow'),
+                    ):
+                        env = play26.game_environment(Path(tempfile.gettempdir()), local=local, guarded=guarded)
+                        self.assertEqual(env.get('KYTY_SPREAD_STADIUM_LIGHTING'), expected)
+                        self.assertEqual(env['KYTY_BUFFER_JOIN_LEAP'], '1')
+
+
 class ShadowDefaultTest(unittest.TestCase):
     def shadow(self, inherited, detected=card(12288)):
         with (
@@ -1130,11 +1214,12 @@ class ShadowDefaultTest(unittest.TestCase):
         self.assertIn('not supported, off', line)
 
     def test_auto_by_dedicated_memory(self):
-        for megabytes, expected, sign in ((6144, '2', '<='), (7168, '2', '<='), (8192, '0', '>'), (12288, '0', '>')):
+        for megabytes, expected, sign in ((6144, '2', '<='), (7891, '2', '<='), (8192, '2', '<='), (8193, '0', '>'),
+                                          (10053, '0', '>'), (12288, '0', '>')):
             for inherited in ({}, {'KYTY_SHADOW_SCALE': ''}, {'KYTY_SHADOW_SCALE': ' ', 'KYTY_SHADOW_SCALE_REASON': 'stale'}):
                 with self.subTest(megabytes=megabytes, inherited=inherited):
                     env, line, detections = self.shadow(inherited, card(megabytes, 'NVIDIA GeForce GTX 1660 Ti'))
-                    reason = f'auto: NVIDIA GeForce GTX 1660 Ti, {megabytes} MB dedicated {sign} 7168 MB'
+                    reason = f'auto: NVIDIA GeForce GTX 1660 Ti, {megabytes} MB dedicated {sign} 8192 MB'
                     self.assertEqual((env['KYTY_SHADOW_SCALE'], env['KYTY_SHADOW_SCALE_REASON']), (expected, reason))
                     self.assertEqual(line, f"Half-size shadows: {'on' if expected == '2' else 'off'} ({reason})")
                     self.assertEqual(detections, 1)
@@ -1156,7 +1241,7 @@ class ShadowDefaultTest(unittest.TestCase):
             env = {}
             line = play26.apply_shadow_default(env)
         self.assertEqual(env['KYTY_SHADOW_SCALE'], '2')
-        self.assertEqual(line, 'Half-size shadows: on (auto: NVIDIA GeForce GTX 1660 Ti, 6144 MB dedicated <= 7168 MB)')
+        self.assertEqual(line, 'Half-size shadows: on (auto: NVIDIA GeForce GTX 1660 Ti, 6144 MB dedicated <= 8192 MB)')
 
     def test_each_line_is_printed_once(self):
         with (

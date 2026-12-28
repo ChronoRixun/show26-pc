@@ -9,7 +9,7 @@ from dd_progression import mutable_inventory
 
 
 DIFFICULTY = re.compile(r'(?:^|\^n\^)Hitting Difficulty is ([^^\r\n]+)(?=\^n\^|$)')
-MILESTONES = frozenset(('qualify', 'final', 'champion'))
+MILESTONES = frozenset(('qualify', 'quarterfinal', 'semifinal', 'final', 'champion'))
 
 
 def skill_label(value):

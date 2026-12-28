@@ -18,6 +18,8 @@ from notices26 import INSTALLED, check_installed, check_release
 
 
 ROLES = ('runtime', 'server', 'tools', 'python', 'content')
+# Every launcher up to 1.9.16-beta.7 takes a set.json for damaged when this is anything else (show26_sets.cpp, parse), and then no player on the
+# channel gets this or any other update. It can't be used to ask for a newer launcher.
 MIN_LAUNCHER = '1.4.0'
 SET_NAME = 'set.json'
 DESCRIPTOR = 'show26-package.json'

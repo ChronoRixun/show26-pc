@@ -285,7 +285,10 @@ def append_situations(dd, response, node, entries=None):
         active = pending(dd)
         if active and active not in entries:
             entries = (*entries, active)
+    known = {row.get('id') for row in response.findall('Situation')}
     for entry in entries:
+        if str(entry.situation_id) in known:
+            continue
         drill = DRILLS[entry.drill]
         situation = dict(version=1, name=drill.title, inning=drill.inning,
                          inningIsTop=drill.mode == 'pitching' or drill.mode == 'game' and drill.inning == 1,

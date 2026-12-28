@@ -17,6 +17,7 @@ from card_import26 import CARD_ROOT, ITEMS_FILE, RARITIES
 import dd_affinity
 import dd_conquest
 import dd_economy
+import dd_equipment
 import dd_exchanges
 import dd_mini
 import dd_moments_catalog
@@ -26,7 +27,7 @@ import dd_quest
 import dd_showdown
 from dd_economy import DDRequestError, GURRIEL, rarity
 from dd_moments import OPPONENT as MOMENT_OPPONENT, reply as moment_reply
-from dd_shop_local import LOCAL_TURNER, LOCAL_TURNER_ITEM, LOCAL_TURNER_ROSTER_ITEM, LOCAL_TURNER_UUID
+from dd_shop_local import LOCAL_EDITION_ITEMS, WBC_REWARDS
 
 TEAM_ID = 10001
 LOCAL_ACCOUNT_ID = 0x0123456789abcdef
@@ -153,9 +154,7 @@ class Card:
                     throw_hand=('R', 'L', 'R', 'R')[(team >> 30) & 3])
 
     def game_fields(self):
-        a = self.attributes
-        zones = ','.join(map(str, struct.unpack_from('<3I', a, 28)))
-        ratings = '|'.join(map(str, (self.rank, *a[:28], zones, *a[40:], max(0, 100 - a[1] - a[2]))))
+        ratings = attribute_text(self.attributes)
         looks = (struct.unpack_from('<3I', self.looks), self.looks[12:16],
                  *((value,) for value in self.looks[16:46]), self.looks[46:240], self.looks[240:])
         join = lambda groups: '|'.join(','.join(map(str, group)) for group in groups)
@@ -275,8 +274,13 @@ def choose_roster_card(source, candidates, team):
     return (winners[0], None) if len(winners) == 1 else (None, 'ambiguous LE90 name')
 
 
+def attribute_text(a):
+    zones = ','.join(map(str, struct.unpack_from('<3I', a, 28)))
+    return '|'.join(map(str, (a[3], *a[:28], zones, *a[40:], max(0, 100 - a[1] - a[2]))))
+
+
 def imported_attributes(card, source):
-    attributes = bytearray(card.attributes)
+    attributes = bytearray(card.attributes if card is not None else bytes(78))
     attributes[3] = source['ovr']
     ratings = RATINGS | {
         'base_stealing': 16, 'reaction_left': 21, 'reaction_right': 22,
@@ -450,9 +454,11 @@ def read_unlock_setting(path):
 
 
 class DiamondDynasty:
-    def __init__(self, path, catalogue, clubs=None, *, unlock_setting=None, unlock_all_cards=None, read_only=False):
+    def __init__(self, path, catalogue, clubs=None, *, unlock_setting=None, unlock_all_cards=None, read_only=False,
+                 equipment=None):
         self.path = path
         self.read_only = read_only
+        self.equipment = equipment
         self.cards, self.initial, self.reward = catalogue
         self.reward_catalogue = defaultdict(list)
         self.reward_roster = defaultdict(list)
@@ -495,28 +501,42 @@ class DiamondDynasty:
     def bind_card_art(self, bindings, roster_bindings=None):
         roster_bindings = roster_bindings or {}
         for item, card in self.cards.items():
-            if card.imported is None or card.imported['uuid'] == LOCAL_TURNER_UUID:
+            if card.imported is None or card.item in LOCAL_EDITION_ITEMS:
                 binding = roster_bindings.get(card.player_id)
             else:
                 binding = bindings.get(card.imported['uuid'])
             if binding is not None:
                 self.cards[item] = replace(card, art=(binding.handle, binding.id or card.item, binding.border_style))
 
-    def make_local_shop_card(self, roster_item, record):
+    def with_local_edition_art(self, card):
+        if self.mounted_reward_art:
+            binding = self.mounted_reward_art.binding(f'{card.first} {card.last}', card.imported['series'],
+                                                      card.imported['team_short_name'], exact=True)
+            if binding:
+                return replace(card, art=(binding.handle, binding.id or card.item, binding.border_style))
+        return card
+
+    def make_local_edition(self, edition):
+        roster_item, record = edition.roster_item, edition.record
+        existing = self.cards.get(edition.item)
+        if existing is not None:
+            return existing if existing.imported and existing.imported['uuid'] == record['uuid'] else None
         native = self.cards.get(roster_item)
+        if native is None:
+            # Some WBC players are in the full LE90 roster but outside MLB clubs.
+            identities = self.reward_roster.get(dd_programs.normalized(record['name']), ())
+            native = next((row for row in identities if row.item == roster_item), None)
         if native is None or native.imported is not None:
             return None
         card = replace(native, imported=record, attributes=imported_attributes(native, record))
-        existing = self.cards.get(card.item)
-        if existing is None:
-            return card
-        if existing.imported is not None and existing.imported['uuid'] == record['uuid']:
-            return existing
-        return None
+        return self.with_local_edition_art(card)
 
     def bind_reward_metadata(self, records, identities, roster_bindings, display_bindings, *, mounted_art=None):
         self.reward_art = display_bindings
         self.mounted_reward_art = mounted_art
+        # Restored editions already received their roster fallback in bind_card_art.
+        for item in LOCAL_EDITION_ITEMS.keys() & self.cards.keys():
+            self.cards[item] = self.with_local_edition_art(self.cards[item])
         for row in records:
             self.reward_catalogue[dd_programs.normalized(row['name'])].append(row)
         for card in identities:
@@ -598,7 +618,7 @@ class DiamondDynasty:
 
     def team_attrs(self):
         return dict(self.state['team'], id=TEAM_ID, is_logo_approved='true', has_dh=1,
-                    onramp_step=0, is_competent=1, wins=0, losses=0,
+                    onramp_step=1, is_competent=1, wins=0, losses=0,
                     home_uniform_team_id=0, away_uniform_team_id=0)
 
     def update_uniform(self, response, params):
@@ -743,7 +763,8 @@ class DiamondDynasty:
         elif squad != state['squad']:
             self.save(dict(state, squad=squad))
 
-    def view_team(self, response, club=None, *, squad_override=None, cards_override=None, team_overrides=None):
+    def view_team(self, response, club=None, *, squad_override=None, cards_override=None, team_overrides=None,
+                  team_equipment=None):
         if club is None:
             team, cards, squad = self.team_attrs(), self.cards, self.active_squad()
         else:
@@ -762,6 +783,13 @@ class DiamondDynasty:
                       tertiary_hue=0, tertiary_saturation=0, tertiary_brightness=0)
         fields.update(team)
         fields.update(team_overrides or {})
+        player_equipment = None
+        if team_equipment:
+            # The matchup reader takes the bat model from the team slot and
+            # also parses the position-indexed item IDs on each player's row.
+            fields.update({f'item_slot_{slot}': item for slot, item in team_equipment.items()})
+            player_equipment = ','.join(str(team_equipment.get(slot, 0))
+                                        for slot in range(dd_equipment.TEAM_SLOT_COUNT))
         node(response, 'arena_team', **fields)
         players = node(response, 'arena_players', total=26, appearance_names='|'.join(APPEARANCE_NAMES),
                        attribute_names='|'.join(('ovr', *NATIVE_ATTRIBUTES, 'bat_prc_c_field')),
@@ -771,6 +799,8 @@ class DiamondDynasty:
             for index, row in enumerate(squad[group]):
                 item, pos = row if group == 'lineup' else (row, cards[row].position)
                 fields = cards[item].game_fields()
+                if player_equipment is not None:
+                    fields['item_equips'] = player_equipment
                 fields.update(pitching_role=0, pitching_position=0)
                 if group == 'lineup':
                     fields.update(rwdh_pos=pos, rwdh_ord=index, lwdh_pos=pos, lwdh_ord=index)
@@ -1049,27 +1079,26 @@ class DiamondDynasty:
         node(rewards, 'reward', name='Stubs', item_id=0, qty_required=len(members), has_collected=claimed,
              stubs=STARTER_COLLECTION_STUBS, xp=0)
 
-    def inventory(self, response, params, *, squad_override=None):
+    def inventory(self, response, params, *, squad_override=None, allowed=lambda card: True):
         squad = self.active_squad() if squad_override is None else squad_override
         allow_loans = self.unlock_all_cards and squad_override is None
         players = self.playable(self.state) if allow_loans else self.owned(self.state)
-        available = sorted(players - set(ids(squad)))
+        available = [item for item in players - set(ids(squad)) if allowed(self.cards[item])]
         pos = int(params.get('filt_pos', -1))
         if pos >= 0:
             available = [item for item in available if self.cards[item].position == pos or
                          (pos == 9 and self.cards[item].position > 0)]
-        page, pages, per_page = 0, 1, 7
-        if allow_loans:
-            role = int(params.get('filt_role', -1))
-            if pos == 0 and role in (0, 1):
-                available = [item for item in available if self.cards[item].starter == (role == 0)]
-            available.sort(key=lambda item: (-self.cards[item].rank, self.cards[item].last, item))
-            pages = max(1, (len(available) + per_page - 1) // per_page)
-            page = max(0, min(int(params.get('page') or 0), pages - 1))
+        role = int(params.get('filt_role', -1))
+        if pos == 0 and role in (0, 1):     # the game asks for starters or for relievers
+            available = [item for item in available if self.cards[item].starter == (role == 0)]
+        available.sort(key=lambda item: (-self.cards[item].rank, self.cards[item].last, item))
+        # The picker's cursor stops at the seventh card, so everything behind it needs a page of its own.
+        per_page = 7
+        pages = max(1, (len(available) + per_page - 1) // per_page)
+        page = max(0, min(int(params.get('page') or 0), pages - 1))
         total = len(available)
         start = page * per_page
-        if allow_loans:
-            available = available[start:start + per_page]
+        available = available[start:start + per_page]
         cards = node(response, 'arena_cards', count=len(available), total=total)
         for index, item in enumerate(available, start + 1):
             node(cards, 'arena_card', **self.cards[item].fields(), new_position=max(0, pos),
@@ -1171,6 +1200,12 @@ class DiamondDynasty:
             position = {}
         first, _, last = spec.name.partition(' ')
         attributes = '|'.join((str(rank), *(('0',) * 28), '0,0,0', *(('0',) * 38), '0'))
+        if record := WBC_REWARDS.get(spec.catalogue_uuid):
+            attributes = attribute_text(imported_attributes(None, record))
+            biography.update(jersey_number=record['jersey_number'], original_jersey_number=record['jersey_number'],
+                             bat_hand='RLS'.index(record['bat_hand']), throw_hand='RL'.index(record['throw_hand']))
+            for secondary in record['secondary_positions']:
+                biography[f'secondary_pos_{secondary.lower()}'] = 'true'
         # The biography reader checks roster_player_id before reading either name.
         return dict(roster_player_id=donor.player_id if donor is not None else 0,
                     first_name=first, last_name=last, name=spec.name, **position,
@@ -1180,8 +1215,9 @@ class DiamondDynasty:
     def card_detail(self, response, params):
         item = int(params.get('item_id', 0))
         card = self.cards.get(item)
-        if card is None and item == LOCAL_TURNER_ITEM:
-            card = self.make_local_shop_card(LOCAL_TURNER_ROSTER_ITEM, LOCAL_TURNER)
+        if card is None and item in LOCAL_EDITION_ITEMS:
+            edition = LOCAL_EDITION_ITEMS[item]
+            card = self.make_local_edition(edition)
         if card is None:
             if item in dd_programs.STANDIN_CARDS:
                 fields = dd_economy.item_fields(self, item)
@@ -1196,7 +1232,7 @@ class DiamondDynasty:
             return
         fields = card.game_fields()
         if card.imported is not None and card.art is None:
-            name = f'{card.first} {card.last}' if card.item == LOCAL_TURNER_ITEM else fields['name']
+            name = f'{card.first} {card.last}' if card.item in LOCAL_EDITION_ITEMS else fields['name']
             fields.update(self.reward_art_fields(name, fields['series'],
                                                  fields['team_short_name'], item))
         fields.setdefault('series_id', 0)
@@ -1207,6 +1243,11 @@ class DiamondDynasty:
         node(response, 'player', **fields)
 
     def reply(self, route, params, *, report=None):
+        if self.equipment is not None:
+            if route == 'inventory.client':
+                return self.equipment.template_reply(params)
+            if route == 'inventory.view2':
+                return self.equipment.quantity_reply((self.state or {}).get('owned_items', {}))
         response = ET.Element('response')
         showdown = self.state.get('showdown', {}).get('run') if self.state else None
         if route == 'arena_team.check_arena_state':
@@ -1234,8 +1275,12 @@ class DiamondDynasty:
                     self.cpu_progress_reply(response, route, params)
         elif dd_moments_catalog.scoped(self, route, params):
             dd_moments_catalog.reply(self, node, response, route, params)
+        elif route == 'inventory.view_collection' and params.get('filter_type') == 'Equipment':
+            dd_equipment.view_team_collection(self, node, response, params)
         elif not self.has_team:
             return None
+        elif route in ('arena_team.team_items', 'arena_team.equip'):
+            dd_equipment.team_items_reply(self, node, response, params, equip=route == 'arena_team.equip')
         elif route in ('inventory.get_filter', 'inventory.view_collection', 'inventory.search_collection'):
             self.card_inventory(response, params, route)
         elif route == 'inventory.view_item':
@@ -1260,7 +1305,6 @@ class DiamondDynasty:
                 return None
             if route == 'singles_mission.view_situations' and not params.get('situation_ids'):
                 dd_quest.moment_reply(self, response, route, params, node)
-                dd_moments_catalog.append_situations(self, response, node)
         elif route.startswith('arena_quests.') or (route == 'game_option.view' and params.get('game_type') == 'ARENACONQ'):
             if not dd_conquest.reply(self, response, route, params, node, TEAM_ID):
                 return None
@@ -1290,7 +1334,15 @@ class DiamondDynasty:
                 pending, opponent = True, local_battle.club
             club = (opponent if pending and 'player_id' not in params
                     and str(params.get('team_id')) == str(opponent) and opponent in self.clubs else None)
-            self.view_team(response, club)
+            team_equipment = None
+            if (club is None and str(params.get('squad_type', 0)) == '0'
+                    # The PS5 sends tournament_team in a normal game against the CPU too: only a real ID counts.
+                    and all(str(params.get(key)).lower() in ('none', '', '0', '-1', 'false')
+                            for key in ('custom_team_id', 'tournament_team', 'raid_team_id', 'event_id'))
+                    and str(params.get('player_id', LOCAL_ACCOUNT_ID)) == str(LOCAL_ACCOUNT_ID)
+                    and all(str(params.get(key, TEAM_ID)) == str(TEAM_ID) for key in ('team_id', 'arena_team_id'))):
+                team_equipment = dd_equipment.equipped_team_items(self.state, dd_equipment.owned_team_slots(self))
+            self.view_team(response, club, team_equipment=team_equipment)
         elif route == 'arena_team.view_cpu_teams':
             self.view_cpu_teams(response)
         elif route == 'arena_team.view_by_team':
@@ -1335,4 +1387,7 @@ class DiamondDynasty:
             self.inventory(response, params)
         else:
             return None
+        if route.removeprefix('arena_tutorial.') == 'singles_mission.view_situations' and not params.get('situation_ids'):
+            dd_programs.append_situations(self, node, response)
+            dd_moments_catalog.append_situations(self, response, node)
         return ET.tostring(response, encoding='unicode')

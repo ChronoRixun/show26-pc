@@ -191,6 +191,331 @@ class PersistentInstallTest(unittest.TestCase):
         self.assertEqual(before, self.snapshot())
         self.assertEqual(self.relink.call_count, 1)
 
+    def managed_paths(self, launcher, version='0.1.7'):
+        from install26 import Install
+
+        root = launcher / 'data/games/show26'
+        return (Install(root / 'run', root / 'import-cache', self.dump),
+                launcher / 'packages/show26-sets' / version)
+
+    def write_managed_package(self, package, version):
+        package = prep.extended_path(package)
+        (package / 'tools').mkdir(parents=True)
+        (package / 'show26-package.json').write_text(json.dumps({'version': version}), encoding='utf-8')
+        (package / 'SHA256SUMS.txt').write_text('fixture inventory\n', encoding='utf-8')
+        shutil.copyfile(self.relinker, package / 'relinker.exe')
+        shutil.copyfile(self.dump.parent / 'tools' / 'unwrap_self.py', package / 'tools' / 'unwrap_self.py')
+
+    def test_moved_launcher_retains_its_selection_and_repoints_on_prepare(self):
+        from install26 import atomic_record
+        import play26
+
+        version = '0.1.7'
+        parent = self.dump.parent
+        old_launcher = parent / ('l' * (246 - len(str(parent)) - 1))
+        self.install, package = self.managed_paths(old_launcher, version)
+        self.write_managed_package(package, version)
+        self.asset_sources.return_value[1]['app0/PS5'] = str(self.dump / 'PS5')
+        (self.dump / 'PS5').mkdir()
+        with patch.multiple(prep, ROOT=package, RUNTIME=package, PACKAGED=True, ONLINE_PATCHES=()):
+            self.prepare(version)
+        original = self.install.selection()
+        (prep.extended_path(self.install.cache) / 'retained.txt').write_text('retained card data')
+        (self.install.run / 'player.txt').write_text('retained player data')
+        self.assertGreater(len(original['import_cache']), 260)
+        self.assertGreater(len(original['package']['path']), 260)
+
+        new_launcher = parent / 'moved-launcher'
+        prep.extended_path(old_launcher).rename(prep.extended_path(new_launcher))
+        self.install, package = self.managed_paths(new_launcher, version)
+        drive = 'Z:' if old_launcher.drive != 'Z:' else 'Y:'
+        other_drive_launcher = drive + str(new_launcher)[len(new_launcher.drive):]
+        for form, transform in (
+            ('plain', str),
+            ('extended', lambda path: str(prep.extended_path(path))),
+            ('other drive', lambda path: other_drive_launcher + path[len(str(old_launcher)):]),
+        ):
+            with (
+                self.subTest(form=form),
+                patch.multiple(prep, ROOT=package, RUNTIME=package, PACKAGED=True, ONLINE_PATCHES=()),
+                patch.multiple(play26, ROOT=package, PACKAGED=True),
+            ):
+                stale = {
+                    **original, 'import_cache': transform(original['import_cache']),
+                    'package': {**original['package'], 'path': transform(original['package']['path'])},
+                }
+                atomic_record(self.install.selection_path, stale)
+                with play26.selected_install(self.install.root / 'run', self.install.cache, dry=True) as art_key:
+                    self.assertEqual(art_key, original['art_key'])
+                self.prepare(version, verify=True)
+                self.assertEqual(json.loads(self.install.selection_path.read_bytes()), stale)
+                self.prepare_update(version)
+                selected = self.install.selection()
+                self.assertEqual(selected['import_cache'], str(self.install.cache))
+                self.assertEqual(selected['package'], {**original['package'], 'path': str(package)})
+                self.prepare(version, verify=True)
+        self.assertEqual((self.install.cache / 'retained.txt').read_text(), 'retained card data')
+        self.assertEqual((self.install.run / 'player.txt').read_text(), 'retained player data')
+        self.assertEqual(self.relink.call_count, 1)
+
+    def linked_game(self, *names):
+        """Give the made-up game folders that Prepare links to, each with one file."""
+        for name in names or ('PS5', 'FRONTEND/STATS'):
+            folder = self.dump / name
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / 'original.bin').write_bytes(name.encode())
+            self.asset_sources.return_value[1][f'app0/{name}'] = str(folder)
+
+    def assert_linked(self, *folders):
+        for folder in folders:
+            for name, target in self.asset_sources.return_value[1].items():
+                self.assertTrue((folder / name).is_junction(), folder / name)
+                self.assertEqual((folder / name / 'original.bin').read_bytes(), name.removeprefix('app0/').encode())
+                self.assertEqual((Path(target) / 'original.bin').read_bytes(), name.removeprefix('app0/').encode())
+
+    def lose_links(self, *folders, leave_folder):
+        for folder in folders:
+            for path in list(folder.rglob('*')):
+                if path.is_junction():
+                    path.rmdir()
+                    if leave_folder:
+                        path.mkdir()
+
+    def test_links_lost_by_a_move_to_another_drive_are_made_again(self):
+        self.linked_game()
+        self.prepare(h2h=True)
+        for leave_folder in (True, False):  # File Explorer leaves an empty folder, robocopy /XJ leaves nothing.
+            for version in ('0.1.7', '0.1.8'):
+                with self.subTest(leave_folder=leave_folder, version=version):
+                    if version == '0.1.8':
+                        self.graphics_library.write_bytes(b'graphics %d' % leave_folder)
+                    generation = self.install.current(self.install.selection())[0]
+                    self.lose_links(generation, self.install.run, leave_folder=leave_folder)
+                    with self.assertRaisesRegex(ValueError, 'prepared junction'):
+                        self.prepare(version, verify=True)
+                    self.prepare(version)
+                    self.prepare(version, verify=True)
+                    self.assert_linked(generation, self.install.current(self.install.selection())[0], self.install.run)
+        self.assertEqual(self.relink.call_count, 1)
+
+    def test_a_link_that_became_a_folder_with_files_stops_everything(self):
+        import play26
+
+        self.linked_game()
+        self.prepare()
+        first = self.install.current(self.install.selection())[0]
+        self.graphics_library.write_bytes(b'next graphics runtime')
+        self.prepare('0.1.8')
+        current = self.install.current(self.install.selection())[0]
+        self.assertNotEqual(first, current)
+        for folder in (self.install.run, current, first):
+            for name in ('app0/PS5', 'app0/FRONTEND/STATS'):
+                path = folder / name
+                with self.subTest(folder=folder.name, name=name):
+                    path.rmdir()
+                    path.mkdir()
+                    (path / 'only-copy.bin').write_bytes(b'original')
+                    before = self.snapshot()
+                    for action in (lambda: self.prepare('0.1.8'), lambda: self.prepare('0.1.7'),
+                                   lambda: self.prepare('0.1.8', verify=True),
+                                   lambda: play26.selected_install(self.install.root / 'run', self.install.cache, False).__enter__()):
+                        with self.assertRaises(ValueError) as raised:
+                            action()
+                        self.assertIn(str(prep.plain_path(path)), str(raised.exception))
+                        self.assertIn('may be your original game files', str(raised.exception))
+                    self.assertEqual(self.snapshot(), before)
+                    self.assertEqual((path / 'only-copy.bin').read_bytes(), b'original')
+                    (path / 'only-copy.bin').unlink()
+                    self.prepare('0.1.8')
+                    if folder == first:  # Nobody checks an older generation until it is selected again.
+                        path.rmdir()
+                        prep.create_junction(self.dump / name.removeprefix('app0/'), path)
+        self.assert_linked(self.install.run, current)
+
+    def test_an_update_passes_when_the_links_of_the_old_generation_cannot_be_made_again(self):
+        self.linked_game()
+        self.prepare()
+        generation = self.install.current(self.install.selection())[0]
+        for name in ('app0/PS5', 'app0/FRONTEND/STATS'):
+            (generation / name).rmdir()
+        (generation / 'app0/FRONTEND').rmdir()
+        (generation / 'app0/FRONTEND').write_bytes(b'')
+        self.graphics_library.write_bytes(b'next graphics runtime')
+        self.prepare('0.1.8')
+        self.prepare('0.1.8', verify=True)
+        self.assert_linked(self.install.run, self.install.current(self.install.selection())[0])
+        self.assertEqual(self.relink.call_count, 1)
+
+    def test_copies_of_the_game_are_named_together_and_can_be_moved_out(self):
+        self.linked_game()
+        self.prepare()
+        app = self.install.run / 'app0'
+        for name in ('PS5', 'FRONTEND/STATS'):
+            (app / name).rmdir()
+            shutil.copytree(self.dump / name, app / name)
+        with self.assertRaises(ValueError) as raised:
+            self.prepare()
+        message = str(raised.exception)
+        self.assertIn(str(prep.plain_path(app / 'PS5')), message)
+        self.assertIn(f'beside it: {Path("FRONTEND/STATS")}. ', message)
+        self.assertIn('If your game folder still has them', message)
+        for name in ('PS5', 'FRONTEND/STATS'):
+            (app / name).rename(self.dump.parent / Path(name).name)
+        self.prepare()
+        self.prepare(verify=True)
+        self.assert_linked(self.install.run)
+
+    def test_no_game_file_is_lost_when_a_move_took_them_along_and_the_player_moves_them_back(self):
+        """Some programs move the files behind a link: they leave the game folder and lie where the link was."""
+        self.linked_game()
+        for number in range(5):
+            (self.dump / 'PS5' / f'part{number}.bin').write_bytes(b'part %d' % number)
+        self.prepare()
+        first = self.install.current(self.install.selection())[0]
+        self.graphics_library.write_bytes(b'next graphics runtime')
+        self.prepare('0.1.8')
+        current = self.install.current(self.install.selection())[0]
+        (self.install.run / 'dd-state.json').write_bytes(b'progress')
+
+        def contents(folder):
+            return {path.relative_to(folder).as_posix(): path.read_bytes() for path in folder.rglob('*') if path.is_file()}
+
+        original = {name: contents(self.dump / name) for name in ('PS5', 'FRONTEND/STATS')}
+        self.assertEqual(len(original['PS5']), 6)
+        for folder in (self.install.run, current, first):
+            for leaves_folder in (True, False):
+                with self.subTest(folder=folder.name, leaves_folder=leaves_folder):
+                    for name in original:
+                        (folder / 'app0' / name).rmdir()
+                        (self.dump / name).rename(folder / 'app0' / name)
+                    for version in ('0.1.8', '0.1.9'):
+                        with self.assertRaisesRegex(ValueError, 'may be your original game files'):
+                            self.prepare(version)
+                        self.assertEqual({name: contents(folder / 'app0' / name) for name in original}, original)
+                    # The player moves the first folder back, is told about the second, and moves that one too.
+                    for name in original:
+                        with self.assertRaisesRegex(ValueError, 'may be your original game files'):
+                            self.prepare('0.1.8')
+                        (folder / 'app0' / name).rename(self.dump / name)
+                        if leaves_folder:
+                            (folder / 'app0' / name).mkdir()
+                    self.prepare('0.1.8')
+                    self.assertEqual({name: contents(self.dump / name) for name in original}, original)
+                    self.assert_linked(self.install.run, current)
+                    self.assertEqual((self.install.run / 'dd-state.json').read_bytes(), b'progress')
+                    self.prepare('0.1.8', verify=True)
+                    if folder == first:  # Going back to the older version makes its links again as well.
+                        self.graphics_library.write_bytes(b'graphics runtime')
+                        self.prepare()
+                        self.assert_linked(self.install.run, first)
+                        self.graphics_library.write_bytes(b'next graphics runtime')
+                        self.prepare('0.1.8')
+        self.assertEqual({name: contents(self.dump / name) for name in original}, original)
+
+    def test_an_interrupted_switch_never_clears_a_folder_with_files(self):
+        import install26
+
+        self.linked_game()
+        real = install26.atomic_record
+
+        def interrupt(path, value):
+            if path == self.install.selection_path:
+                raise SimulatedInterruption
+            real(path, value)
+
+        with patch.object(install26, 'atomic_record', interrupt), self.assertRaises(SimulatedInterruption):
+            self.prepare()
+        self.assertTrue(self.install.pending.exists())
+        # Undoing the first install removes its run, and clearing the finished switch removes its backups.
+        for folder in (self.install.run, self.install.pending / 'old' / 'run', self.install.pending / 'new' / 'run'):
+            path = folder / 'app0' / 'PS5'
+            with self.subTest(folder=folder):
+                if path.is_junction():
+                    path.rmdir()
+                path.mkdir(parents=True)
+                (path / 'only-copy.bin').write_bytes(b'original')
+                before = self.snapshot()
+                with self.assertRaisesRegex(ValueError, 'may be your original game files'):
+                    self.prepare()
+                self.assertEqual(self.snapshot(), before)
+                shutil.rmtree(path if folder == self.install.run else folder)
+        self.prepare()
+        self.assert_linked(self.install.run)
+
+    def test_links_to_another_place_are_never_replaced_but_a_moved_game_gets_new_ones(self):
+        self.linked_game()
+        self.prepare()
+        generation = self.install.current(self.install.selection())[0]
+        elsewhere = self.dump.parent / 'elsewhere'
+        elsewhere.mkdir()
+        (elsewhere / 'original.bin').write_bytes(b'other')
+        (generation / 'app0/PS5').rmdir()
+        prep.create_junction(elsewhere, generation / 'app0/PS5')
+        with self.assertRaisesRegex(ValueError, 'prepared junction app0/PS5 differs'):
+            self.prepare()
+        self.assertEqual((generation / 'app0/PS5').resolve(), prep.extended_path(elsewhere))
+
+        moved = self.dump.with_name('moved-app0')
+        self.dump.rename(moved)
+        self.dump = self.install.dump = moved
+        self.asset_sources.return_value[0]['app0/eboot.bin'] = moved / 'eboot.bin'
+        self.linked_game()
+        self.prepare()
+        self.prepare(verify=True)
+        self.assert_linked(self.install.run, self.install.current(self.install.selection())[0])
+        self.assertEqual((elsewhere / 'original.bin').read_bytes(), b'other')
+
+    def test_moved_cache_must_keep_its_tail_and_cannot_replace_an_existing_cache(self):
+        from install26 import atomic_record
+
+        parent = self.dump.parent
+        self.install, _ = self.managed_paths(parent / 'launcher')
+        self.prepare()
+        selected = self.install.selection()
+        other, _ = self.managed_paths(parent / 'other-launcher')
+        other.cache.mkdir(parents=True)
+        for cache in (other.cache, other.cache.with_name('different-cache'), parent / 'other-cache'):
+            with self.subTest(cache=cache):
+                atomic_record(self.install.selection_path, {**selected, 'import_cache': str(cache)})
+                with self.assertRaisesRegex(ValueError, 'mismatched import cache'):
+                    self.prepare_update('0.1.7')
+
+        other.cache.rmdir()
+        prep.create_junction(self.install.cache, other.cache)
+        atomic_record(self.install.selection_path, {**selected, 'import_cache': str(other.cache)})
+        self.prepare(verify=True)
+        self.prepare_update('0.1.7')
+        self.assertEqual(self.install.selection()['import_cache'], str(self.install.cache))
+
+    def test_moved_package_still_requires_matching_hashes_and_version(self):
+        from install26 import atomic_record
+        import play26
+
+        version = '0.1.7'
+        self.install, package = self.managed_paths(self.dump.parent / 'launcher', version)
+        _, old_package = self.managed_paths(self.dump.parent / 'old-launcher', version)
+        self.write_managed_package(package, version)
+        with (
+            patch.multiple(prep, ROOT=package, RUNTIME=package, PACKAGED=True, ONLINE_PATCHES=()),
+            patch.multiple(play26, ROOT=package, PACKAGED=True),
+        ):
+            self.prepare(version)
+            selected = self.install.selection()
+            for change in (
+                {'manifest_sha256': '0' * 64},
+                {'sums_sha256': '0' * 64},
+                {'version': '0.1.8'},
+                {'path': str(old_package.with_name('0.1.8'))},
+            ):
+                with self.subTest(change=change):
+                    package_record = {**selected['package'], 'path': str(old_package), **change}
+                    atomic_record(self.install.selection_path, {**selected, 'package': package_record})
+                    with self.assertRaisesRegex(ValueError, 'not the selected persistent runtime'):
+                        with play26.selected_install(self.install.run, self.install.cache, dry=True):
+                            pass
+                    with self.assertRaisesRegex(ValueError, 'does not match the supplied package'):
+                        self.prepare(version, verify=True)
+
     def test_prepare_in_long_launcher_paths(self):
         asset = Path('app0', 'FRONTEND', 'f' * 114 + '.bin')
         link = Path('app0', 'FRONTEND', 'j' * 119)

@@ -153,6 +153,51 @@ class CollectionAndExchangeTest(unittest.TestCase):
         self.assertEqual(replay.attrib, receipt.attrib)
         self.assertEqual(self.path.read_bytes(), saved)
 
+    def test_a_card_of_a_newer_version_is_left_out_told_once_and_never_lost(self):
+        """Nothing this version does with the progress may sell, spend, double or drop a card it does not know."""
+        import contextlib
+        import io
+        import json
+
+        unknown = 539099999
+        state = dict(self.dd.state)
+        for no_sell in (False, True):
+            economy.give_item(state, unknown, no_sell=no_sell)
+        base = self.dd.base_owned(state)
+        spare = [card.item for card in self.dd.cards.values() if card.rank <= 60 and not card.imported and card.item not in base][:23]
+        for item in spare:
+            economy.give_item(state, item)
+        self.dd.save(state)
+        self.restart()
+
+        def kept():
+            saved = json.loads(self.path.read_text(encoding='utf-8'))
+            self.assertEqual((saved['owned_items'].get(str(unknown)), saved['no_sell_items'].get(str(unknown))), (2, 1))
+
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            for _ in range(2):
+                shown = {row.get('id') for row in self.call('inventory.view').iter('item')}
+        self.assertIn(str(spare[0]), shown)
+        self.assertNotIn(str(unknown), shown)
+        self.assertEqual(log.getvalue().count(f'item {unknown} is not known here'), 1)
+        for rule in exchange.EXCHANGES.values():
+            self.assertNotIn(unknown, exchange.eligible(self.dd, self.dd.state, rule))
+            with self.assertRaises(economy.DDRequestError):
+                self.call('mission.advance', mission_id=rule.id, item_ids=unknown, item_qtys='1')
+        with self.assertRaises((economy.DDRequestError, ValueError, KeyError)):
+            self.call('arena_squad.assign_player', type='lineup', slot=0, item_mlb_player_id=unknown)
+        kept()
+        self.call('mission.view_exchange', mission_id=exchange.COMMON)
+        self.call('mission.advance', mission_id=exchange.COMMON, item_ids=','.join(map(str, spare)), item_qtys=','.join('1' for _ in spare))
+        kept()
+        self.call('inventory.open_pack', item_id=next(iter(self.dd.state['packs'])))
+        kept()
+        self.restart()
+        for route in ('inventory.view_packs', 'arena_squad.view_lineup', 'arena_squad.view_inventory', 'collection.view_groups'):
+            self.call(route)
+        kept()
+
     def test_last_collected_copy_is_protected_but_spare_remains_available(self):
         rule = exchange.EXCHANGES[exchange.STARTER_EXCHANGE]
         definition = exchange.COLLECTIONS[27251]
