@@ -1,0 +1,73 @@
+diff --git a/core/kyty/graphics/shader/recompiler/ir/passes/RelativeVgprLowering.cpp b/core/kyty/graphics/shader/recompiler/ir/passes/RelativeVgprLowering.cpp
+index 1428a07..d3eece4 100644
+--- a/core/kyty/graphics/shader/recompiler/ir/passes/RelativeVgprLowering.cpp
++++ b/core/kyty/graphics/shader/recompiler/ir/passes/RelativeVgprLowering.cpp
+@@ -201,7 +201,17 @@ uint32_t LowerRelativeVgprs(Program& program) {
+ 	for (auto* block: program.blocks) {
+ 		Slots stored = entry[block];
+-		if (const auto predecessors = block->ImmPredecessors(); predecessors.size() == 1u) {
++		if (const auto predecessors = block->ImmPredecessors(); !predecessors.empty()) {
+ 			if (const auto found = exit_state.find(predecessors.front()); found != exit_state.end()) {
+-				for (const auto& [slot, value]: found->second) stored.try_emplace(slot, value);
++				for (const auto& [slot, value]: found->second) {
++					const auto agrees = [&](const Block* pred) {
++						const auto state = exit_state.find(pred);
++						if (state == exit_state.end()) return false;
++						const auto incoming = state->second.find(slot);
++						return incoming != state->second.end() && incoming->second == value;
++					};
++					if (std::ranges::all_of(predecessors.subspan(1), agrees)) {
++						stored.try_emplace(slot, value);
++					}
++				}
+ 			}
+ 		}
+diff --git a/core/libs/prx/libSceAgcDriver/KytyShim/tests/RelativeVgprStages.cpp b/core/libs/prx/libSceAgcDriver/KytyShim/tests/RelativeVgprStages.cpp
+index 18b1596..551cf1a 100644
+--- a/core/libs/prx/libSceAgcDriver/KytyShim/tests/RelativeVgprStages.cpp
++++ b/core/libs/prx/libSceAgcDriver/KytyShim/tests/RelativeVgprStages.cpp
+@@ -36,4 +36,36 @@ void Check(bool condition, const std::string& what) {
+ }
+
++uint32_t JoinStores(uint32_t other, bool back_edge) {
++	using IR::Value;
++	using IR::ValueOpcode;
++	IR::Block entry, left, right, join;
++	IR::Program program;
++	program.stage = ShaderType::Compute;
++	entry.AddBranch(&left);
++	left.AddBranch(&join);
++	right.AddBranch(&join);
++	if (back_edge) {
++		join.AddBranch(&right);
++		program.blocks = {&entry, &left, &join, &right};
++	} else {
++		entry.AddBranch(&right);
++		program.blocks = {&entry, &left, &right, &join};
++	}
++	const auto read = [](IR::Block& block, uint32_t high) {
++		auto& equal = block.AppendNewInst(ValueOpcode::IEqual32, {Value(0u), Value(1u)});
++		block.AppendNewInst(ValueOpcode::SelectU32, {Value(&equal), Value(high), Value(7u)},
++		                    IR::RelativeVgprReadFlags(0, 1));
++	};
++	read(left, 8u);
++	read(right, other);
++	read(join, 8u);
++	Check(IR::LowerRelativeVgprs(program) == 3, "all three relative reads are lowered");
++	uint32_t stores = 0;
++	for (const auto& inst: join) {
++		if (inst.GetOpcode() == ValueOpcode::StoreRelativeVgpr) stores++;
++	}
++	return stores;
++}
++
+ uint32_t LoweredReads(ShaderType stage) {
+ 	std::vector<uint32_t> code {ShiftLane};
+@@ -62,4 +94,7 @@ uint32_t LoweredReads(ShaderType stage) {
+ int main() {
+ 	Common::SoftExitScope soft;
++	Check(JoinStores(8u, false) == 0, "equal incoming slots need no stores");
++	Check(JoinStores(9u, false) == 1, "only the differing slot needs a store");
++	Check(JoinStores(8u, true) == 2, "an unresolved back edge prevents reuse");
+ 	Check(LoweredReads(ShaderType::Compute) != 0, "a compute shader indexes its M0-relative VGPRs through the per-lane array");
+ 	Check(LoweredReads(ShaderType::Vertex) != 0, "a vertex shader indexes its M0-relative VGPRs through the per-lane array");
