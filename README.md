@@ -4,13 +4,17 @@ MLB The Show 26 on a Windows PC, from your own PS5 copy, with a local stand-in f
 
 This project runs your own decrypted PS5 copy of *MLB The Show 26* (`PPSA30630`, update `01.018.000`) on Windows through [AnyKyty](https://github.com/simnJS/AnyPS5), which is built on AnyPS5 and the Kyty graphics core. It also includes a small server that runs on your own machine and answers the game where the publisher's servers would, so Diamond Dynasty and its single-player modes work without the publisher's servers. It contains none of the game's files: you supply your own copy.
 
-**Status: 0.1.18, an early release.** Exhibition, Road to the Show and Diamond Dynasty's single-player modes work, with programs, Team Affinity, Conquest, Showdown, Mini Seasons, Moments and Diamond Quest content. Franchise starts, simulates, saves and loads; we haven't played one through yet, so please tell us how far you get. Storylines isn't available yet: the game says so and returns to the menu. Copies extracted from a PKG are supported, and with launcher 1.4.0 updates download only the parts that changed and keep your saves and cards. Mod packs (text, rosters, card art) work through the Mods page of launcher 1.9.7 or newer. 0.1.16 fixes the card download, which stopped after The Show's site added cards from a new series. 0.1.15 fixes black faces on created and generated players and the crash at Great American Ball Park (Cincinnati), prepares shaders before the title screen, and tells you when game files are missing or damaged. Head-to-head is not in yet, and Diamond Quest is not fully tested. The beta fixes long hair that stuck out or covered the face, and it makes Set up easier: it rebuilds a changed `FILELIST_PS5.BIN` from your own game files and says what is wrong when it stops. It also adds an experimental tool that turns your own ZIP of the Korean PS5 community translation (version 066) into a local mod. This repository contains nothing from the translation. It adds the free Holiday Bundle to the Diamond Dynasty shop, a World Baseball Classic Mini Season with a tournament, and an offline check of the downloaded card files (`--verify-cards`). Beta.2 removes the second of two short hitches after a pitch on cards with about 12 GB or more, and turns on lighter shadows by default on 8 GB cards. 0.1.18-beta.3 fixes a crash while a stadium loads, seen on a graphics card with 8 GB. 0.1.18-beta.4 adds an experimental switch for a shorter pause before pitches, off by default; it needs launcher 1.9.16-beta.2 or newer. 0.1.18-beta.5 fixes the stadium light with that switch on, a hang that could happen when you close the game, and blank names in the Korean translation. 0.1.18-beta.6 starts even when the recorded list of shaders is damaged or a leftover temporary file is in the way, no longer hides all saves when one can't be read, and returns to 60 FPS after you move the window to another monitor. Show 26 also keeps working after you move the whole launcher folder to another place on the same drive with File Explorer (not to another drive).
+**Stable** includes Exhibition, Road to the Show and solo Diamond Dynasty. Diamond Dynasty includes programs, Team Affinity, Conquest, Showdown, Mini Seasons, Moments and Diamond Quest. Diamond Quest has had limited testing.
+
+Franchise starts, simulates, saves and loads. We haven't played through a full Franchise yet. Storylines returns to the menu. For changes in each release, see [Releases](https://github.com/ChronoRixun/show26-pc/releases).
 
 **Community:** join [The Show PC Community on Discord](https://discord.gg/uJ729Q9TYJ) for help and news.
 
 ## Download
 
-Get the latest `show26-pc-*.zip` from [Releases](https://github.com/ChronoRixun/show26-pc/releases). Check its SHA-256 against the release notes, then follow the setup below. Or use [the show-pc launcher](https://github.com/ChronoRixun/show-pc-launcher/releases) 1.2.0 or later: its Show 26 tile checks your dump, sets up the package and starts the game and the local server.
+For automatic setup, open [the launcher](https://github.com/ChronoRixun/show-pc-launcher/releases) and choose **Set up** on the Show 26 page. Select your PS5 app0 folder and choose **Continue**. Choose **Play** for Diamond Dynasty or **Play offline** to skip the local server.
+
+For manual setup, get the `show26-pc-*.zip` from [Releases](https://github.com/ChronoRixun/show26-pc/releases). Check its SHA-256 against the release notes, then follow the setup below.
 
 This repository holds the setup and play scripts (`tools/`), the local server (`server/`) and the runtime patch manifests (`anykyty/`). The release ZIP contains the built runtime and its complete corresponding source.
 
@@ -80,7 +84,7 @@ The base local roster works offline. To get the public card list, run the same s
 ## Known limitations
 
 - **Diamond Quest** is new and not fully tested. Starting a quest, the board, rolling and moving, and opponent challenges work. Finishing a stadium game and leaving with the treasure (Leave Safely) have not yet been tested in the game.
-- There is no head-to-head play yet, and no Marketplace.
+- Internet multiplayer and the Marketplace are unavailable. The two-copy head-to-head test runs on one PC.
 - The native box score can show the wrong club names. Scores and rewards are correct.
 - A few cards still use a silhouette instead of a player picture.
 
